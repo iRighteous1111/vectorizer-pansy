@@ -1,6 +1,6 @@
 use crate::palette::{composite_on_white, pixel_rgba, Palette};
 use ir::color::{oklab_distance, solve_srgb_coverage, srgb_linear_blend, srgb_to_oklab};
-use ir::{EngineConfig, RasterImage, Rgba8};
+use ir::{EngineConfig, Point, RasterImage, Rgba8};
 use std::collections::VecDeque;
 
 pub const TRANSPARENT_LABEL: u16 = u16::MAX - 1;
@@ -268,4 +268,106 @@ pub fn subpixel_crossing(
     }
 
     (t2 - t1).clamp(-0.48, 0.48)
+}
+
+/// Computes the Marching-Squares 0.5-isoline crossing point `(point, is_crisp_binary)` for a
+/// unit crack segment `(vx0, vy0) -> (vx1, vy1)` on the `(W+1) x (H+1)` pixel-corner grid.
+pub fn crack_isoline_point(
+    img: &RasterImage,
+    lm: &LabelMap,
+    palette: &Palette,
+    vx0: usize,
+    vy0: usize,
+    vx1: usize,
+    vy1: usize,
+    is_pixel_mode: bool,
+) -> (Point, bool) {
+    if vy0 == vy1 {
+        // Horizontal crack on y = vy0, spanning [x, x+1]
+        let y = vy0;
+        let x = vx0.min(vx1);
+        if is_pixel_mode || y == 0 || y == lm.height {
+            return (Point::new(x as f64 + 0.5, y as f64), true);
+        }
+        let l_up = lm.get(x, y - 1);
+        let l_dn = lm.get(x, y);
+        if l_up == l_dn {
+            return (Point::new(x as f64 + 0.5, y as f64), true);
+        }
+
+        let (f_up, f_dn, valid) = pair_coverages(img, palette, x, y - 1, l_up, x, y, l_dn);
+        if !valid {
+            return (Point::new(x as f64 + 0.5, y as f64), true);
+        }
+        let is_crisp = f_up >= 0.96 && f_dn <= 0.04;
+        let offset = (f_up + f_dn - 1.0).clamp(-0.48, 0.48);
+        (Point::new(x as f64 + 0.5, y as f64 + offset), is_crisp)
+    } else {
+        // Vertical crack on x = vx0, spanning [y, y+1]
+        let x = vx0;
+        let y = vy0.min(vy1);
+        if is_pixel_mode || x == 0 || x == lm.width {
+            return (Point::new(x as f64, y as f64 + 0.5), true);
+        }
+        let l_lt = lm.get(x - 1, y);
+        let l_rt = lm.get(x, y);
+        if l_lt == l_rt {
+            return (Point::new(x as f64, y as f64 + 0.5), true);
+        }
+
+        let (f_lt, f_rt, valid) = pair_coverages(img, palette, x - 1, y, l_lt, x, y, l_rt);
+        if !valid {
+            return (Point::new(x as f64, y as f64 + 0.5), true);
+        }
+        let is_crisp = f_lt >= 0.96 && f_rt <= 0.04;
+        let offset = (f_lt + f_rt - 1.0).clamp(-0.48, 0.48);
+        (Point::new(x as f64 + offset, y as f64 + 0.5), is_crisp)
+    }
+}
+
+/// Returns `(coverage_of_l1_at_p1, coverage_of_l1_at_p2, is_consistent)`.
+fn pair_coverages(
+    img: &RasterImage,
+    palette: &Palette,
+    x1: usize,
+    y1: usize,
+    l1: u16,
+    x2: usize,
+    y2: usize,
+    l2: u16,
+) -> (f64, f64, bool) {
+    let raw1 = pixel_rgba(img, x1, y1);
+    let raw2 = pixel_rgba(img, x2, y2);
+
+    if l2 == TRANSPARENT_LABEL {
+        return (raw1.a as f64 / 255.0, raw2.a as f64 / 255.0, true);
+    }
+    if l1 == TRANSPARENT_LABEL {
+        return (
+            1.0 - raw1.a as f64 / 255.0,
+            1.0 - raw2.a as f64 / 255.0,
+            true,
+        );
+    }
+
+    let c1 = palette.colors[l1 as usize];
+    let c2 = palette.colors[l2 as usize];
+    let p1 = if raw1.a == 255 {
+        raw1
+    } else {
+        composite_on_white(raw1)
+    };
+    let p2 = if raw2.a == 255 {
+        raw2
+    } else {
+        composite_on_white(raw2)
+    };
+
+    let f1 = solve_srgb_coverage(p1, c1, c2);
+    let f2 = solve_srgb_coverage(p2, c1, c2);
+    let b1 = srgb_linear_blend(c1, c2, f1);
+    let b2 = srgb_linear_blend(c1, c2, f2);
+
+    let ok = srgb_dist_sq(p1, b1) <= 45 * 45 * 3 && srgb_dist_sq(p2, b2) <= 45 * 45 * 3;
+    (f1 as f64, f2 as f64, ok)
 }

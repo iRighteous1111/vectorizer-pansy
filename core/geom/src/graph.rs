@@ -1,5 +1,5 @@
 use crate::palette::Palette;
-use crate::segment::{subpixel_crossing, LabelMap, TRANSPARENT_LABEL};
+use crate::segment::{crack_isoline_point, LabelMap, TRANSPARENT_LABEL};
 use ir::{EngineConfig, Point, RasterImage};
 use std::collections::{HashMap, VecDeque};
 
@@ -63,91 +63,23 @@ fn vid(vx: usize, vy: usize, w1: usize) -> usize {
 }
 
 #[inline]
+fn coords(v: usize, w1: usize) -> (usize, usize) {
+    (v % w1, v / w1)
+}
+
+#[inline]
+fn grid_point(v: usize, w1: usize) -> Point {
+    let (vx, vy) = coords(v, w1);
+    Point::new(vx as f64, vy as f64)
+}
+
+#[inline]
 fn label_or_outside(lm: &LabelMap, x: isize, y: isize) -> u16 {
     if x < 0 || y < 0 || x >= lm.width as isize || y >= lm.height as isize {
         OUTSIDE_LABEL
     } else {
         lm.get(x as usize, y as usize)
     }
-}
-
-fn compute_displaced_vertices(
-    img: &RasterImage,
-    lm: &LabelMap,
-    palette: &Palette,
-    is_pixel_mode: bool,
-) -> Vec<Point> {
-    let w = lm.width;
-    let h = lm.height;
-    let w1 = w + 1;
-    let mut pts = Vec::with_capacity(w1 * (h + 1));
-
-    for vy in 0..=h {
-        for vx in 0..=w {
-            let base = Point::new(vx as f64, vy as f64);
-            if is_pixel_mode || vx == 0 || vx == w || vy == 0 || vy == h {
-                pts.push(base);
-                continue;
-            }
-
-            let tl = lm.get(vx - 1, vy - 1);
-            let tr = lm.get(vx, vy - 1);
-            let bl = lm.get(vx - 1, vy);
-            let br = lm.get(vx, vy);
-
-            let mut uniq = [tl, 0, 0, 0];
-            let mut ucnt = 1usize;
-            for l in [tr, bl, br] {
-                if !uniq[..ucnt].contains(&l) {
-                    uniq[ucnt] = l;
-                    ucnt += 1;
-                }
-            }
-
-            // Pin uniform interiors and 3+/4-label junctions
-            if ucnt != 2 {
-                pts.push(base);
-                continue;
-            }
-
-            let mut dx_sum = 0.0;
-            let mut dx_n = 0usize;
-            if tl != tr {
-                dx_sum += subpixel_crossing(img, palette, vx - 1, vy - 1, tl, vx, vy - 1, tr, false);
-                dx_n += 1;
-            }
-            if bl != br {
-                dx_sum += subpixel_crossing(img, palette, vx - 1, vy, bl, vx, vy, br, false);
-                dx_n += 1;
-            }
-
-            let mut dy_sum = 0.0;
-            let mut dy_n = 0usize;
-            if tl != bl {
-                dy_sum += subpixel_crossing(img, palette, vx - 1, vy - 1, tl, vx - 1, vy, bl, false);
-                dy_n += 1;
-            }
-            if tr != br {
-                dy_sum += subpixel_crossing(img, palette, vx, vy - 1, tr, vx, vy, br, false);
-                dy_n += 1;
-            }
-
-            let dx = if dx_n > 0 {
-                (dx_sum / dx_n as f64).clamp(-0.48, 0.48)
-            } else {
-                0.0
-            };
-            let dy = if dy_n > 0 {
-                (dy_sum / dy_n as f64).clamp(-0.48, 0.48)
-            } else {
-                0.0
-            };
-
-            pts.push(Point::new(vx as f64 + dx, vy as f64 + dy));
-        }
-    }
-
-    pts
 }
 
 fn signed_area(pts: &[Point]) -> f64 {
@@ -180,6 +112,119 @@ fn bbox_area(pts: &[Point]) -> f64 {
     (max_x - min_x).max(0.0) * (max_y - min_y).max(0.0)
 }
 
+fn push_dedup(out: &mut Vec<Point>, p: Point) {
+    if let Some(&last) = out.last() {
+        if (last.x - p.x).hypot(last.y - p.y) < 1e-3 {
+            return;
+        }
+    }
+    out.push(p);
+}
+
+/// Converts a sequence of directed grid crack steps `(u, v)` into smooth Marching-Squares
+/// 0.5-isoline points while preserving crisp 90° box corners (axis-aligned runs >= 2 on both sides).
+fn cracks_to_isoline_points(
+    steps: &[(usize, usize)],
+    is_closed: bool,
+    w1: usize,
+    img: &RasterImage,
+    lm: &LabelMap,
+    palette: &Palette,
+    is_pixel_mode: bool,
+) -> Vec<Point> {
+    if steps.is_empty() {
+        return Vec::new();
+    }
+
+    if is_pixel_mode {
+        let mut pts = Vec::with_capacity(steps.len() + 1);
+        for &(u, _) in steps {
+            pts.push(grid_point(u, w1));
+        }
+        if !is_closed {
+            pts.push(grid_point(steps[steps.len() - 1].1, w1));
+        }
+        return pts;
+    }
+
+    let m = steps.len();
+    let mut mids = Vec::with_capacity(m);
+    let mut crisps = Vec::with_capacity(m);
+    let mut is_horiz = Vec::with_capacity(m);
+
+    for &(u, v) in steps {
+        let (ux, uy) = coords(u, w1);
+        let (vx, vy) = coords(v, w1);
+        let (pt, crisp) = crack_isoline_point(img, lm, palette, ux, uy, vx, vy, false);
+        mids.push(pt);
+        crisps.push(crisp);
+        is_horiz.push(uy == vy);
+    }
+
+    // Precompute run lengths of identical crack orientation ending at `k` and starting at `k`.
+    let mut run_ending = vec![1usize; m];
+    let mut run_starting = vec![1usize; m];
+    for k in 1..m {
+        if is_horiz[k] == is_horiz[k - 1] {
+            run_ending[k] = run_ending[k - 1] + 1;
+        }
+    }
+    for k in (0..m.saturating_sub(1)).rev() {
+        if is_horiz[k] == is_horiz[k + 1] {
+            run_starting[k] = run_starting[k + 1] + 1;
+        }
+    }
+    if is_closed && m >= 2 && is_horiz[0] == is_horiz[m - 1] {
+        // Handle cyclic run wrap-around when checking corner between m-1 and 0
+        let total = (run_ending[m - 1] + run_starting[0]).min(m);
+        if run_ending[m - 1] < m {
+            run_ending[m - 1] = total;
+            run_starting[0] = total;
+        }
+    }
+
+    let mut pts = Vec::with_capacity(m + 4);
+    if !is_closed {
+        // Pin start junction vertex so shared edges stay locked
+        pts.push(grid_point(steps[0].0, w1));
+    }
+
+    for k in 0..m {
+        push_dedup(&mut pts, mids[k]);
+        let next_k = if k + 1 < m {
+            Some(k + 1)
+        } else if is_closed && m > 1 {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some(nk) = next_k {
+            if is_horiz[k] != is_horiz[nk]
+                && crisps[k]
+                && crisps[nk]
+                && run_ending[k] >= 2
+                && run_starting[nk] >= 2
+            {
+                // Preserve crisp 90-degree box corner at grid vertex `steps[k].1`
+                push_dedup(&mut pts, grid_point(steps[k].1, w1));
+            }
+        }
+    }
+
+    if !is_closed {
+        // Pin end junction vertex
+        push_dedup(&mut pts, grid_point(steps[m - 1].1, w1));
+    } else if pts.len() >= 2 {
+        let first = pts[0];
+        let last = pts[pts.len() - 1];
+        if (first.x - last.x).hypot(first.y - last.y) < 1e-3 {
+            pts.pop();
+        }
+    }
+
+    pts
+}
+
 struct ComponentRaw {
     label: u16,
     pixels: Vec<usize>,
@@ -187,7 +232,7 @@ struct ComponentRaw {
     skipped: bool,
 }
 
-/// Builds a shared-edge Vector Graph from the labeled segmentation map.
+/// Builds a shared-edge Vector Graph with Marching-Squares 0.5-isoline boundaries.
 pub fn build_vector_graph(
     img: &RasterImage,
     lm: &LabelMap,
@@ -198,8 +243,6 @@ pub fn build_vector_graph(
     let h = lm.height;
     let w1 = w + 1;
     let is_pixel_mode = cfg.profile == "pixel";
-
-    let vertices = compute_displaced_vertices(img, lm, palette, is_pixel_mode);
 
     // 1. Collect all active undirected crack segments (u < v).
     let mut cracks: Vec<UnitCrack> = Vec::new();
@@ -294,7 +337,7 @@ pub fn build_vector_graph(
                 (first.right_label, first.left_label)
             };
 
-            let mut pts = vec![vertices[start_v]];
+            let mut steps: Vec<(usize, usize)> = Vec::new();
             let mut touches_border = first.on_border;
             let mut segs: Vec<(usize, bool)> = Vec::new();
 
@@ -308,7 +351,7 @@ pub fn build_vector_graph(
                 let fwd = c.u == cur_v;
                 touches_border |= c.on_border;
                 segs.push((cur_ci, fwd));
-                pts.push(vertices[nxt_v]);
+                steps.push((cur_v, nxt_v));
 
                 if is_junction[nxt_v] || nxt_v == start_v {
                     break;
@@ -329,6 +372,7 @@ pub fn build_vector_graph(
             }
 
             let is_closed = nxt_v == start_v && adj[start_v].len() == 2;
+            let pts = cracks_to_isoline_points(&steps, is_closed, w1, img, lm, palette, is_pixel_mode);
             for (ci, fwd) in segs {
                 crack_to_edge[ci] = SignedEdge {
                     edge_id,
@@ -354,7 +398,7 @@ pub fn build_vector_graph(
         let edge_id = edges.len();
         let first = cracks[start_ci];
         let start_v = first.u;
-        let mut pts = vec![vertices[start_v]];
+        let mut steps: Vec<(usize, usize)> = Vec::new();
         let mut touches_border = first.on_border;
         let mut segs: Vec<(usize, bool)> = Vec::new();
 
@@ -368,10 +412,11 @@ pub fn build_vector_graph(
             let fwd = c.u == cur_v;
             touches_border |= c.on_border;
             segs.push((cur_ci, fwd));
+            steps.push((cur_v, nxt_v));
+
             if nxt_v == start_v {
                 break;
             }
-            pts.push(vertices[nxt_v]);
 
             let step = adj[nxt_v]
                 .iter()
@@ -387,6 +432,7 @@ pub fn build_vector_graph(
             }
         }
 
+        let pts = cracks_to_isoline_points(&steps, true, w1, img, lm, palette, is_pixel_mode);
         for (ci, fwd) in segs {
             crack_to_edge[ci] = SignedEdge {
                 edge_id,
@@ -463,7 +509,7 @@ pub fn build_vector_graph(
         });
     }
 
-    // 4. Trace boundary loops for every non-skipped component.
+    // 4. Trace boundary loops for every non-skipped component and assemble isoline points from canonical GraphEdges.
     let mut comp_mask = vec![false; w * h];
     let mut regions = Vec::new();
 
@@ -539,15 +585,13 @@ pub fn build_vector_graph(
                 }
                 let mut cur_si = start_si;
                 let start_v = dir_steps[start_si].0;
-                let mut loop_pts: Vec<Point> = Vec::new();
                 let mut signed_edges: Vec<SignedEdge> = Vec::new();
                 let mut must_cut = false;
 
                 loop {
                     step_used[cur_si] = true;
-                    let (u, v, in_dir, ci, step_fwd, b_skip) = dir_steps[cur_si];
+                    let (_u, v, in_dir, ci, step_fwd, b_skip) = dir_steps[cur_si];
                     must_cut |= b_skip;
-                    loop_pts.push(vertices[u]);
 
                     let ce = crack_to_edge[ci];
                     let se = SignedEdge {
@@ -592,6 +636,28 @@ pub fn build_vector_graph(
                     signed_edges.pop();
                 }
 
+                // Assemble isoline contour points directly from canonical GraphEdges
+                let mut loop_pts: Vec<Point> = Vec::new();
+                for se in &signed_edges {
+                    let e_pts = &edges[se.edge_id].points;
+                    if se.forward {
+                        for &p in e_pts {
+                            push_dedup(&mut loop_pts, p);
+                        }
+                    } else {
+                        for &p in e_pts.iter().rev() {
+                            push_dedup(&mut loop_pts, p);
+                        }
+                    }
+                }
+                if loop_pts.len() >= 2 {
+                    let first = loop_pts[0];
+                    let last = loop_pts[loop_pts.len() - 1];
+                    if (first.x - last.x).hypot(first.y - last.y) < 1e-3 {
+                        loop_pts.pop();
+                    }
+                }
+
                 let area = signed_area(&loop_pts);
                 if loop_pts.len() >= 3 && area.abs() > 1e-4 {
                     loops.push(RegionLoop {
@@ -610,8 +676,6 @@ pub fn build_vector_graph(
 
         loops.sort_by(|a, b| b.area.partial_cmp(&a.area).unwrap_or(std::cmp::Ordering::Equal));
         let outer = loops.remove(0);
-        // Only keep holes that border skipped background / transparent cutouts;
-        // holes completely filled by opaque child shapes will be covered by those children cleanly.
         let holes: Vec<RegionLoop> = loops.into_iter().filter(|h| h.must_cut).collect();
         let b_area = bbox_area(&outer.points);
 

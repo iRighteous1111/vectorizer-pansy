@@ -421,28 +421,215 @@ fn fit_pixel_polyline(pts: &[Point], is_closed: bool) -> FittedEdge {
     FittedEdge { start, segments }
 }
 
+fn smooth_noisy_polyline(pts: &[Point], is_closed: bool) -> Vec<Point> {
+    let n = pts.len();
+    if n < 5 {
+        return pts.to_vec();
+    }
+    let mut out = pts.to_vec();
+    if is_closed {
+        for i in 0..n {
+            let p = pts[(i + n - 1) % n];
+            let c = pts[i];
+            let q = pts[(i + 1) % n];
+            out[i] = Point::new(0.25 * p.x + 0.5 * c.x + 0.25 * q.x, 0.25 * p.y + 0.5 * c.y + 0.25 * q.y);
+        }
+    } else {
+        for i in 1..(n - 1) {
+            let p = pts[i - 1];
+            let c = pts[i];
+            let q = pts[i + 1];
+            out[i] = Point::new(0.25 * p.x + 0.5 * c.x + 0.25 * q.x, 0.25 * p.y + 0.5 * c.y + 0.25 * q.y);
+        }
+    }
+    out
+}
+
+fn seg_end(s: FittedSegment) -> Point {
+    match s {
+        FittedSegment::Line { to } | FittedSegment::Cubic { to, .. } => to,
+    }
+}
+
+fn sample_segment(p0: Point, seg: FittedSegment, samples: usize, out: &mut Vec<Point>) {
+    match seg {
+        FittedSegment::Line { to } => {
+            for k in 1..=samples {
+                let t = k as f64 / samples as f64;
+                out.push(Point::new(p0.x + (to.x - p0.x) * t, p0.y + (to.y - p0.y) * t));
+            }
+        }
+        FittedSegment::Cubic { c1, c2, to } => {
+            for k in 1..=samples {
+                let t = k as f64 / samples as f64;
+                out.push(eval_cubic(p0, c1, c2, to, t));
+            }
+        }
+    }
+}
+
+fn seg_tangents(p0: Point, seg: FittedSegment) -> (Point, Point) {
+    match seg {
+        FittedSegment::Line { to } => {
+            let t = normalize(sub(to, p0));
+            (t, t)
+        }
+        FittedSegment::Cubic { c1, c2, to } => {
+            let t_start = if dist(p0, c1) > 1e-6 {
+                normalize(sub(c1, p0))
+            } else {
+                normalize(sub(to, p0))
+            };
+            let t_end = if dist(c2, to) > 1e-6 {
+                normalize(sub(to, c2))
+            } else {
+                normalize(sub(to, p0))
+            };
+            (t_start, t_end)
+        }
+    }
+}
+
+/// Post-fit simplification:
+/// 1. Converts nearly-straight Cubics into Lines.
+/// 2. Merges consecutive collinear Lines.
+/// 3. Merges consecutive smooth G1 Cubic pairs when a single Cubic stays within `tol * 0.90`.
+fn simplify_segments(start: Point, mut segs: Vec<FittedSegment>, tol: f64) -> Vec<FittedSegment> {
+    if segs.is_empty() {
+        return segs;
+    }
+
+    // 1. Nearly-straight cubics -> lines
+    let mut cur = start;
+    for s in &mut segs {
+        if let FittedSegment::Cubic { c1, c2, to } = *s {
+            if point_line_dist(c1, cur, to) <= tol * 0.5 && point_line_dist(c2, cur, to) <= tol * 0.5
+            {
+                *s = FittedSegment::Line { to };
+            }
+        }
+        cur = seg_end(*s);
+    }
+
+    // 2. Iterative pairwise merging (collinear lines + smooth cubic pairs)
+    loop {
+        let mut merged_any = false;
+        let mut next = Vec::with_capacity(segs.len());
+        let mut p0 = start;
+        let mut i = 0usize;
+
+        while i < segs.len() {
+            if i + 1 < segs.len() {
+                let s1 = segs[i];
+                let s2 = segs[i + 1];
+                let p1 = seg_end(s1);
+                let p2 = seg_end(s2);
+
+                // Merge collinear consecutive lines
+                if matches!(s1, FittedSegment::Line { .. })
+                    && matches!(s2, FittedSegment::Line { .. })
+                    && point_line_dist(p1, p0, p2) <= tol * 0.55
+                {
+                    next.push(FittedSegment::Line { to: p2 });
+                    p0 = p2;
+                    i += 2;
+                    merged_any = true;
+                    continue;
+                }
+
+                // Merge consecutive smooth curves when junction tangent angle < 20 deg
+                let (t_in1, t_out1) = seg_tangents(p0, s1);
+                let (t_in2, t_out2) = seg_tangents(p1, s2);
+                let cos_j = dot(t_out1, t_in2).clamp(-1.0, 1.0);
+                if cos_j.acos().to_degrees() < 20.0 && dist(p0, p2) > 1.0 {
+                    let mut samples = Vec::with_capacity(13);
+                    samples.push(p0);
+                    sample_segment(p0, s1, 6, &mut samples);
+                    sample_segment(p1, s2, 6, &mut samples);
+
+                    let n = samples.len();
+                    let mut u = vec![0.0f64; n];
+                    for k in 1..n {
+                        u[k] = u[k - 1] + dist(samples[k - 1], samples[k]);
+                    }
+                    let total_len = u[n - 1].max(1e-9);
+                    for v in &mut u {
+                        *v /= total_len;
+                    }
+
+                    let t2_rev = scale(t_out2, -1.0);
+                    let mut bez = generate_cubic(&samples, &u, t_in1, t2_rev);
+                    for _ in 0..3 {
+                        reparameterize(&samples, &mut u, bez);
+                        bez = generate_cubic(&samples, &u, t_in1, t2_rev);
+                    }
+                    let mut max_err = 0.0f64;
+                    for k in 1..(n - 1) {
+                        let q = eval_cubic(bez.0, bez.1, bez.2, bez.3, u[k]);
+                        max_err = max_err.max(dist(samples[k], q));
+                    }
+                    if max_err <= tol * 0.90 {
+                        next.push(FittedSegment::Cubic {
+                            c1: bez.1,
+                            c2: bez.2,
+                            to: p2,
+                        });
+                        p0 = p2;
+                        i += 2;
+                        merged_any = true;
+                        continue;
+                    }
+                }
+            }
+
+            next.push(segs[i]);
+            p0 = seg_end(segs[i]);
+            i += 1;
+        }
+
+        segs = next;
+        if !merged_any {
+            break;
+        }
+    }
+
+    segs
+}
+
 /// Fits a `GraphEdge` (either an open junction-to-junction span or a closed loop)
 /// into crisp lines and G1-continuous cubic Béziers.
-pub fn fit_graph_edge(edge: &GraphEdge, cfg: &EngineConfig) -> FittedEdge {
+pub fn fit_graph_edge(edge: &GraphEdge, cfg: &EngineConfig, is_noisy: bool) -> FittedEdge {
     if cfg.profile == "pixel" {
         return fit_pixel_polyline(&edge.points, edge.is_closed);
     }
 
-    let pts = &edge.points;
-    if pts.len() < 2 {
+    let raw_pts = &edge.points;
+    if raw_pts.len() < 2 {
         return FittedEdge {
-            start: pts.first().copied().unwrap_or(Point::new(0.0, 0.0)),
+            start: raw_pts.first().copied().unwrap_or(Point::new(0.0, 0.0)),
             segments: Vec::new(),
         };
     }
-    if pts.len() == 2 {
+    if raw_pts.len() == 2 {
         return FittedEdge {
-            start: pts[0],
-            segments: vec![FittedSegment::Line { to: pts[1] }],
+            start: raw_pts[0],
+            segments: vec![FittedSegment::Line { to: raw_pts[1] }],
         };
     }
 
-    let tol = (cfg.tolerance as f64 * 0.24).clamp(0.18, 1.8);
+    let smoothed_buf;
+    let pts: &[Point] = if is_noisy && !edge.touches_border && raw_pts.len() >= 5 {
+        smoothed_buf = smooth_noisy_polyline(raw_pts, edge.is_closed);
+        &smoothed_buf
+    } else {
+        raw_pts
+    };
+
+    let mut tol = (cfg.tolerance as f64 * 0.25).clamp(0.18, 1.8);
+    if is_noisy {
+        tol *= 1.45;
+    }
+
     let corners = detect_corners(pts, edge.is_closed, cfg.smoothness);
     let mut segments = Vec::new();
 
@@ -470,9 +657,11 @@ pub fn fit_graph_edge(edge: &GraphEdge, cfg: &EngineConfig) -> FittedEdge {
                 fit_cubic_span(&span, t1, t2, tol, 0, &mut segments);
             }
         }
+        let start = pts[corners[0]];
+        let simplified = simplify_segments(start, segments, tol);
         return FittedEdge {
-            start: pts[corners[0]],
-            segments,
+            start,
+            segments: simplified,
         };
     }
 
@@ -487,8 +676,10 @@ pub fn fit_graph_edge(edge: &GraphEdge, cfg: &EngineConfig) -> FittedEdge {
         }
     }
 
+    let start = pts[0];
+    let simplified = simplify_segments(start, segments, tol);
     FittedEdge {
-        start: pts[0],
-        segments,
+        start,
+        segments: simplified,
     }
 }

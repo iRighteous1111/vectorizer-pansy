@@ -60,10 +60,11 @@ impl VectorizerEngine for VectorGraphEngine {
         let vg = build_vector_graph(image, &label_map, &palette, config);
 
         // Fit each canonical shared edge ONCE.
+        let is_noisy = palette.interior_ratio < 0.68 && !is_pixel_mode;
         let fitted_edges: Vec<FittedEdge> = vg
             .edges
             .iter()
-            .map(|e| fit_graph_edge(e, config))
+            .map(|e| fit_graph_edge(e, config, is_noisy))
             .collect();
 
         let mut doc = VectorDocument::new(image.width as f64, image.height as f64);
@@ -487,5 +488,85 @@ mod tests {
             .unwrap();
         let stats = doc.structural_stats();
         assert_eq!(stats.circle_count, 3, "expected 3 concentric circles, got {:?}", doc.shapes);
+    }
+
+    #[test]
+    fn diagonal_aa_edge_fits_clean_straight_line_without_zigzag() {
+        let w = 128u32;
+        let h = 128u32;
+        let fg = Rgba8::rgb(20, 42, 86);
+        let bg = Rgba8::rgb(255, 255, 255);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for py in 0..h {
+            for px in 0..w {
+                let mut inside = 0usize;
+                for sy in 0..4 {
+                    let y = py as f64 + (sy as f64 + 0.5) * 0.25;
+                    for sx in 0..4 {
+                        let x = px as f64 + (sx as f64 + 0.5) * 0.25;
+                        // 45-degree diamond centered at (64, 64) with L1 radius 36
+                        if (x - 64.0).abs() + (y - 64.0).abs() <= 36.0 {
+                            inside += 1;
+                        }
+                    }
+                }
+                let cov = inside as f32 / 16.0;
+                let c = srgb_linear_blend(fg, bg, cov);
+                rgba.extend_from_slice(&[c.r, c.g, c.b, 255]);
+            }
+        }
+        let img = RasterImage::new_rgba(w, h, rgba).unwrap();
+        let doc = VectorGraphEngine
+            .vectorize(&img, &EngineConfig::default())
+            .unwrap();
+        let stats = doc.structural_stats();
+        assert!(
+            stats.node_count <= 8,
+            "expected <= 8 nodes on 45-degree AA diamond, got {} ({:?})",
+            stats.node_count,
+            doc.shapes
+        );
+    }
+
+    #[test]
+    fn crisp_axis_aligned_square_keeps_sharp_corners() {
+        let w = 128u32;
+        let h = 128u32;
+        let fg = Rgba8::rgb(20, 42, 86);
+        let bg = Rgba8::rgb(255, 255, 255);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for py in 0..h {
+            for px in 0..w {
+                let c = if (32..96).contains(&px) && (32..96).contains(&py) {
+                    fg
+                } else {
+                    bg
+                };
+                rgba.extend_from_slice(&[c.r, c.g, c.b, 255]);
+            }
+        }
+        let img = RasterImage::new_rgba(w, h, rgba).unwrap();
+        let doc = VectorGraphEngine
+            .vectorize(&img, &EngineConfig::default())
+            .unwrap();
+        let stats = doc.structural_stats();
+        assert_eq!(stats.rect_count, 1, "expected 1 rect, got {:?}", doc.shapes);
+        if let Primitive::Rect {
+            x,
+            y,
+            width,
+            height,
+            rx,
+            ry,
+        } = doc.shapes[0].primitive
+        {
+            assert!((x - 32.0).abs() <= 0.1, "x={x}");
+            assert!((y - 32.0).abs() <= 0.1, "y={y}");
+            assert!((width - 64.0).abs() <= 0.1, "width={width}");
+            assert!((height - 64.0).abs() <= 0.1, "height={height}");
+            assert!(rx <= 1e-6 && ry <= 1e-6, "rx={rx}, ry={ry}");
+        } else {
+            panic!("expected Rect primitive");
+        }
     }
 }
