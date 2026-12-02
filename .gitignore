@@ -1,0 +1,13 @@
+target/
+bench/out/
+data/synthetic/*.png
+data/synthetic/*.jpg
+data/synthetic/*.svg
+data/synthetic/*.ir.json
+data/synthetic/manifest.json
+data/real/svg_src/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

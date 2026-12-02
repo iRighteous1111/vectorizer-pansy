@@ -1,0 +1,158 @@
+{
+  "cases": [
+    {
+      "id": "lucide_star",
+      "category": "line_art",
+      "path": "lucide_star.png",
+      "source_url": "https://raw.githubusercontent.com/lucide-icons/lucide/main/icons/star.svg",
+      "license": "ISC"
+    },
+    {
+      "id": "lucide_heart",
+      "category": "line_art",
+      "path": "lucide_heart.png",
+      "source_url": "https://raw.githubusercontent.com/lucide-icons/lucide/main/icons/heart.svg",
+      "license": "ISC"
+    },
+    {
+      "id": "lucide_shield",
+      "category": "line_art",
+      "path": "lucide_shield.png",
+      "source_url": "https://raw.githubusercontent.com/lucide-icons/lucide/main/icons/shield.svg",
+      "license": "ISC"
+    },
+    {
+      "id": "lucide_compass",
+      "category": "line_art",
+      "path": "lucide_compass.png",
+      "source_url": "https://raw.githubusercontent.com/lucide-icons/lucide/main/icons/compass.svg",
+      "license": "ISC"
+    },
+    {
+      "id": "lucide_camera",
+      "category": "line_art",
+      "path": "lucide_camera.png",
+      "source_url": "https://raw.githubusercontent.com/lucide-icons/lucide/main/icons/camera.svg",
+      "license": "ISC"
+    },
+    {
+      "id": "lucide_layers",
+      "category": "line_art",
+      "path": "lucide_layers.png",
+      "source_url": "https://raw.githubusercontent.com/lucide-icons/lucide/main/icons/layers.svg",
+      "license": "ISC"
+    },
+    {
+      "id": "hero_academic_cap",
+      "category": "icon",
+      "path": "hero_academic_cap.png",
+      "source_url": "https://raw.githubusercontent.com/tailwindlabs/heroicons/master/optimized/24/solid/academic-cap.svg",
+      "license": "MIT"
+    },
+    {
+      "id": "hero_bell",
+      "category": "icon",
+      "path": "hero_bell.png",
+      "source_url": "https://raw.githubusercontent.com/tailwindlabs/heroicons/master/optimized/24/solid/bell.svg",
+      "license": "MIT"
+    },
+    {
+      "id": "hero_bolt",
+      "category": "icon",
+      "path": "hero_bolt.png",
+      "source_url": "https://raw.githubusercontent.com/tailwindlabs/heroicons/master/optimized/24/solid/bolt.svg",
+      "license": "MIT"
+    },
+    {
+      "id": "hero_globe_alt",
+      "category": "icon",
+      "path": "hero_globe_alt.png",
+      "source_url": "https://raw.githubusercontent.com/tailwindlabs/heroicons/master/optimized/24/solid/globe-alt.svg",
+      "license": "MIT"
+    },
+    {
+      "id": "hero_puzzle_piece",
+      "category": "icon",
+      "path": "hero_puzzle_piece.png",
+      "source_url": "https://raw.githubusercontent.com/tailwindlabs/heroicons/master/optimized/24/solid/puzzle-piece.svg",
+      "license": "MIT"
+    },
+    {
+      "id": "hero_sparkles",
+      "category": "icon",
+      "path": "hero_sparkles.png",
+      "source_url": "https://raw.githubusercontent.com/tailwindlabs/heroicons/master/optimized/24/solid/sparkles.svg",
+      "license": "MIT"
+    },
+    {
+      "id": "fluent_rocket",
+      "category": "flat_illustration",
+      "path": "fluent_rocket.png",
+      "source_url": "https://raw.githubusercontent.com/microsoft/fluentui-emoji/main/assets/Rocket/Flat/rocket_flat.svg",
+      "license": "MIT"
+    },
+    {
+      "id": "fluent_rainbow",
+      "category": "flat_illustration",
+      "path": "fluent_rainbow.png",
+      "source_url": "https://raw.githubusercontent.com/microsoft/fluentui-emoji/main/assets/Rainbow/Flat/rainbow_flat.svg",
+      "license": "MIT"
+    },
+    {
+      "id": "fluent_gem_stone",
+      "category": "flat_illustration",
+      "path": "fluent_gem_stone.png",
+      "source_url": "https://raw.githubusercontent.com/microsoft/fluentui-emoji/main/assets/Gem%20stone/Flat/gem_stone_flat.svg",
+      "license": "MIT"
+    },
+    {
+      "id": "fluent_palette",
+      "category": "flat_illustration",
+      "path": "fluent_palette.png",
+      "source_url": "https://raw.githubusercontent.com/microsoft/fluentui-emoji/main/assets/Artist%20palette/Flat/artist_palette_flat.svg",
+      "license": "MIT"
+    },
+    {
+      "id": "fluent_trophy",
+      "category": "flat_illustration",
+      "path": "fluent_trophy.png",
+      "source_url": "https://raw.githubusercontent.com/microsoft/fluentui-emoji/main/assets/Trophy/Flat/trophy_flat.svg",
+      "license": "MIT"
+    },
+    {
+      "id": "fluent_fire",
+      "category": "flat_illustration",
+      "path": "fluent_fire.png",
+      "source_url": "https://raw.githubusercontent.com/microsoft/fluentui-emoji/main/assets/Fire/Flat/fire_flat.svg",
+      "license": "MIT"
+    },
+    {
+      "id": "hero_bolt_lowres_q35",
+      "category": "lowres_jpeg",
+      "path": "hero_bolt_lowres_q35.jpg",
+      "source_url": "https://raw.githubusercontent.com/tailwindlabs/heroicons/master/optimized/24/solid/bolt.svg",
+      "license": "MIT"
+    },
+    {
+      "id": "hero_globe_alt_lowres_q35",
+      "category": "lowres_jpeg",
+      "path": "hero_globe_alt_lowres_q35.jpg",
+      "source_url": "https://raw.githubusercontent.com/tailwindlabs/heroicons/master/optimized/24/solid/globe-alt.svg",
+      "license": "MIT"
+    },
+    {
+      "id": "fluent_rocket_lowres_q35",
+      "category": "lowres_jpeg",
+      "path": "fluent_rocket_lowres_q35.jpg",
+      "source_url": "https://raw.githubusercontent.com/microsoft/fluentui-emoji/main/assets/Rocket/Flat/rocket_flat.svg",
+      "license": "MIT"
+    },
+    {
+      "id": "fluent_trophy_lowres_q35",
+      "category": "lowres_jpeg",
+      "path": "fluent_trophy_lowres_q35.jpg",
+      "source_url": "https://raw.githubusercontent.com/microsoft/fluentui-emoji/main/assets/Trophy/Flat/trophy_flat.svg",
+      "license": "MIT"
+    }
+  ]
+}

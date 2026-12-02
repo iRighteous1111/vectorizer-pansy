@@ -1,0 +1,14 @@
+# Benchmark configuration (Faz 0+)
+# IMPORTANT: `synthetic_seed` is strictly reserved for the benchmark golden set.
+# Never reuse this generator or seed in ML training (`ml/`).
+
+synthetic_seed = 6840132920141414401
+synthetic_dir = "data/synthetic"
+real_dir = "data/real"
+output_dir = "bench/out"
+
+matte_rgb = [255, 255, 255]
+edge_threshold = 0.12
+diff_amplification = 4.0
+jpeg_qualities = [40, 25]
+merge_gate_tier = "real"

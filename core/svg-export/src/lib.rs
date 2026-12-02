@@ -1,0 +1,339 @@
+use ir::{FillRule, FillStyle, PathSegment, Primitive, Rgba8, Shape, StrokeStyle, VectorDocument};
+use std::fmt::Write;
+
+fn fmt_num(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-4 {
+        let rounded = v.round();
+        if rounded == 0.0 {
+            return "0".to_string();
+        }
+        return format!("{rounded:.0}");
+    }
+    let s = format!("{v:.3}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn escape_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn write_paint_attrs(
+    out: &mut String,
+    fill: Option<&FillStyle>,
+    fill_rule: FillRule,
+    stroke: Option<&StrokeStyle>,
+) {
+    match fill {
+        Some(FillStyle::Solid(c)) => {
+            let _ = write!(out, " fill=\"{}\"", c.to_hex_rgb());
+            if c.a < 255 {
+                let _ = write!(out, " fill-opacity=\"{}\"", fmt_num(c.a as f64 / 255.0));
+            }
+            if fill_rule == FillRule::EvenOdd {
+                out.push_str(" fill-rule=\"evenodd\"");
+            }
+        }
+        None => {
+            out.push_str(" fill=\"none\"");
+        }
+    }
+
+    if let Some(st) = stroke {
+        let _ = write!(
+            out,
+            " stroke=\"{}\" stroke-width=\"{}\"",
+            st.color.to_hex_rgb(),
+            fmt_num(st.width)
+        );
+        if st.color.a < 255 {
+            let _ = write!(
+                out,
+                " stroke-opacity=\"{}\"",
+                fmt_num(st.color.a as f64 / 255.0)
+            );
+        }
+        out.push_str(" stroke-linecap=\"round\" stroke-linejoin=\"round\"");
+    }
+}
+
+fn write_shape(out: &mut String, shape: &Shape) {
+    let id_attr = shape
+        .id
+        .as_ref()
+        .map(|id| format!(" id=\"{}\"", escape_attr(id)))
+        .unwrap_or_default();
+
+    let mut paint = String::new();
+    write_paint_attrs(&mut paint, shape.fill.as_ref(), shape.fill_rule, shape.stroke.as_ref());
+
+    match &shape.primitive {
+        Primitive::Circle { cx, cy, r } => {
+            let _ = writeln!(
+                out,
+                "  <circle{id_attr} cx=\"{}\" cy=\"{}\" r=\"{}\"{paint} />",
+                fmt_num(*cx),
+                fmt_num(*cy),
+                fmt_num(*r),
+            );
+        }
+        Primitive::Ellipse {
+            cx,
+            cy,
+            rx,
+            ry,
+            rotation_deg,
+        } => {
+            let transform = if rotation_deg.abs() > 1e-4 {
+                format!(
+                    " transform=\"rotate({} {} {})\"",
+                    fmt_num(*rotation_deg),
+                    fmt_num(*cx),
+                    fmt_num(*cy)
+                )
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                out,
+                "  <ellipse{id_attr} cx=\"{}\" cy=\"{}\" rx=\"{}\" ry=\"{}\"{transform}{paint} />",
+                fmt_num(*cx),
+                fmt_num(*cy),
+                fmt_num(*rx),
+                fmt_num(*ry),
+            );
+        }
+        Primitive::Rect {
+            x,
+            y,
+            width,
+            height,
+            rx,
+            ry,
+        } => {
+            let mut radii = String::new();
+            if *rx > 1e-6 {
+                let _ = write!(radii, " rx=\"{}\"", fmt_num(*rx));
+            }
+            if *ry > 1e-6 {
+                let _ = write!(radii, " ry=\"{}\"", fmt_num(*ry));
+            }
+            let _ = writeln!(
+                out,
+                "  <rect{id_attr} x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"{radii}{paint} />",
+                fmt_num(*x),
+                fmt_num(*y),
+                fmt_num(*width),
+                fmt_num(*height),
+            );
+        }
+        Primitive::Polygon { points } => {
+            let pts = points
+                .iter()
+                .map(|p| format!("{},{}", fmt_num(p.x), fmt_num(p.y)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let _ = writeln!(out, "  <polygon{id_attr} points=\"{pts}\"{paint} />");
+        }
+        Primitive::Path { segments } => {
+            let mut d = String::new();
+            for (i, seg) in segments.iter().enumerate() {
+                if i > 0 {
+                    d.push(' ');
+                }
+                match seg {
+                    PathSegment::MoveTo { to } => {
+                        let _ = write!(d, "M {} {}", fmt_num(to.x), fmt_num(to.y));
+                    }
+                    PathSegment::LineTo { to } => {
+                        let _ = write!(d, "L {} {}", fmt_num(to.x), fmt_num(to.y));
+                    }
+                    PathSegment::QuadTo { ctrl, to } => {
+                        let _ = write!(
+                            d,
+                            "Q {} {} {} {}",
+                            fmt_num(ctrl.x),
+                            fmt_num(ctrl.y),
+                            fmt_num(to.x),
+                            fmt_num(to.y)
+                        );
+                    }
+                    PathSegment::CubicTo { ctrl1, ctrl2, to } => {
+                        let _ = write!(
+                            d,
+                            "C {} {} {} {} {} {}",
+                            fmt_num(ctrl1.x),
+                            fmt_num(ctrl1.y),
+                            fmt_num(ctrl2.x),
+                            fmt_num(ctrl2.y),
+                            fmt_num(to.x),
+                            fmt_num(to.y)
+                        );
+                    }
+                    PathSegment::ArcTo {
+                        rx,
+                        ry,
+                        x_axis_rotation_deg,
+                        large_arc,
+                        sweep,
+                        to,
+                    } => {
+                        let _ = write!(
+                            d,
+                            "A {} {} {} {} {} {} {}",
+                            fmt_num(*rx),
+                            fmt_num(*ry),
+                            fmt_num(*x_axis_rotation_deg),
+                            if *large_arc { 1 } else { 0 },
+                            if *sweep { 1 } else { 0 },
+                            fmt_num(to.x),
+                            fmt_num(to.y)
+                        );
+                    }
+                    PathSegment::Close => d.push('Z'),
+                }
+            }
+            let _ = writeln!(out, "  <path{id_attr} d=\"{d}\"{paint} />");
+        }
+    }
+}
+
+fn write_bg(out: &mut String, doc: &VectorDocument, bg: Rgba8) {
+    let shape = Shape::solid(
+        Some("background".to_string()),
+        Primitive::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: doc.width,
+            height: doc.height,
+            rx: 0.0,
+            ry: 0.0,
+        },
+        bg,
+    );
+    write_shape(out, &shape);
+}
+
+/// Serializes a `VectorDocument` IR into an SVG 1.1 string preserving native geometric primitives.
+pub fn export_svg(doc: &VectorDocument) -> String {
+    let w = fmt_num(doc.width);
+    let h = fmt_num(doc.height);
+    let mut out = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">\n"
+    );
+    if let Some(bg) = doc.background {
+        write_bg(&mut out, doc, bg);
+    }
+    for shape in &doc.shapes {
+        write_shape(&mut out, shape);
+    }
+    out.push_str("</svg>\n");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ir::Point;
+
+    #[test]
+    fn exports_all_primitives_cleanly() {
+        let mut doc = VectorDocument::new(256.0, 256.0);
+        doc.background = Some(Rgba8::rgb(255, 255, 255));
+        doc.shapes.push(Shape::solid(
+            Some("c1".into()),
+            Primitive::Circle {
+                cx: 128.0,
+                cy: 128.0,
+                r: 64.0,
+            },
+            Rgba8::rgb(220, 40, 40),
+        ));
+        doc.shapes.push(Shape::solid(
+            Some("e1".into()),
+            Primitive::Ellipse {
+                cx: 100.0,
+                cy: 100.0,
+                rx: 40.0,
+                ry: 20.0,
+                rotation_deg: 35.0,
+            },
+            Rgba8::rgb(30, 120, 220),
+        ));
+        doc.shapes.push(Shape::solid(
+            Some("r1".into()),
+            Primitive::Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 80.0,
+                height: 40.0,
+                rx: 8.0,
+                ry: 8.0,
+            },
+            Rgba8::rgb(20, 180, 90),
+        ));
+        doc.shapes.push(Shape::solid(
+            Some("poly1".into()),
+            Primitive::Polygon {
+                points: vec![
+                    Point::new(0.0, 0.0),
+                    Point::new(20.0, 0.0),
+                    Point::new(10.0, 15.0),
+                ],
+            },
+            Rgba8::rgb(0, 0, 0),
+        ));
+        doc.shapes.push(Shape {
+            id: Some("path1".into()),
+            primitive: Primitive::Path {
+                segments: vec![
+                    PathSegment::MoveTo {
+                        to: Point::new(10.0, 10.0),
+                    },
+                    PathSegment::CubicTo {
+                        ctrl1: Point::new(20.0, 5.0),
+                        ctrl2: Point::new(30.0, 25.0),
+                        to: Point::new(40.0, 10.0),
+                    },
+                    PathSegment::Close,
+                ],
+            },
+            fill: None,
+            fill_rule: FillRule::NonZero,
+            stroke: Some(StrokeStyle {
+                color: Rgba8::rgb(17, 17, 17),
+                width: 3.0,
+            }),
+        });
+
+        let svg = export_svg(&doc);
+        assert!(svg.contains("<circle id=\"c1\" cx=\"128\" cy=\"128\" r=\"64\" fill=\"#dc2828\" />"));
+        assert!(svg.contains("<ellipse id=\"e1\" cx=\"100\" cy=\"100\" rx=\"40\" ry=\"20\" transform=\"rotate(35 100 100)\""));
+        assert!(svg.contains("<rect id=\"r1\" x=\"10\" y=\"20\" width=\"80\" height=\"40\" rx=\"8\" ry=\"8\""));
+        assert!(svg.contains("<polygon id=\"poly1\" points=\"0,0 20,0 10,15\""));
+        assert!(svg.contains("<path id=\"path1\" d=\"M 10 10 C 20 5 30 25 40 10 Z\" fill=\"none\" stroke=\"#111111\" stroke-width=\"3\""));
+    }
+
+    #[test]
+    fn exports_evenodd_fill_rule() {
+        let mut doc = VectorDocument::new(64.0, 64.0);
+        doc.shapes.push(Shape {
+            id: Some("ring".into()),
+            primitive: Primitive::Path {
+                segments: vec![
+                    PathSegment::MoveTo { to: Point::new(0.0, 0.0) },
+                    PathSegment::LineTo { to: Point::new(64.0, 0.0) },
+                    PathSegment::LineTo { to: Point::new(64.0, 64.0) },
+                    PathSegment::Close,
+                ],
+            },
+            fill: Some(FillStyle::Solid(Rgba8::rgb(10, 20, 30))),
+            fill_rule: FillRule::EvenOdd,
+            stroke: None,
+        });
+        let svg = export_svg(&doc);
+        assert!(svg.contains("fill-rule=\"evenodd\""));
+    }
+}

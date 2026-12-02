@@ -1,0 +1,292 @@
+use anyhow::{anyhow, bail, Context, Result};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use clap::{Parser, Subcommand};
+use engines::{available_engines, create_engine};
+use ir::{EngineConfig, RasterImage, StructuralStats};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::Read;
+use std::path::PathBuf;
+use std::time::Instant;
+use svg_export::export_svg;
+use tiny_http::{Header, Method, Request, Response, StatusCode};
+
+const INDEX_HTML: &str = include_str!("../../ui/index.html");
+
+#[derive(Parser)]
+#[command(name = "vectorizer-app", about = "Lokal Vectorizer AI — CLI & Local Web UI")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Vectorizes a raster image (PNG/JPG/WEBP) into an SVG file.
+    Vectorize {
+        input: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "open_vectorizer")]
+        engine: String,
+        #[arg(long, default_value = "auto")]
+        profile: String,
+        #[arg(long)]
+        colors: Option<usize>,
+        #[arg(long, default_value_t = 0.6)]
+        detail: f32,
+        #[arg(long, default_value_t = 0.5)]
+        smoothness: f32,
+        #[arg(long, default_value_t = 1.5)]
+        tolerance: f32,
+        #[arg(long, default_value_t = 4)]
+        speckle: usize,
+        #[arg(long)]
+        cutout: bool,
+    },
+    /// Starts the interactive local Web UI server.
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 3000)]
+        port: u16,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+struct VectorizeRequestPayload {
+    image_base64: String,
+    #[serde(default = "default_engine_name")]
+    engine: String,
+    #[serde(default)]
+    config: EngineConfig,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompareRequestPayload {
+    image_base64: String,
+    #[serde(default)]
+    config: EngineConfig,
+}
+
+fn default_engine_name() -> String {
+    "open_vectorizer".to_string()
+}
+
+#[derive(Debug, Serialize)]
+struct VectorizeResponsePayload {
+    engine: String,
+    width: u32,
+    height: u32,
+    svg: String,
+    stats: StructuralStats,
+    svg_bytes: usize,
+    runtime_ms: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct HealthPayload {
+    status: &'static str,
+    engines: &'static [&'static str],
+}
+
+#[derive(Debug, Serialize)]
+struct ErrorPayload {
+    error: String,
+}
+
+fn decode_raster_bytes(bytes: &[u8]) -> Result<RasterImage> {
+    let img = image::load_from_memory(bytes)
+        .context("failed to decode raster image (supported: PNG, JPEG, WEBP)")?
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    RasterImage::new_rgba(w, h, img.into_raw()).map_err(|e| anyhow!("{e}"))
+}
+
+fn decode_base64_image(raw_b64: &str) -> Result<RasterImage> {
+    let trimmed = raw_b64.trim();
+    let b64_part = match trimmed.find("base64,") {
+        Some(idx) => &trimmed[idx + "base64,".len()..],
+        None => trimmed,
+    };
+    let bytes = BASE64
+        .decode(b64_part)
+        .context("invalid base64 image payload")?;
+    decode_raster_bytes(&bytes)
+}
+
+fn run_single_engine(
+    engine_name: &str,
+    raster: &RasterImage,
+    cfg: &EngineConfig,
+) -> Result<VectorizeResponsePayload> {
+    let eng = create_engine(engine_name).ok_or_else(|| {
+        anyhow!(
+            "unknown engine '{engine_name}' (available: {})",
+            available_engines().join(", ")
+        )
+    })?;
+    let t0 = Instant::now();
+    let doc = eng
+        .vectorize(raster, cfg)
+        .map_err(|e| anyhow!("vectorization failed: {e}"))?;
+    let runtime_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let stats = doc.structural_stats();
+    let svg = export_svg(&doc);
+    let svg_bytes = svg.len();
+    Ok(VectorizeResponsePayload {
+        engine: eng.name().to_string(),
+        width: raster.width,
+        height: raster.height,
+        svg,
+        stats,
+        svg_bytes,
+        runtime_ms,
+    })
+}
+
+fn json_response<T: Serialize>(status: u16, body: &T) -> Response<std::io::Cursor<Vec<u8>>> {
+    let json = serde_json::to_string(body).unwrap_or_else(|_| "{}".to_string());
+    let header = Header::from_bytes("Content-Type", "application/json; charset=utf-8").unwrap();
+    Response::from_string(json)
+        .with_status_code(StatusCode(status))
+        .with_header(header)
+}
+
+fn read_body_string(req: &mut Request, max_bytes: usize) -> Result<String> {
+    let mut buf = Vec::new();
+    let mut reader = req.as_reader().take((max_bytes + 1) as u64);
+    reader.read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        bail!("request payload exceeds limit of {max_bytes} bytes");
+    }
+    Ok(String::from_utf8(buf).context("request body must be UTF-8 JSON")?)
+}
+
+fn handle_request(mut req: Request) {
+    let method = req.method().clone();
+    let url = req.url().split('?').next().unwrap_or("/").to_string();
+
+    let res = match (method, url.as_str()) {
+        (Method::Get, "/") | (Method::Get, "/index.html") => {
+            let ct = Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap();
+            Response::from_string(INDEX_HTML)
+                .with_status_code(StatusCode(200))
+                .with_header(ct)
+        }
+        (Method::Get, "/api/health") => {
+            let payload = HealthPayload {
+                status: "ok",
+                engines: available_engines(),
+            };
+            json_response(200, &payload)
+        }
+        (Method::Post, "/api/vectorize") => {
+            match read_body_string(&mut req, 32 * 1024 * 1024)
+                .and_then(|s| serde_json::from_str::<VectorizeRequestPayload>(&s).map_err(Into::into))
+                .and_then(|p| {
+                    let raster = decode_base64_image(&p.image_base64)?;
+                    run_single_engine(&p.engine, &raster, &p.config)
+                }) {
+                Ok(out) => json_response(200, &out),
+                Err(err) => json_response(400, &ErrorPayload { error: err.to_string() }),
+            }
+        }
+        (Method::Post, "/api/compare") => {
+            match read_body_string(&mut req, 32 * 1024 * 1024)
+                .and_then(|s| serde_json::from_str::<CompareRequestPayload>(&s).map_err(Into::into))
+                .and_then(|p| {
+                    let raster = decode_base64_image(&p.image_base64)?;
+                    let mut results = Vec::new();
+                    for name in available_engines() {
+                        results.push(run_single_engine(name, &raster, &p.config)?);
+                    }
+                    Ok(results)
+                }) {
+                Ok(out) => json_response(200, &out),
+                Err(err) => json_response(400, &ErrorPayload { error: err.to_string() }),
+            }
+        }
+        _ => json_response(
+            404,
+            &ErrorPayload {
+                error: format!("route not found: {url}"),
+            },
+        ),
+    };
+
+    let _ = req.respond(res);
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Vectorize {
+            input,
+            output,
+            engine,
+            profile,
+            colors,
+            detail,
+            smoothness,
+            tolerance,
+            speckle,
+            cutout,
+        } => {
+            let bytes = fs::read(&input)
+                .with_context(|| format!("failed to read input {}", input.display()))?;
+            let raster = decode_raster_bytes(&bytes)?;
+            let cfg = EngineConfig {
+                profile,
+                max_colors: colors,
+                preserve_primitives: true,
+                detail,
+                smoothness,
+                tolerance,
+                filter_speckle: speckle,
+                cutout,
+            };
+            let res = run_single_engine(&engine, &raster, &cfg)?;
+            if let Some(parent) = output.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            fs::write(&output, &res.svg)?;
+            println!(
+                "Vectorized {} -> {} | engine={} shapes={} nodes={} size={}B time={:.2}ms",
+                input.display(),
+                output.display(),
+                res.engine,
+                res.stats.shape_count,
+                res.stats.node_count,
+                res.svg_bytes,
+                res.runtime_ms
+            );
+        }
+        Commands::Serve { host, port } => {
+            let addr = format!("{host}:{port}");
+            let server = tiny_http::Server::http(&addr)
+                .map_err(|e| anyhow!("failed to bind HTTP server at {addr}: {e}"))?;
+            println!("Lokal Vectorizer AI Web UI hazır -> http://{addr}");
+            println!("Durdurmak için Ctrl+C");
+            for req in server.incoming_requests() {
+                handle_request(req);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_and_engine_wiring_smoke() {
+        let raster = RasterImage::new_rgba(16, 16, vec![200u8; 16 * 16 * 4]).unwrap();
+        let res = run_single_engine("open_vectorizer", &raster, &EngineConfig::default()).unwrap();
+        assert!(res.svg.starts_with("<svg"));
+    }
+}

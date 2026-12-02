@@ -1,0 +1,333 @@
+pub mod color;
+
+pub use color::Rgba8;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Point {
+    pub const fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum PathSegment {
+    MoveTo {
+        to: Point,
+    },
+    LineTo {
+        to: Point,
+    },
+    QuadTo {
+        ctrl: Point,
+        to: Point,
+    },
+    CubicTo {
+        ctrl1: Point,
+        ctrl2: Point,
+        to: Point,
+    },
+    ArcTo {
+        rx: f64,
+        ry: f64,
+        x_axis_rotation_deg: f64,
+        large_arc: bool,
+        sweep: bool,
+        to: Point,
+    },
+    Close,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Primitive {
+    Circle {
+        cx: f64,
+        cy: f64,
+        r: f64,
+    },
+    Ellipse {
+        cx: f64,
+        cy: f64,
+        rx: f64,
+        ry: f64,
+        rotation_deg: f64,
+    },
+    Rect {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        rx: f64,
+        ry: f64,
+    },
+    Polygon {
+        points: Vec<Point>,
+    },
+    Path {
+        segments: Vec<PathSegment>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FillRule {
+    #[default]
+    NonZero,
+    EvenOdd,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "color", rename_all = "snake_case")]
+pub enum FillStyle {
+    Solid(Rgba8),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrokeStyle {
+    pub color: Rgba8,
+    pub width: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Shape {
+    pub id: Option<String>,
+    pub primitive: Primitive,
+    pub fill: Option<FillStyle>,
+    #[serde(default)]
+    pub fill_rule: FillRule,
+    pub stroke: Option<StrokeStyle>,
+}
+
+impl Shape {
+    pub fn solid(id: Option<String>, primitive: Primitive, color: Rgba8) -> Self {
+        Self {
+            id,
+            primitive,
+            fill: Some(FillStyle::Solid(color)),
+            fill_rule: FillRule::NonZero,
+            stroke: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuralStats {
+    pub shape_count: usize,
+    pub circle_count: usize,
+    pub ellipse_count: usize,
+    pub rect_count: usize,
+    pub rounded_rect_count: usize,
+    pub polygon_count: usize,
+    pub path_count: usize,
+    pub node_count: usize,
+    pub corner_count_hint: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VectorDocument {
+    pub width: f64,
+    pub height: f64,
+    pub background: Option<Rgba8>,
+    pub shapes: Vec<Shape>,
+}
+
+impl VectorDocument {
+    pub fn new(width: f64, height: f64) -> Self {
+        Self {
+            width,
+            height,
+            background: None,
+            shapes: Vec::new(),
+        }
+    }
+
+    pub fn structural_stats(&self) -> StructuralStats {
+        let mut stats = StructuralStats::default();
+        for shape in &self.shapes {
+            stats.shape_count += 1;
+            match &shape.primitive {
+                Primitive::Circle { .. } => {
+                    stats.circle_count += 1;
+                    stats.node_count += 1;
+                }
+                Primitive::Ellipse { .. } => {
+                    stats.ellipse_count += 1;
+                    stats.node_count += 1;
+                }
+                Primitive::Rect { rx, ry, .. } => {
+                    stats.rect_count += 1;
+                    if *rx > 1e-6 || *ry > 1e-6 {
+                        stats.rounded_rect_count += 1;
+                    }
+                    stats.node_count += 4;
+                }
+                Primitive::Polygon { points } => {
+                    stats.polygon_count += 1;
+                    stats.node_count += points.len();
+                }
+                Primitive::Path { segments } => {
+                    stats.path_count += 1;
+                    stats.node_count += segments
+                        .iter()
+                        .filter(|seg| !matches!(seg, PathSegment::Close))
+                        .count();
+                }
+            }
+        }
+        stats
+    }
+}
+
+/// Straight (non-premultiplied) RGBA8 raster image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RasterImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl RasterImage {
+    pub fn new_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, EngineError> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| EngineError::InvalidInput("image dimensions overflow".into()))?;
+        if rgba.len() != expected {
+            return Err(EngineError::InvalidInput(format!(
+                "expected {expected} RGBA bytes for {width}x{height}, got {}",
+                rgba.len()
+            )));
+        }
+        Ok(Self {
+            width,
+            height,
+            rgba,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EngineConfig {
+    pub profile: String,
+    pub max_colors: Option<usize>,
+    pub preserve_primitives: bool,
+    pub detail: f32,
+    pub smoothness: f32,
+    pub tolerance: f32,
+    pub filter_speckle: usize,
+    pub cutout: bool,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            profile: "auto".to_string(),
+            max_colors: None,
+            preserve_primitives: true,
+            detail: 0.6,
+            smoothness: 0.5,
+            tolerance: 1.5,
+            filter_speckle: 4,
+            cutout: false,
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error("invalid raster input: {0}")]
+    InvalidInput(String),
+    #[error("vectorization failed: {0}")]
+    Processing(String),
+}
+
+/// Shared interface implemented by our custom geometry engine as well as baseline/fallback engines (VTracer, Open Vectorizer).
+pub trait VectorizerEngine: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn vectorize(
+        &self,
+        image: &RasterImage,
+        config: &EngineConfig,
+    ) -> Result<VectorDocument, EngineError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn structural_stats_counts_primitives_and_nodes() {
+        let mut doc = VectorDocument::new(100.0, 100.0);
+        doc.shapes.push(Shape::solid(
+            Some("c".into()),
+            Primitive::Circle {
+                cx: 50.0,
+                cy: 50.0,
+                r: 20.0,
+            },
+            Rgba8::rgb(255, 0, 0),
+        ));
+        doc.shapes.push(Shape::solid(
+            Some("r".into()),
+            Primitive::Rect {
+                x: 10.0,
+                y: 10.0,
+                width: 30.0,
+                height: 20.0,
+                rx: 4.0,
+                ry: 4.0,
+            },
+            Rgba8::rgb(0, 255, 0),
+        ));
+        doc.shapes.push(Shape::solid(
+            Some("poly".into()),
+            Primitive::Polygon {
+                points: vec![
+                    Point::new(0.0, 0.0),
+                    Point::new(10.0, 0.0),
+                    Point::new(5.0, 10.0),
+                ],
+            },
+            Rgba8::rgb(0, 0, 255),
+        ));
+        doc.shapes.push(Shape {
+            id: Some("p".into()),
+            primitive: Primitive::Path {
+                segments: vec![
+                    PathSegment::MoveTo {
+                        to: Point::new(0.0, 0.0),
+                    },
+                    PathSegment::LineTo {
+                        to: Point::new(50.0, 0.0),
+                    },
+                    PathSegment::Close,
+                ],
+            },
+            fill: None,
+            fill_rule: FillRule::NonZero,
+            stroke: Some(StrokeStyle {
+                color: Rgba8::rgb(0, 0, 0),
+                width: 2.0,
+            }),
+        });
+
+        let stats = doc.structural_stats();
+        assert_eq!(stats.shape_count, 4);
+        assert_eq!(stats.circle_count, 1);
+        assert_eq!(stats.ellipse_count, 0);
+        assert_eq!(stats.rect_count, 1);
+        assert_eq!(stats.rounded_rect_count, 1);
+        assert_eq!(stats.polygon_count, 1);
+        assert_eq!(stats.path_count, 1);
+        assert_eq!(stats.node_count, 1 + 4 + 3 + 2);
+    }
+}
