@@ -38,5 +38,6 @@
 | Component | License (SPDX) | Phase | Notes |
 | --- | --- | --- | --- |
 | `VectorCleanNet` (`models/vector_clean_v1.onnx`, `models/vector_clean_v1.vcw`) | `MIT OR Apache-2.0` | Faz 3 | Self-trained compact flat-graphic restoration model trained exclusively on procedural synthetic pairs |
+| `StructureHintNet` (`models/structure_hint_v1.onnx`, `models/structure_hint_v1.vcw`) | `MIT OR Apache-2.0` | Faz 4 | Self-trained corner & straight-vs-curve structural hint predictor trained on isolated procedural shapes |
 | `PyTorch`, `numpy`, `pillow`, `opencv-python-headless`, `onnx`, `onnxruntime` | `BSD-3-Clause` / `MIT` / `Apache-2.0` / `HPND` | Faz 3 | Offline training & ONNX export toolchain (`ml/.venv/`, not linked into Rust binary) |
 | `realesr-animevideov3` (Real-ESRGAN) | `BSD-3-Clause` | Faz 3 | Optional external animation upscaler reference (no GPL) |
