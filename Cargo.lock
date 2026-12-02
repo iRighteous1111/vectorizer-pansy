@@ -201,6 +201,7 @@ dependencies = [
  "geom",
  "ir",
  "png2svg-core",
+ "preprocess",
  "svg-export",
  "vtracer",
 ]
@@ -557,6 +558,15 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "preprocess"
+version = "0.1.0"
+dependencies = [
+ "ir",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
