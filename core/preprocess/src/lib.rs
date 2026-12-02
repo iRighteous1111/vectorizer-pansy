@@ -1,11 +1,13 @@
 pub mod gate;
 pub mod net;
+pub mod struct_net;
 
 use std::borrow::Cow;
 
 use gate::{analyze_degradation, DegradationMetrics};
-use ir::{EngineConfig, RasterImage};
+use ir::{EngineConfig, RasterImage, StructureHints};
 use net::VectorCleanNet;
+use struct_net::StructureHintNet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreprocessMode {
@@ -66,6 +68,18 @@ pub fn preprocess_image<'a>(
     )
 }
 
+/// Predict structural sharp-corner and straight-vs-curved boundary maps (`StructureHints`)
+/// for geometry fitting. Disabled when `ai_preprocess == "off"` or in pixel/photo profiles.
+pub fn predict_structure_hints(img: &RasterImage, cfg: &EngineConfig) -> Option<StructureHints> {
+    if PreprocessMode::from_config(cfg) == PreprocessMode::Off
+        || cfg.profile == "pixel"
+        || cfg.profile == "photo"
+    {
+        return None;
+    }
+    Some(StructureHintNet::global().predict_hints(img))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +111,28 @@ mod tests {
         assert!(
             max_abs_diff < 1e-4,
             "Rust vs ONNX Runtime max_abs_diff={max_abs_diff} exceeded 1e-4"
+        );
+    }
+
+    #[test]
+    fn rust_struct_net_matches_onnx_parity_fixture() {
+        let json = include_str!("../../../models/struct_parity_fixture.json");
+        let fixture: ParityFixture =
+            serde_json::from_str(json).expect("valid structure parity fixture JSON");
+        let net = StructureHintNet::global();
+        let rust_out = net.forward_chw(&fixture.input_chw, fixture.height, fixture.width);
+        assert_eq!(rust_out.len(), fixture.output_chw.len());
+
+        let mut max_abs_diff = 0.0f32;
+        for (a, b) in rust_out.iter().zip(fixture.output_chw.iter()) {
+            let d = (a - b).abs();
+            if d > max_abs_diff {
+                max_abs_diff = d;
+            }
+        }
+        assert!(
+            max_abs_diff < 1e-4,
+            "StructureHintNet Rust vs ONNX Runtime max_abs_diff={max_abs_diff} exceeded 1e-4"
         );
     }
 

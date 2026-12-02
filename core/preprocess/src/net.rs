@@ -7,11 +7,37 @@ const MODEL_BYTES: &[u8] = include_bytes!("../../../models/vector_clean_v1.vcw")
 static GLOBAL_NET: OnceLock<VectorCleanNet> = OnceLock::new();
 
 #[derive(Debug)]
-struct ConvLayer {
-    out_c: usize,
-    in_c: usize,
-    weight: Vec<f32>, // [out_c, in_c, 9]
-    bias: Vec<f32>,   // [out_c]
+pub(crate) struct ConvLayer {
+    pub(crate) out_c: usize,
+    pub(crate) in_c: usize,
+    pub(crate) weight: Vec<f32>, // [out_c, in_c, 9]
+    pub(crate) bias: Vec<f32>,   // [out_c]
+}
+
+pub(crate) fn load_vcw_layers(bytes: &[u8], expected_layers: usize) -> Result<Vec<ConvLayer>, String> {
+    if bytes.len() < 8 || &bytes[0..4] != b"VCW1" {
+        return Err("invalid VCW1 header".to_string());
+    }
+    let mut off = 4usize;
+    let layer_count = read_u32(bytes, &mut off)? as usize;
+    let mut convs = Vec::with_capacity(layer_count);
+    for _ in 0..layer_count {
+        let out_c = read_u32(bytes, &mut off)? as usize;
+        let in_c = read_u32(bytes, &mut off)? as usize;
+        let w_len = out_c * in_c * 9;
+        let weight = read_f32_vec(bytes, &mut off, w_len)?;
+        let bias = read_f32_vec(bytes, &mut off, out_c)?;
+        convs.push(ConvLayer {
+            out_c,
+            in_c,
+            weight,
+            bias,
+        });
+    }
+    if convs.len() != expected_layers {
+        return Err(format!("expected {expected_layers} conv layers, got {}", convs.len()));
+    }
+    Ok(convs)
 }
 
 /// Pure-Rust inference engine for `VectorCleanNet` (~145K params).
@@ -26,29 +52,9 @@ impl VectorCleanNet {
     }
 
     pub fn from_vcw_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < 8 || &bytes[0..4] != b"VCW1" {
-            return Err("invalid VCW1 header".to_string());
-        }
-        let mut off = 4usize;
-        let layer_count = read_u32(bytes, &mut off)? as usize;
-        let mut convs = Vec::with_capacity(layer_count);
-        for _ in 0..layer_count {
-            let out_c = read_u32(bytes, &mut off)? as usize;
-            let in_c = read_u32(bytes, &mut off)? as usize;
-            let w_len = out_c * in_c * 9;
-            let weight = read_f32_vec(bytes, &mut off, w_len)?;
-            let bias = read_f32_vec(bytes, &mut off, out_c)?;
-            convs.push(ConvLayer {
-                out_c,
-                in_c,
-                weight,
-                bias,
-            });
-        }
-        if convs.len() != 13 {
-            return Err(format!("expected 13 conv layers, got {}", convs.len()));
-        }
-        Ok(Self { convs })
+        Ok(Self {
+            convs: load_vcw_layers(bytes, 13)?,
+        })
     }
 
     /// Run `VectorCleanNet` on CHW float32 tensor `[3, h, w]` where `h` and `w` are even.
@@ -249,7 +255,7 @@ impl VectorCleanNet {
     }
 }
 
-fn tile_starts(len: usize, tile: usize, stride: usize) -> Vec<usize> {
+pub(crate) fn tile_starts(len: usize, tile: usize, stride: usize) -> Vec<usize> {
     if len <= tile {
         return vec![0];
     }
@@ -267,7 +273,7 @@ fn tile_starts(len: usize, tile: usize, stride: usize) -> Vec<usize> {
 }
 
 #[inline]
-fn blend_weight(pos: usize, len: usize, has_prev: bool, has_next: bool, overlap: usize) -> f32 {
+pub(crate) fn blend_weight(pos: usize, len: usize, has_prev: bool, has_next: bool, overlap: usize) -> f32 {
     let mut wt = 1.0f32;
     if has_prev && pos < overlap {
         wt = wt.min((pos as f32 + 0.5) / overlap as f32);
@@ -279,7 +285,7 @@ fn blend_weight(pos: usize, len: usize, has_prev: bool, has_next: bool, overlap:
     wt.max(1e-3)
 }
 
-fn res_block(c1: &ConvLayer, c2: &ConvLayer, x: &[f32], h: usize, w: usize) -> Vec<f32> {
+pub(crate) fn res_block(c1: &ConvLayer, c2: &ConvLayer, x: &[f32], h: usize, w: usize) -> Vec<f32> {
     let mid = conv3x3(c1, x, h, w, true);
     let mut out = conv3x3(c2, &mid, h, w, false);
     for i in 0..out.len() {
@@ -288,7 +294,7 @@ fn res_block(c1: &ConvLayer, c2: &ConvLayer, x: &[f32], h: usize, w: usize) -> V
     out
 }
 
-fn conv3x3(layer: &ConvLayer, input: &[f32], h: usize, w: usize, leaky: bool) -> Vec<f32> {
+pub(crate) fn conv3x3(layer: &ConvLayer, input: &[f32], h: usize, w: usize, leaky: bool) -> Vec<f32> {
     let plane = h * w;
     let out_c = layer.out_c;
     let mut out = vec![0.0f32; out_c * plane];
@@ -413,7 +419,7 @@ fn sample_3x3(in_plane: &[f32], h: usize, w: usize, y: usize, x: usize, k: &[f32
     sum
 }
 
-fn avg_pool2x2(src: &[f32], c: usize, h: usize, w: usize) -> Vec<f32> {
+pub(crate) fn avg_pool2x2(src: &[f32], c: usize, h: usize, w: usize) -> Vec<f32> {
     let hs = h / 2;
     let ws = w / 2;
     let in_plane = h * w;
@@ -433,7 +439,7 @@ fn avg_pool2x2(src: &[f32], c: usize, h: usize, w: usize) -> Vec<f32> {
     out
 }
 
-fn upsample_bilinear2x(src: &[f32], c: usize, hs: usize, ws: usize) -> Vec<f32> {
+pub(crate) fn upsample_bilinear2x(src: &[f32], c: usize, hs: usize, ws: usize) -> Vec<f32> {
     let h = hs * 2;
     let w = ws * 2;
     let in_plane = hs * ws;

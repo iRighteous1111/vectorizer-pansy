@@ -214,6 +214,51 @@ impl RasterImage {
     }
 }
 
+/// Dense per-pixel AI structural guidance maps (sharp corners + straight-vs-curved boundary cues).
+#[derive(Debug, Clone)]
+pub struct StructureHints {
+    pub width: u32,
+    pub height: u32,
+    pub corner_map: Vec<f32>,
+    pub straight_map: Vec<f32>,
+}
+
+impl StructureHints {
+    #[inline]
+    pub fn sample_corner(&self, x: f64, y: f64) -> f32 {
+        sample_bilinear(&self.corner_map, self.width as usize, self.height as usize, x, y)
+    }
+
+    #[inline]
+    pub fn sample_straight(&self, x: f64, y: f64) -> f32 {
+        sample_bilinear(&self.straight_map, self.width as usize, self.height as usize, x, y)
+    }
+}
+
+#[inline]
+fn sample_bilinear(map: &[f32], w: usize, h: usize, x: f64, y: f64) -> f32 {
+    if w == 0 || h == 0 || map.len() < w * h {
+        return 0.0;
+    }
+    let cx = x.clamp(0.0, (w - 1) as f64);
+    let cy = y.clamp(0.0, (h - 1) as f64);
+    let x0 = cx.floor() as usize;
+    let y0 = cy.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let wx = (cx - x0 as f64) as f32;
+    let wy = (cy - y0 as f64) as f32;
+
+    let v00 = map[y0 * w + x0];
+    let v10 = map[y0 * w + x1];
+    let v01 = map[y1 * w + x0];
+    let v11 = map[y1 * w + x1];
+
+    let top = v00 * (1.0 - wx) + v10 * wx;
+    let bot = v01 * (1.0 - wx) + v11 * wx;
+    top * (1.0 - wy) + bot * wy
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EngineConfig {
