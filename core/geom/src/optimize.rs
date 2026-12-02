@@ -1,5 +1,8 @@
-use crate::palette::{composite_on_white, pixel_rgba};
-use ir::{Primitive, RasterImage, Rgba8};
+use crate::fit::{FittedEdge, FittedSegment};
+use crate::graph::{GraphEdge, OUTSIDE_LABEL};
+use crate::palette::{composite_on_white, pixel_rgba, Palette};
+use crate::segment::TRANSPARENT_LABEL;
+use ir::{Point, Primitive, RasterImage, Rgba8};
 
 #[inline]
 fn signed_dist_primitive(prim: &Primitive, px: f64, py: f64) -> Option<f64> {
@@ -355,4 +358,245 @@ pub fn refine_primitive(
     }
 
     best
+}
+
+#[inline]
+fn eval_cubic_pt(p0: Point, p1: Point, p2: Point, p3: Point, t: f64) -> Point {
+    let mt = 1.0 - t;
+    let mt2 = mt * mt;
+    let t2 = t * t;
+    let a = mt2 * mt;
+    let b = 3.0 * mt2 * t;
+    let c = 3.0 * mt * t2;
+    let d = t2 * t;
+    Point::new(
+        p0.x * a + p1.x * b + p2.x * c + p3.x * d,
+        p0.y * a + p1.y * b + p2.y * c + p3.y * d,
+    )
+}
+
+#[inline]
+fn resolve_label_rgb(label: u16, palette: &Palette) -> Option<Rgba8> {
+    if label == OUTSIDE_LABEL {
+        None
+    } else if label == TRANSPARENT_LABEL {
+        Some(Rgba8::rgb(255, 255, 255))
+    } else {
+        palette.colors.get(label as usize).copied()
+    }
+}
+
+/// Evaluate local sub-pixel linear-sRGB coverage error for a single cubic `p0 -> c1 -> c2 -> to`
+/// against the given boundary pixel band (`left_rgb` sits on the left normal `(T.y, -T.x)`).
+fn score_cubic_band(
+    img: &RasterImage,
+    p0: Point,
+    c1: Point,
+    c2: Point,
+    to: Point,
+    left_rgb: Rgba8,
+    right_rgb: Rgba8,
+    band_pixels: &[(usize, usize)],
+) -> f64 {
+    if band_pixels.is_empty() {
+        return 0.0;
+    }
+
+    const N_CHORDS: usize = 8;
+    let mut poly = [Point::new(0.0, 0.0); N_CHORDS + 1];
+    poly[0] = p0;
+    for k in 1..N_CHORDS {
+        poly[k] = eval_cubic_pt(p0, c1, c2, to, k as f64 / N_CHORDS as f64);
+    }
+    poly[N_CHORDS] = to;
+
+    let mut total_err = 0.0;
+    for &(px, py) in band_pixels {
+        let obs = composite_on_white(pixel_rgba(img, px, py));
+
+        let signed_dist_at = |qx: f64, qy: f64| -> f64 {
+            let mut best_d2 = f64::MAX;
+            let mut best_sd = 0.0;
+            for k in 0..N_CHORDS {
+                let a = poly[k];
+                let b = poly[k + 1];
+                let dx = b.x - a.x;
+                let dy = b.y - a.y;
+                let len2 = dx * dx + dy * dy;
+                if len2 <= 1e-12 {
+                    continue;
+                }
+                let t = (((qx - a.x) * dx + (qy - a.y) * dy) / len2).clamp(0.0, 1.0);
+                let proj_x = a.x + t * dx;
+                let proj_y = a.y + t * dy;
+                let vx = qx - proj_x;
+                let vy = qy - proj_y;
+                let d2 = vx * vx + vy * vy;
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    let inv_l = 1.0 / len2.sqrt();
+                    // Left-side unit normal for tangent (dx, dy) in screen coords (x right, y down) is (dy, -dx).
+                    best_sd = (vx * dy - vy * dx) * inv_l;
+                }
+            }
+            best_sd
+        };
+
+        let sd_center = signed_dist_at(px as f64 + 0.5, py as f64 + 0.5);
+        let cov = if sd_center >= 0.9 {
+            1.0
+        } else if sd_center <= -0.9 {
+            0.0
+        } else {
+            let mut inside = 0usize;
+            for sy in 0..3 {
+                let y = py as f64 + (sy as f64 + 0.5) / 3.0;
+                for sx in 0..3 {
+                    let x = px as f64 + (sx as f64 + 0.5) / 3.0;
+                    if signed_dist_at(x, y) >= 0.0 {
+                        inside += 1;
+                    }
+                }
+            }
+            inside as f64 / 9.0
+        };
+
+        let pred_r = left_rgb.r as f64 * cov + right_rgb.r as f64 * (1.0 - cov);
+        let pred_g = left_rgb.g as f64 * cov + right_rgb.g as f64 * (1.0 - cov);
+        let pred_b = left_rgb.b as f64 * cov + right_rgb.b as f64 * (1.0 - cov);
+        total_err += (obs.r as f64 - pred_r).abs()
+            + (obs.g as f64 - pred_g).abs()
+            + (obs.b as f64 - pred_b).abs();
+    }
+
+    total_err / (band_pixels.len() as f64 * 3.0)
+}
+
+/// Optimize cubic Bézier control handles (`c1`, `c2`) along canonical graph edges directly
+/// against the local sRGB coverage field, keeping junction endpoints locked (zero seams).
+pub fn optimize_fitted_edges(
+    img: &RasterImage,
+    edges: &[GraphEdge],
+    fitted: &mut [FittedEdge],
+    palette: &Palette,
+    is_pixel_mode: bool,
+) {
+    if is_pixel_mode {
+        return;
+    }
+    let w = img.width as isize;
+    let h = img.height as isize;
+
+    for (edge, fe) in edges.iter().zip(fitted.iter_mut()) {
+        if edge.touches_border || fe.segments.is_empty() {
+            continue;
+        }
+        let (Some(left_rgb), Some(right_rgb)) = (
+            resolve_label_rgb(edge.left_label, palette),
+            resolve_label_rgb(edge.right_label, palette),
+        ) else {
+            continue;
+        };
+        let cdiff = left_rgb.r.abs_diff(right_rgb.r)
+            .max(left_rgb.g.abs_diff(right_rgb.g))
+            .max(left_rgb.b.abs_diff(right_rgb.b));
+        if cdiff < 12 {
+            continue;
+        }
+
+        let mut cur = fe.start;
+        for seg in &mut fe.segments {
+            if let FittedSegment::Cubic { c1, c2, to } = *seg {
+                if (to.x - cur.x).hypot(to.y - cur.y) < 3.0 {
+                    cur = to;
+                    continue;
+                }
+
+                let mut band_pixels: Vec<(usize, usize)> = Vec::new();
+                for k in 0..=10 {
+                    let pt = eval_cubic_pt(cur, c1, c2, to, k as f64 / 10.0);
+                    let cx = pt.x.floor() as isize;
+                    let cy = pt.y.floor() as isize;
+                    for dy in -1..=1 {
+                        let py = cy + dy;
+                        if py < 0 || py >= h {
+                            continue;
+                        }
+                        for dx in -1..=1 {
+                            let px = cx + dx;
+                            if px >= 0 && px < w {
+                                let pair = (px as usize, py as usize);
+                                if !band_pixels.contains(&pair) {
+                                    band_pixels.push(pair);
+                                }
+                            }
+                        }
+                    }
+                }
+                if band_pixels.len() < 4 {
+                    cur = to;
+                    continue;
+                }
+
+                let orig_c1 = c1;
+                let orig_c2 = c2;
+                let mut cur_c1 = c1;
+                let mut cur_c2 = c2;
+                let mut best = score_cubic_band(
+                    img,
+                    cur,
+                    cur_c1,
+                    cur_c2,
+                    to,
+                    left_rgb,
+                    right_rgb,
+                    &band_pixels,
+                );
+
+                for &step in &[0.25f64, 0.10f64] {
+                    for idx in 0..4 {
+                        for &sign in &[-step, step] {
+                            let mut cand_c1 = cur_c1;
+                            let mut cand_c2 = cur_c2;
+                            match idx {
+                                0 => cand_c1.x += sign,
+                                1 => cand_c1.y += sign,
+                                2 => cand_c2.x += sign,
+                                _ => cand_c2.y += sign,
+                            }
+                            if (cand_c1.x - orig_c1.x).hypot(cand_c1.y - orig_c1.y) > 1.25
+                                || (cand_c2.x - orig_c2.x).hypot(cand_c2.y - orig_c2.y) > 1.25
+                            {
+                                continue;
+                            }
+                            let s = score_cubic_band(
+                                img,
+                                cur,
+                                cand_c1,
+                                cand_c2,
+                                to,
+                                left_rgb,
+                                right_rgb,
+                                &band_pixels,
+                            );
+                            if s + 1e-4 < best {
+                                best = s;
+                                cur_c1 = cand_c1;
+                                cur_c2 = cand_c2;
+                            }
+                        }
+                    }
+                }
+
+                *seg = FittedSegment::Cubic {
+                    c1: cur_c1,
+                    c2: cur_c2,
+                    to,
+                };
+            }
+            cur = match *seg {
+                FittedSegment::Line { to } | FittedSegment::Cubic { to, .. } => to,
+            };
+        }
+    }
 }

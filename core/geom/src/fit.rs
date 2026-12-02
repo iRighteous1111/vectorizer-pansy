@@ -1,5 +1,5 @@
 use crate::graph::GraphEdge;
-use ir::{EngineConfig, PathSegment, Point};
+use ir::{EngineConfig, PathSegment, Point, StructureHints};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FittedSegment {
@@ -156,8 +156,13 @@ fn eval_cubic_d2(p0: Point, p1: Point, p2: Point, p3: Point, t: f64) -> Point {
     )
 }
 
-/// Multi-scale turning-angle corner detector that ignores 1px grid staircases.
-fn detect_corners(pts: &[Point], is_closed: bool, smoothness: f32) -> Vec<usize> {
+/// Multi-scale turning-angle corner detector that combines sub-pixel geometry with optional AI hints.
+fn detect_corners(
+    pts: &[Point],
+    is_closed: bool,
+    smoothness: f32,
+    hints: Option<&StructureHints>,
+) -> Vec<usize> {
     let n = pts.len();
     if n < 5 {
         return if is_closed { vec![0] } else { vec![0, n - 1] };
@@ -167,6 +172,8 @@ fn detect_corners(pts: &[Point], is_closed: bool, smoothness: f32) -> Vec<usize>
 
     let start_i = if is_closed { 0 } else { 2 };
     let end_i = if is_closed { n } else { n.saturating_sub(2) };
+    let k_mid = if n < 28 { 3 } else { 4 };
+    let k_macro = if n < 40 { 5 } else { 6 };
 
     let angle_at = |i: usize, k: usize| -> Option<f64> {
         if !is_closed && (i < k || i + k >= n) {
@@ -191,9 +198,22 @@ fn detect_corners(pts: &[Point], is_closed: bool, smoothness: f32) -> Vec<usize>
 
     for i in start_i..end_i {
         let fine = angle_at(i, 2).unwrap_or(0.0);
-        let mid = angle_at(i, 4).or_else(|| angle_at(i, 3)).unwrap_or(fine);
-        let macro_s = angle_at(i, 7).or_else(|| angle_at(i, 5)).unwrap_or(mid);
-        scores[i] = fine.min(mid).min(macro_s * 1.15);
+        let mid = angle_at(i, k_mid).or_else(|| angle_at(i, 3)).unwrap_or(fine);
+        let macro_s = if k_macro * 2 < n / 2 {
+            angle_at(i, k_macro).unwrap_or(mid) * 1.15
+        } else {
+            mid * 1.15
+        };
+        let mut score = fine.min(mid).min(macro_s);
+        if let Some(h) = hints {
+            let c_prob = h.sample_corner(pts[i].x, pts[i].y);
+            if c_prob > 0.45 && fine >= 18.0 {
+                score += (c_prob as f64 - 0.35) * 28.0;
+            } else if c_prob < 0.12 {
+                score *= 0.88;
+            }
+        }
+        scores[i] = score;
     }
 
     // Non-maximum suppression in a 4-point window
@@ -310,12 +330,79 @@ fn reparameterize(pts: &[Point], u: &mut [f64], bez: (Point, Point, Point, Point
     }
 }
 
+fn mean_straight_prob(pts: &[Point], hints: Option<&StructureHints>) -> Option<f32> {
+    let h = hints?;
+    if pts.is_empty() {
+        return None;
+    }
+    let idxs = [
+        0,
+        pts.len() / 4,
+        pts.len() / 2,
+        (3 * pts.len()) / 4,
+        pts.len() - 1,
+    ];
+    let sum: f32 = idxs
+        .iter()
+        .map(|&i| h.sample_straight(pts[i].x, pts[i].y))
+        .sum();
+    Some(sum / idxs.len() as f32)
+}
+
+fn estimate_start_tangent(pts: &[Point]) -> Point {
+    let base = normalize(sub(pts[1], pts[0]));
+    let weights = [1.0, 0.8, 0.6, 0.4];
+    let mut acc = base;
+    for (idx, &wt) in weights.iter().enumerate().skip(1) {
+        let k = idx + 1;
+        if k >= pts.len() {
+            break;
+        }
+        let v = sub(pts[k], pts[0]);
+        let l = v.x.hypot(v.y);
+        if l < 1e-6 {
+            continue;
+        }
+        let u = Point::new(v.x / l, v.y / l);
+        if dot(u, base).clamp(-1.0, 1.0).acos().to_degrees() > 25.0 {
+            break;
+        }
+        acc = add(acc, scale(u, wt));
+    }
+    normalize(acc)
+}
+
+fn estimate_end_tangent(pts: &[Point]) -> Point {
+    let n = pts.len();
+    let base = normalize(sub(pts[n - 2], pts[n - 1]));
+    let weights = [1.0, 0.8, 0.6, 0.4];
+    let mut acc = base;
+    for (idx, &wt) in weights.iter().enumerate().skip(1) {
+        let k = idx + 1;
+        if k >= n {
+            break;
+        }
+        let v = sub(pts[n - 1 - k], pts[n - 1]);
+        let l = v.x.hypot(v.y);
+        if l < 1e-6 {
+            continue;
+        }
+        let u = Point::new(v.x / l, v.y / l);
+        if dot(u, base).clamp(-1.0, 1.0).acos().to_degrees() > 25.0 {
+            break;
+        }
+        acc = add(acc, scale(u, wt));
+    }
+    normalize(acc)
+}
+
 fn fit_cubic_span(
     pts: &[Point],
     t_hat1: Point,
     t_hat2: Point,
     tol: f64,
     depth: usize,
+    hints: Option<&StructureHints>,
     out: &mut Vec<FittedSegment>,
 ) {
     let n = pts.len();
@@ -326,12 +413,17 @@ fn fit_cubic_span(
         return;
     }
 
-    // Check if a single straight line fits within line tolerance (strict MDL simplicity check)
+    // Check if a single straight line fits within modulated MDL tolerance
     let mut max_line_err = 0.0f64;
     for &p in &pts[1..(n - 1)] {
         max_line_err = max_line_err.max(point_line_dist(p, pts[0], pts[n - 1]));
     }
-    if max_line_err <= tol * 0.65 {
+    let line_factor = match mean_straight_prob(pts, hints) {
+        Some(p) if p > 0.72 => 0.78,
+        Some(p) if p < 0.25 => 0.48,
+        _ => 0.65,
+    };
+    if max_line_err <= tol * line_factor {
         out.push(FittedSegment::Line { to: pts[n - 1] });
         return;
     }
@@ -387,8 +479,24 @@ fn fit_cubic_span(
     // G1 continuity: shared unit tangent at split point
     let t_center = normalize(sub(pts[split_idx + 1], pts[split_idx - 1]));
     let t_center_rev = scale(t_center, -1.0);
-    fit_cubic_span(&pts[..=split_idx], t_hat1, t_center_rev, tol, depth + 1, out);
-    fit_cubic_span(&pts[split_idx..], t_center, t_hat2, tol, depth + 1, out);
+    fit_cubic_span(
+        &pts[..=split_idx],
+        t_hat1,
+        t_center_rev,
+        tol,
+        depth + 1,
+        hints,
+        out,
+    );
+    fit_cubic_span(
+        &pts[split_idx..],
+        t_center,
+        t_hat2,
+        tol,
+        depth + 1,
+        hints,
+        out,
+    );
 }
 
 fn fit_pixel_polyline(pts: &[Point], is_closed: bool) -> FittedEdge {
@@ -593,12 +701,36 @@ fn simplify_segments(start: Point, mut segs: Vec<FittedSegment>, tol: f64) -> Ve
         }
     }
 
+    // Gentle axis-alignment snap on non-junction internal vertices
+    let mut cur_a = start;
+    for i in 0..segs.len().saturating_sub(1) {
+        if let FittedSegment::Line { to } = segs[i] {
+            let mut next_to = to;
+            if dist(cur_a, to) > 6.0 {
+                if (to.x - cur_a.x).abs() < 0.20 {
+                    next_to.x = cur_a.x;
+                } else if (to.y - cur_a.y).abs() < 0.20 {
+                    next_to.y = cur_a.y;
+                }
+            }
+            segs[i] = FittedSegment::Line { to: next_to };
+            cur_a = next_to;
+        } else {
+            cur_a = seg_end(segs[i]);
+        }
+    }
+
     segs
 }
 
 /// Fits a `GraphEdge` (either an open junction-to-junction span or a closed loop)
-/// into crisp lines and G1-continuous cubic Béziers.
-pub fn fit_graph_edge(edge: &GraphEdge, cfg: &EngineConfig, is_noisy: bool) -> FittedEdge {
+/// into crisp lines and G1-continuous cubic Béziers, guided by optional AI structure hints.
+pub fn fit_graph_edge(
+    edge: &GraphEdge,
+    cfg: &EngineConfig,
+    is_noisy: bool,
+    hints: Option<&StructureHints>,
+) -> FittedEdge {
     if cfg.profile == "pixel" {
         return fit_pixel_polyline(&edge.points, edge.is_closed);
     }
@@ -625,12 +757,12 @@ pub fn fit_graph_edge(edge: &GraphEdge, cfg: &EngineConfig, is_noisy: bool) -> F
         raw_pts
     };
 
-    let mut tol = (cfg.tolerance as f64 * 0.25).clamp(0.18, 1.8);
+    let mut tol = (cfg.tolerance as f64 * 0.20).clamp(0.15, 1.4);
     if is_noisy {
         tol *= 1.45;
     }
 
-    let corners = detect_corners(pts, edge.is_closed, cfg.smoothness);
+    let corners = detect_corners(pts, edge.is_closed, cfg.smoothness, hints);
     let mut segments = Vec::new();
 
     if edge.is_closed {
@@ -652,9 +784,9 @@ pub fn fit_graph_edge(edge: &GraphEdge, cfg: &EngineConfig, is_noisy: bool) -> F
                 }
             }
             if span.len() >= 2 {
-                let t1 = normalize(sub(span[1.min(span.len() - 1)], span[0]));
-                let t2 = normalize(sub(span[span.len() - 2], span[span.len() - 1]));
-                fit_cubic_span(&span, t1, t2, tol, 0, &mut segments);
+                let t1 = estimate_start_tangent(&span);
+                let t2 = estimate_end_tangent(&span);
+                fit_cubic_span(&span, t1, t2, tol, 0, hints, &mut segments);
             }
         }
         let start = pts[corners[0]];
@@ -670,9 +802,9 @@ pub fn fit_graph_edge(edge: &GraphEdge, cfg: &EngineConfig, is_noisy: bool) -> F
         let i1 = w[1];
         let span = &pts[i0..=i1];
         if span.len() >= 2 {
-            let t1 = normalize(sub(span[1.min(span.len() - 1)], span[0]));
-            let t2 = normalize(sub(span[span.len() - 2], span[span.len() - 1]));
-            fit_cubic_span(span, t1, t2, tol, 0, &mut segments);
+            let t1 = estimate_start_tangent(span);
+            let t2 = estimate_end_tangent(span);
+            fit_cubic_span(span, t1, t2, tol, 0, hints, &mut segments);
         }
     }
 

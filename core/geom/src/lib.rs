@@ -9,9 +9,9 @@ use fit::{fit_graph_edge, FittedEdge};
 use graph::{build_vector_graph, RegionLoop, OUTSIDE_LABEL};
 use ir::{
     EngineConfig, EngineError, FillRule, FillStyle, PathSegment, Primitive, RasterImage, Rgba8,
-    Shape, VectorDocument, VectorizerEngine,
+    Shape, StructureHints, VectorDocument, VectorizerEngine,
 };
-use optimize::refine_primitive;
+use optimize::{optimize_fitted_edges, refine_primitive};
 use palette::extract_palette;
 use primitives::fit_whole_primitive;
 use segment::{segment_image, TRANSPARENT_LABEL};
@@ -40,15 +40,12 @@ fn assemble_loop_segments(
     out.push(PathSegment::Close);
 }
 
-impl VectorizerEngine for VectorGraphEngine {
-    fn name(&self) -> &'static str {
-        "vector_graph"
-    }
-
-    fn vectorize(
+impl VectorGraphEngine {
+    pub fn vectorize_with_hints(
         &self,
         image: &RasterImage,
         config: &EngineConfig,
+        hints: Option<&StructureHints>,
     ) -> Result<VectorDocument, EngineError> {
         if image.width == 0 || image.height == 0 {
             return Err(EngineError::InvalidInput("empty image".into()));
@@ -59,13 +56,14 @@ impl VectorizerEngine for VectorGraphEngine {
         let label_map = segment_image(image, &palette, config);
         let vg = build_vector_graph(image, &label_map, &palette, config);
 
-        // Fit each canonical shared edge ONCE.
+        // Fit each canonical shared edge ONCE (optionally guided by Faz 4 StructureHints).
         let is_noisy = palette.interior_ratio < 0.68 && !is_pixel_mode;
-        let fitted_edges: Vec<FittedEdge> = vg
+        let mut fitted_edges: Vec<FittedEdge> = vg
             .edges
             .iter()
-            .map(|e| fit_graph_edge(e, config, is_noisy))
+            .map(|e| fit_graph_edge(e, config, is_noisy, hints))
             .collect();
+        optimize_fitted_edges(image, &vg.edges, &mut fitted_edges, &palette, is_pixel_mode);
 
         let mut doc = VectorDocument::new(image.width as f64, image.height as f64);
         let fallback_bg = palette
@@ -155,6 +153,20 @@ impl VectorizerEngine for VectorGraphEngine {
         }
 
         Ok(doc)
+    }
+}
+
+impl VectorizerEngine for VectorGraphEngine {
+    fn name(&self) -> &'static str {
+        "vector_graph"
+    }
+
+    fn vectorize(
+        &self,
+        image: &RasterImage,
+        config: &EngineConfig,
+    ) -> Result<VectorDocument, EngineError> {
+        self.vectorize_with_hints(image, config, None)
     }
 }
 
@@ -567,6 +579,33 @@ mod tests {
             assert!(rx <= 1e-6 && ry <= 1e-6, "rx={rx}, ry={ry}");
         } else {
             panic!("expected Rect primitive");
+        }
+    }
+
+    #[test]
+    fn edge_coverage_optimization_preserves_shared_seams() {
+        let w = 96u32;
+        let h = 96u32;
+        let fg = Rgba8::rgb(220, 60, 40);
+        let bg = Rgba8::rgb(250, 250, 250);
+        let img = render_aa_circle(w, h, 48.0, 48.0, 26.0, fg, bg);
+        let mut cfg = EngineConfig::default();
+        cfg.preserve_primitives = false;
+        let palette = extract_palette(&img, &cfg);
+        let lm = segment_image(&img, &palette, &cfg);
+        let vg = build_vector_graph(&img, &lm, &palette, &cfg);
+        let mut fitted: Vec<FittedEdge> = vg
+            .edges
+            .iter()
+            .map(|e| fit_graph_edge(e, &cfg, false, None))
+            .collect();
+        let before = fitted.clone();
+        optimize_fitted_edges(&img, &vg.edges, &mut fitted, &palette, false);
+
+        for (fe, b) in fitted.iter().zip(before.iter()) {
+            assert_eq!(fe.start, b.start);
+            assert_eq!(fe.end_point(), b.end_point());
+            assert_eq!(fe.reversed().reversed(), *fe);
         }
     }
 }

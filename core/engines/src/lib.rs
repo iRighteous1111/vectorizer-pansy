@@ -6,10 +6,10 @@ pub use open_vectorizer_engine::OpenVectorizerEngine;
 pub use vtracer_engine::VTracerEngine;
 
 use ir::{EngineConfig, EngineError, RasterImage, VectorDocument, VectorizerEngine};
-use preprocess::preprocess_image;
+use preprocess::{predict_structure_hints, preprocess_image};
 
-/// Wrapper around `VectorGraphEngine` that runs Faz 3 AI cleanup before vectorization
-/// unless the clean-input bypass gate or `config.ai_preprocess` disables it.
+/// Wrapper around `VectorGraphEngine` that runs Faz 3 AI cleanup (with bypass gate)
+/// and Faz 4 `StructureHintNet` structural hints before classical vectorization.
 pub struct VectorGraphAiEngine;
 
 impl VectorizerEngine for VectorGraphAiEngine {
@@ -23,7 +23,8 @@ impl VectorizerEngine for VectorGraphAiEngine {
         config: &EngineConfig,
     ) -> Result<VectorDocument, EngineError> {
         let (cleaned, _outcome) = preprocess_image(image, config);
-        VectorGraphEngine.vectorize(&cleaned, config)
+        let hints = predict_structure_hints(&cleaned, config);
+        VectorGraphEngine.vectorize_with_hints(&cleaned, config, hints.as_ref())
     }
 }
 
