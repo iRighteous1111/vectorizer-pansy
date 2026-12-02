@@ -225,6 +225,7 @@ pub struct EngineConfig {
     pub tolerance: f32,
     pub filter_speckle: usize,
     pub cutout: bool,
+    pub strip_background: bool,
 }
 
 impl Default for EngineConfig {
@@ -238,6 +239,7 @@ impl Default for EngineConfig {
             tolerance: 1.5,
             filter_speckle: 4,
             cutout: false,
+            strip_background: false,
         }
     }
 }

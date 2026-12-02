@@ -278,6 +278,7 @@ fn main() -> Result<()> {
                 tolerance,
                 filter_speckle: speckle,
                 cutout,
+                strip_background: false,
             };
             let res = run_single_engine(&engine, &raster, &cfg)?;
             if let Some(parent) = output.parent() {

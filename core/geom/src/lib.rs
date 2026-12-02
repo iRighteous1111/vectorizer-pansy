@@ -14,7 +14,7 @@ use ir::{
 use optimize::refine_primitive;
 use palette::extract_palette;
 use primitives::fit_whole_primitive;
-use segment::segment_image;
+use segment::{segment_image, TRANSPARENT_LABEL};
 
 /// Faz 2 classical sub-pixel geometry engine with Oklab palette clustering,
 /// sRGB linear-blend coverage positioning, shared-edge Vector Graph, and
@@ -67,12 +67,12 @@ impl VectorizerEngine for VectorGraphEngine {
             .collect();
 
         let mut doc = VectorDocument::new(image.width as f64, image.height as f64);
-        let bg_color = palette
+        let fallback_bg = palette
             .background_idx
             .map(|idx| palette.colors[idx])
             .unwrap_or(Rgba8::rgb(255, 255, 255));
 
-        if !palette.has_transparency {
+        if !palette.has_transparency && !config.strip_background {
             if let Some(bg_idx) = palette.background_idx {
                 doc.background = Some(palette.colors[bg_idx]);
             }
@@ -82,22 +82,35 @@ impl VectorizerEngine for VectorGraphEngine {
 
         for (r_idx, region) in vg.regions.iter().enumerate() {
             let fg_color = palette.colors[region.label as usize];
-            let bg_ref = bg_color;
 
-            // Isolated single-loop shape with no junctions (bordered only by background/outside):
-            // attempt whole-contour primitive recognition + local sRGB coverage refinement.
+            // Any single closed non-border loop with no cut holes (whether bordered by
+            // background, transparency, or an enclosing parent shape) can use whole-contour
+            // native primitive fitting + local sRGB coverage refinement.
             let is_isolated_loop = region.holes.is_empty()
                 && region.outer.edges.len() == 1
                 && {
                     let e = &vg.edges[region.outer.edges[0].edge_id];
-                    let bg_u16 = palette.background_idx.map(|i| i as u16);
-                    e.is_closed
-                        && !e.touches_border
-                        && ((Some(e.left_label) == bg_u16 || e.left_label == OUTSIDE_LABEL)
-                            || (Some(e.right_label) == bg_u16 || e.right_label == OUTSIDE_LABEL))
+                    e.is_closed && !e.touches_border
                 };
 
             if config.preserve_primitives && is_isolated_loop {
+                let e = &vg.edges[region.outer.edges[0].edge_id];
+                let other = if e.left_label == region.label {
+                    e.right_label
+                } else {
+                    e.left_label
+                };
+                let bg_ref = if other != TRANSPARENT_LABEL
+                    && other != OUTSIDE_LABEL
+                    && (other as usize) < palette.colors.len()
+                {
+                    palette.colors[other as usize]
+                } else if palette.has_transparency {
+                    Rgba8::rgb(255, 255, 255)
+                } else {
+                    fallback_bg
+                };
+
                 if let Some(prim) =
                     fit_whole_primitive(&region.outer.points, prim_tol, is_pixel_mode)
                 {
@@ -375,5 +388,104 @@ mod tests {
             err_srgb < err_oklab,
             "expected srgb coverage error ({err_srgb}) < oklab blend error ({err_oklab})"
         );
+    }
+
+    #[test]
+    fn transparent_png_preserves_opaque_white_shapes() {
+        let w = 64u32;
+        let h = 64u32;
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for py in 0..h {
+            for px in 0..w {
+                let d = ((px as f64 + 0.5) - 32.0).hypot((py as f64 + 0.5) - 32.0);
+                if d <= 12.0 {
+                    // Opaque white inner circle
+                    rgba.extend_from_slice(&[255, 255, 255, 255]);
+                } else if d <= 24.0 {
+                    // Opaque red outer ring
+                    rgba.extend_from_slice(&[220, 40, 40, 255]);
+                } else {
+                    // Transparent canvas
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        let img = RasterImage::new_rgba(w, h, rgba).unwrap();
+        let doc = VectorGraphEngine
+            .vectorize(&img, &EngineConfig::default())
+            .unwrap();
+        assert!(doc.background.is_none(), "transparent PNG must not emit opaque background");
+        let has_white = doc.shapes.iter().any(|s| {
+            matches!(s.fill, Some(FillStyle::Solid(c)) if c.r >= 250 && c.g >= 250 && c.b >= 250)
+        });
+        assert!(has_white, "opaque white shape inside transparent PNG must be preserved");
+    }
+
+    #[test]
+    fn recovers_rotated_ellipse_primitive() {
+        let w = 128u32;
+        let h = 128u32;
+        let fg = Rgba8::rgb(67, 56, 202);
+        let bg = Rgba8::rgb(246, 248, 252);
+        let th = 35.0_f64.to_radians();
+        let ct = th.cos();
+        let st = th.sin();
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for py in 0..h {
+            for px in 0..w {
+                let mut inside = 0usize;
+                for sy in 0..4 {
+                    let y = py as f64 + (sy as f64 + 0.5) * 0.25 - 64.0;
+                    for sx in 0..4 {
+                        let x = px as f64 + (sx as f64 + 0.5) * 0.25 - 64.0;
+                        let u = x * ct + y * st;
+                        let v = -x * st + y * ct;
+                        if (u / 44.0).powi(2) + (v / 19.0).powi(2) <= 1.0 {
+                            inside += 1;
+                        }
+                    }
+                }
+                let cov = inside as f32 / 16.0;
+                let c = srgb_linear_blend(fg, bg, cov);
+                rgba.extend_from_slice(&[c.r, c.g, c.b, 255]);
+            }
+        }
+        let img = RasterImage::new_rgba(w, h, rgba).unwrap();
+        let doc = VectorGraphEngine
+            .vectorize(&img, &EngineConfig::default())
+            .unwrap();
+        let stats = doc.structural_stats();
+        assert_eq!(stats.ellipse_count, 1, "got {:?}", doc.shapes);
+    }
+
+    #[test]
+    fn concentric_circles_stack_as_native_primitives() {
+        let w = 128u32;
+        let h = 128u32;
+        let bg = Rgba8::rgb(255, 255, 255);
+        let navy = Rgba8::rgb(20, 42, 86);
+        let coral = Rgba8::rgb(235, 78, 66);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for py in 0..h {
+            for px in 0..w {
+                let d = ((px as f64 + 0.5) - 64.0).hypot((py as f64 + 0.5) - 64.0);
+                let c = if d <= 17.0 {
+                    coral
+                } else if d <= 33.0 {
+                    bg
+                } else if d <= 48.0 {
+                    navy
+                } else {
+                    bg
+                };
+                rgba.extend_from_slice(&[c.r, c.g, c.b, 255]);
+            }
+        }
+        let img = RasterImage::new_rgba(w, h, rgba).unwrap();
+        let doc = VectorGraphEngine
+            .vectorize(&img, &EngineConfig::default())
+            .unwrap();
+        let stats = doc.structural_stats();
+        assert_eq!(stats.circle_count, 3, "expected 3 concentric circles, got {:?}", doc.shapes);
     }
 }

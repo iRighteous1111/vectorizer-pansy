@@ -159,14 +159,14 @@ fn eval_cubic_d2(p0: Point, p1: Point, p2: Point, p3: Point, t: f64) -> Point {
 /// Multi-scale turning-angle corner detector that ignores 1px grid staircases.
 fn detect_corners(pts: &[Point], is_closed: bool, smoothness: f32) -> Vec<usize> {
     let n = pts.len();
-    if n < 7 {
+    if n < 5 {
         return if is_closed { vec![0] } else { vec![0, n - 1] };
     }
     let thresh_deg = 24.0 + smoothness.clamp(0.0, 1.0) as f64 * 36.0;
     let mut scores = vec![0.0f64; n];
 
-    let start_i = if is_closed { 0 } else { 3 };
-    let end_i = if is_closed { n } else { n.saturating_sub(3) };
+    let start_i = if is_closed { 0 } else { 2 };
+    let end_i = if is_closed { n } else { n.saturating_sub(2) };
 
     let angle_at = |i: usize, k: usize| -> Option<f64> {
         if !is_closed && (i < k || i + k >= n) {
@@ -182,7 +182,7 @@ fn detect_corners(pts: &[Point], is_closed: bool, smoothness: f32) -> Vec<usize>
         let v2 = sub(next, cur);
         let l1 = v1.x.hypot(v1.y);
         let l2 = v2.x.hypot(v2.y);
-        if l1 < 1.2 || l2 < 1.2 {
+        if l1 < 1.0 || l2 < 1.0 {
             return None;
         }
         let cos_a = (dot(v1, v2) / (l1 * l2)).clamp(-1.0, 1.0);
@@ -190,11 +190,9 @@ fn detect_corners(pts: &[Point], is_closed: bool, smoothness: f32) -> Vec<usize>
     };
 
     for i in start_i..end_i {
-        // Require consistency between medium (k=3/4) and macro (k=6/8) scales
-        // so unit grid staircases on diagonal lines never trigger false corners.
-        let fine = angle_at(i, 3).or_else(|| angle_at(i, 2)).unwrap_or(0.0);
-        let mid = angle_at(i, 5).or_else(|| angle_at(i, 4)).unwrap_or(fine);
-        let macro_s = angle_at(i, 8).or_else(|| angle_at(i, 6)).unwrap_or(mid);
+        let fine = angle_at(i, 2).unwrap_or(0.0);
+        let mid = angle_at(i, 4).or_else(|| angle_at(i, 3)).unwrap_or(fine);
+        let macro_s = angle_at(i, 7).or_else(|| angle_at(i, 5)).unwrap_or(mid);
         scores[i] = fine.min(mid).min(macro_s * 1.15);
     }
 
@@ -330,17 +328,10 @@ fn fit_cubic_span(
 
     // Check if a single straight line fits within line tolerance (strict MDL simplicity check)
     let mut max_line_err = 0.0f64;
-    let mut sq_line_err = 0.0f64;
     for &p in &pts[1..(n - 1)] {
-        let d = point_line_dist(p, pts[0], pts[n - 1]);
-        max_line_err = max_line_err.max(d);
-        sq_line_err += d * d;
+        max_line_err = max_line_err.max(point_line_dist(p, pts[0], pts[n - 1]));
     }
-    let rms_line_err = (sq_line_err / (n - 2).max(1) as f64).sqrt();
-    let chord_len = dist(pts[0], pts[n - 1]);
-    if max_line_err <= tol * 0.65
-        || (chord_len >= 12.0 && max_line_err <= 1.02 && rms_line_err <= 0.55)
-    {
+    if max_line_err <= tol * 0.65 {
         out.push(FittedSegment::Line { to: pts[n - 1] });
         return;
     }
@@ -377,14 +368,14 @@ fn fit_cubic_span(
             });
             return;
         }
-        if max_err > tol * 4.0 && depth < 6 {
+        if max_err > tol * 4.0 && depth < 8 {
             break;
         }
         reparameterize(pts, &mut u, bez);
         bez = generate_cubic(pts, &u, t_hat1, t_hat2);
     }
 
-    if max_err <= tol * 1.15 || depth >= 6 || split_idx == 0 || split_idx >= n - 1 {
+    if max_err <= tol * 1.15 || depth >= 8 || split_idx == 0 || split_idx >= n - 1 {
         out.push(FittedSegment::Cubic {
             c1: bez.1,
             c2: bez.2,
@@ -451,7 +442,7 @@ pub fn fit_graph_edge(edge: &GraphEdge, cfg: &EngineConfig) -> FittedEdge {
         };
     }
 
-    let tol = (cfg.tolerance as f64 * 0.45).clamp(0.25, 2.5);
+    let tol = (cfg.tolerance as f64 * 0.24).clamp(0.18, 1.8);
     let corners = detect_corners(pts, edge.is_closed, cfg.smoothness);
     let mut segments = Vec::new();
 

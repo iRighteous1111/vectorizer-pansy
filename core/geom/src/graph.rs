@@ -1,5 +1,5 @@
 use crate::palette::Palette;
-use crate::segment::{subpixel_crossing, LabelMap};
+use crate::segment::{subpixel_crossing, LabelMap, TRANSPARENT_LABEL};
 use ir::{EngineConfig, Point, RasterImage};
 use std::collections::{HashMap, VecDeque};
 
@@ -26,6 +26,8 @@ pub struct RegionLoop {
     pub edges: Vec<SignedEdge>,
     pub area: f64,
     pub points: Vec<Point>,
+    /// True if this loop borders transparent space or a skipped background region (so a hole must be cut via EvenOdd).
+    pub must_cut: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -178,6 +180,13 @@ fn bbox_area(pts: &[Point]) -> f64 {
     (max_x - min_x).max(0.0) * (max_y - min_y).max(0.0)
 }
 
+struct ComponentRaw {
+    label: u16,
+    pixels: Vec<usize>,
+    touches_border: bool,
+    skipped: bool,
+}
+
 /// Builds a shared-edge Vector Graph from the labeled segmentation map.
 pub fn build_vector_graph(
     img: &RasterImage,
@@ -305,7 +314,6 @@ pub fn build_vector_graph(
                     break;
                 }
 
-                // Degree == 2 guaranteed on non-junction vertex
                 let step = adj[nxt_v]
                     .iter()
                     .copied()
@@ -395,12 +403,11 @@ pub fn build_vector_graph(
         });
     }
 
-    // 3. Connected component BFS per non-background region and boundary loop assembly.
+    // 3. Connected component BFS: determine which components are skipped background vs kept shapes.
     let mut visited = vec![false; w * h];
     let mut queue = VecDeque::new();
-    let mut comp_pixels = Vec::new();
-    let mut comp_mask = vec![false; w * h];
-    let mut regions = Vec::new();
+    let mut raw_comps: Vec<ComponentRaw> = Vec::new();
+    let mut is_skipped_bg = vec![false; w * h];
 
     for start in 0..(w * h) {
         if visited[start] {
@@ -409,12 +416,12 @@ pub fn build_vector_graph(
         let label = lm.labels[start];
         visited[start] = true;
         queue.clear();
-        comp_pixels.clear();
+        let mut pixels = Vec::new();
         queue.push_back(start);
 
         let mut touches_border = false;
         while let Some(pos) = queue.pop_front() {
-            comp_pixels.push(pos);
+            pixels.push(pos);
             let x = pos % w;
             let y = pos / w;
             if x == 0 || y == 0 || x + 1 == w || y + 1 == h {
@@ -438,71 +445,90 @@ pub fn build_vector_graph(
             }
         }
 
-        // Skip outer background region (already represented by doc.background or transparent canvas).
-        if palette.background_idx == Some(label as usize) {
+        let is_bg_color = palette.background_idx == Some(label as usize);
+        let skipped = label == TRANSPARENT_LABEL
+            || (is_bg_color && (touches_border || cfg.strip_background));
+
+        if skipped {
+            for &pos in &pixels {
+                is_skipped_bg[pos] = true;
+            }
+        }
+
+        raw_comps.push(ComponentRaw {
+            label,
+            pixels,
+            touches_border,
+            skipped,
+        });
+    }
+
+    // 4. Trace boundary loops for every non-skipped component.
+    let mut comp_mask = vec![false; w * h];
+    let mut regions = Vec::new();
+
+    for comp in raw_comps {
+        if comp.skipped {
             continue;
         }
 
-        for &pos in &comp_pixels {
+        for &pos in &comp.pixels {
             comp_mask[pos] = true;
         }
 
-        // Collect all directed unit boundary steps keeping component on the RIGHT.
-        // Direction codes: 0=Right (+x), 1=Down (+y), 2=Left (-x), 3=Up (-y).
-        let mut dir_steps: Vec<(usize, usize, u8, usize, bool)> = Vec::new();
+        // (u, v, dir, crack_idx, step_fwd, borders_skipped_bg)
+        let mut dir_steps: Vec<(usize, usize, u8, usize, bool, bool)> = Vec::new();
         let mut out_map: HashMap<usize, Vec<usize>> = HashMap::new();
 
-        for &pos in &comp_pixels {
+        for &pos in &comp.pixels {
             let x = pos % w;
             let y = pos / w;
 
-            // Top: (x, y) -> (x+1, y) if top pixel not in comp
             if y == 0 || !comp_mask[pos - w] {
                 let u = vid(x, y, w1);
                 let v = vid(x + 1, y, w1);
                 let ci = edge_lookup[&(u, v)];
+                let b_skip = y == 0 || is_skipped_bg[pos - w];
                 let idx = dir_steps.len();
-                dir_steps.push((u, v, 0, ci, true));
+                dir_steps.push((u, v, 0, ci, true, b_skip));
                 out_map.entry(u).or_default().push(idx);
             }
-            // Right: (x+1, y) -> (x+1, y+1)
             if x + 1 == w || !comp_mask[pos + 1] {
                 let u = vid(x + 1, y, w1);
                 let v = vid(x + 1, y + 1, w1);
                 let ci = edge_lookup[&(u, v)];
+                let b_skip = x + 1 == w || is_skipped_bg[pos + 1];
                 let idx = dir_steps.len();
-                dir_steps.push((u, v, 1, ci, true));
+                dir_steps.push((u, v, 1, ci, true, b_skip));
                 out_map.entry(u).or_default().push(idx);
             }
-            // Bottom: (x+1, y+1) -> (x, y+1)
             if y + 1 == h || !comp_mask[pos + w] {
                 let u = vid(x, y + 1, w1);
                 let v = vid(x + 1, y + 1, w1);
                 let ci = edge_lookup[&(u, v)];
+                let b_skip = y + 1 == h || is_skipped_bg[pos + w];
                 let idx = dir_steps.len();
-                dir_steps.push((v, u, 2, ci, false));
+                dir_steps.push((v, u, 2, ci, false, b_skip));
                 out_map.entry(v).or_default().push(idx);
             }
-            // Left: (x, y+1) -> (x, y)
             if x == 0 || !comp_mask[pos - 1] {
                 let u = vid(x, y, w1);
                 let v = vid(x, y + 1, w1);
                 let ci = edge_lookup[&(u, v)];
+                let b_skip = x == 0 || is_skipped_bg[pos - 1];
                 let idx = dir_steps.len();
-                dir_steps.push((v, u, 3, ci, false));
+                dir_steps.push((v, u, 3, ci, false, b_skip));
                 out_map.entry(v).or_default().push(idx);
             }
         }
 
-        for &pos in &comp_pixels {
+        for &pos in &comp.pixels {
             comp_mask[pos] = false;
         }
 
         let mut step_used = vec![false; dir_steps.len()];
         let mut loops: Vec<RegionLoop> = Vec::new();
 
-        // Pass 0: start from junction vertices so loops never split a GraphEdge across wrap-around.
-        // Pass 1: remaining pure closed loops with no junctions.
         for pass in 0..2 {
             for start_si in 0..dir_steps.len() {
                 if step_used[start_si] {
@@ -515,10 +541,12 @@ pub fn build_vector_graph(
                 let start_v = dir_steps[start_si].0;
                 let mut loop_pts: Vec<Point> = Vec::new();
                 let mut signed_edges: Vec<SignedEdge> = Vec::new();
+                let mut must_cut = false;
 
                 loop {
                     step_used[cur_si] = true;
-                    let (u, v, in_dir, ci, step_fwd) = dir_steps[cur_si];
+                    let (u, v, in_dir, ci, step_fwd, b_skip) = dir_steps[cur_si];
+                    must_cut |= b_skip;
                     loop_pts.push(vertices[u]);
 
                     let ce = crack_to_edge[ci];
@@ -534,8 +562,6 @@ pub fn build_vector_graph(
                         break;
                     }
 
-                    // Pick next unused outgoing step from `v`; on pinch vertex prefer left-most turn
-                    // keeping interior on the right: priority relative to `in_dir`: (in_dir+3)%4, in_dir, (in_dir+1)%4, (in_dir+2)%4
                     let cands = match out_map.get(&v) {
                         Some(c) => c,
                         None => break,
@@ -572,6 +598,7 @@ pub fn build_vector_graph(
                         edges: signed_edges,
                         area,
                         points: loop_pts,
+                        must_cut,
                     });
                 }
             }
@@ -581,23 +608,23 @@ pub fn build_vector_graph(
             continue;
         }
 
-        // Largest positive-area loop is the outer contour; negative-area loops are holes.
         loops.sort_by(|a, b| b.area.partial_cmp(&a.area).unwrap_or(std::cmp::Ordering::Equal));
         let outer = loops.remove(0);
-        let holes = loops;
+        // Only keep holes that border skipped background / transparent cutouts;
+        // holes completely filled by opaque child shapes will be covered by those children cleanly.
+        let holes: Vec<RegionLoop> = loops.into_iter().filter(|h| h.must_cut).collect();
         let b_area = bbox_area(&outer.points);
 
         regions.push(Region {
-            label,
-            area_px: comp_pixels.len(),
-            touches_border,
+            label: comp.label,
+            area_px: comp.pixels.len(),
+            touches_border: comp.touches_border,
             bbox_area: b_area,
             outer,
             holes,
         });
     }
 
-    // Paint larger / outer regions first so inner regions sit cleanly on top.
     regions.sort_by(|a, b| {
         b.bbox_area
             .partial_cmp(&a.bbox_area)

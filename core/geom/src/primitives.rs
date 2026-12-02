@@ -308,21 +308,21 @@ fn try_fit_ellipse(pts: &[Point], tol: f64) -> Option<Primitive> {
     let ct = theta.cos();
     let st = theta.sin();
 
-    let mut u_sq = 0.0;
-    let mut v_sq = 0.0;
+    let mut max_u = 0.0f64;
+    let mut max_v = 0.0f64;
     for p in pts {
         let dx = p.x - cx;
         let dy = p.y - cy;
-        let u = dx * ct + dy * st;
-        let v = -dx * st + dy * ct;
-        u_sq += u * u;
-        v_sq += v * v;
+        let u = (dx * ct + dy * st).abs();
+        let v = (-dx * st + dy * ct).abs();
+        max_u = max_u.max(u);
+        max_v = max_v.max(v);
     }
-    let mut rx = (2.0 * u_sq / n).sqrt().max(2.0);
-    let mut ry = (2.0 * v_sq / n).sqrt().max(2.0);
+    let mut rx = max_u.max(2.0);
+    let mut ry = max_v.max(2.0);
 
     // Coordinate descent refinement over (cx, cy, rx, ry, theta)
-    for step in [0.5, 0.15, 0.05] {
+    for step in [1.0, 0.35, 0.10, 0.03] {
         let ang_step = step * 0.03;
         for _ in 0..4 {
             let mut cur = ellipse_residual(pts, cx, cy, rx, ry, theta).0;
@@ -473,8 +473,20 @@ fn try_fit_polygon(pts: &[Point], tol: f64) -> Option<Primitive> {
     for k in 0..pts.len() {
         rotated.push(pts[(i0 + k) % pts.len()]);
     }
+    let has_subpixel = pts
+        .iter()
+        .any(|p| (p.x - p.x.round()).abs() > 0.02 || (p.y - p.y.round()).abs() > 0.02);
+    let eps = if has_subpixel {
+        (tol * 0.55).max(0.50)
+    } else {
+        (tol * 0.85).max(1.05)
+    };
+    let max_allowed = if has_subpixel {
+        (tol * 0.65).max(0.65)
+    } else {
+        (tol * 1.05).max(1.35)
+    };
     let split = (i1 + pts.len() - i0) % pts.len();
-    let eps = (tol * 0.85).max(1.05);
     let mut h1 = Vec::new();
     let mut h2 = Vec::new();
     dp_open(&rotated[..=split], eps, &mut h1);
@@ -485,8 +497,6 @@ fn try_fit_polygon(pts: &[Point], tol: f64) -> Option<Primitive> {
     let mut poly = Vec::new();
     poly.extend_from_slice(&h1[..h1.len().saturating_sub(1)]);
     poly.extend_from_slice(&h2[..h2.len().saturating_sub(1)]);
-
-    let max_allowed = (tol * 1.05).max(1.35);
 
     // Greedily prune redundant vertices as long as all contour points stay within `max_allowed`.
     // Choose the vertex whose removal causes the smallest increase in max deviation from `pts`.
@@ -539,6 +549,11 @@ fn try_fit_polygon(pts: &[Point], tol: f64) -> Option<Primitive> {
         }
     }
 
+    let rms_allowed = if has_subpixel {
+        (tol * 0.38).max(0.38)
+    } else {
+        (tol * 0.55).max(0.65)
+    };
     let mut max_dev = 0.0f64;
     let mut sq_dev = 0.0f64;
     for &p in pts {
@@ -555,7 +570,7 @@ fn try_fit_polygon(pts: &[Point], tol: f64) -> Option<Primitive> {
         }
     }
     let rms = (sq_dev / pts.len() as f64).sqrt();
-    if rms > (tol * 0.55).max(0.65) {
+    if rms > rms_allowed {
         return None;
     }
 
