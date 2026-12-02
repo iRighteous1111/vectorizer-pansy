@@ -1,53 +1,48 @@
 # Lokal Vectorizer AI
 
-Yerel olarak çalışan, yüksek kaliteli **Raster → Vector (SVG)** dönüştürme motoru, benchmark altyapısı ve yerel web arayüzü.
+Local raster-to-SVG vectorizer built in Rust with a shared-edge Vector Graph engine, native geometric primitives (`<circle>`, `<ellipse>`, `<rect>`, `<polygon>`), and a minimalist local Web UI.
 
-> **Durum:** Faz 0 (Benchmark & Vector IR) + Faz 1 (VTracer 1.0 & Open Vectorizer Baseline + Yerel Web UI) tamamlandı. Yol haritası için [ROADMAP.md](ROADMAP.md) dosyasına bakın.
+## Quick Start
 
-## Mimari
+**Prerequisites:** [Rust](https://rustup.rs/) (`cargo` & `rustc`).
 
-```text
-Girdi (PNG / JPG / WEBP)
-  │
-  ├─[Faz 3] AI Ön İşleme (planlı — ONNX)
-  ├─[Faz 4] AI Yapı Tahmini (planlı — ONNX)
-  │
-  ├─[VectorizerEngine Trait → Ortak Vector IR]
-  │     ├── Open Vectorizer (MIT)          → sub-pixel kapsama + primitive (circle/ellipse/rect)
-  │     ├── VTracer 1.0 (MIT/Apache-2.0)   → stacked & cutout/mosaic (fotoğraf yedeği dahil)
-  │     └── [Faz 2] Özel Geometri Motoru   → paylaşılan kenarlı Vector Graph + Oklab/sRGB
-  │
-  └─[Ortak Exporter] → SVG (primitive korumalı)
+### 1. Clone and enter the repository
+```bash
+git clone https://github.com/iRighteous1111/vectorizer-pansy.git
+cd vectorizer-pansy
 ```
 
-## Hızlı Başlangıç
+### 2. Launch the Local Web UI
+```bash
+cargo run --release -p vectorizer-app
+```
+This starts the local server at `http://127.0.0.1:3000` and opens your default browser automatically. Drop a PNG/JPG/WEBP image (or press `Ctrl+V`) to vectorize and download SVG.
 
-### 1. Testler
+*(Use `cargo run --release -p vectorizer-app -- serve --port 3000 --no-open` to skip opening the browser.)*
+
+### 3. Convert a file via CLI
+```bash
+cargo run --release -p vectorizer-app -- vectorize input.png -o output.svg
+```
+
+---
+
+## Engines
+
+- `vector_graph` *(default)*: Oklab interior palette, sRGB sub-pixel coverage, shared-edge Vector Graph (zero seams), native primitive detection, and cubic Bézier fairing.
+- `open_vectorizer`: MIT sub-pixel coverage baseline.
+- `vtracer_stacked` / `vtracer_cutout`: VTracer 1.0 baselines (also used as fallback for photographic inputs).
+
+## Benchmarks & Tests
+
 ```bash
 cargo test --workspace
-```
-
-### 2. Yerel Web Arayüzünü Başlat (GUI)
-```bash
-cargo run --release -p vectorizer-app -- serve --port 3000
-```
-Tarayıcıdan `http://127.0.0.1:3000` adresini açın; görsel sürükleyip bırakın (veya `Ctrl+V` ile yapıştırın), motor/parametre ayarlarını değiştirin, **Önce/Sonra kaydırıcı** ve **Tüm Motorları Kıyasla** görünümüyle sonucu anında inceleyip `.svg` indirin.
-
-### 3. CLI ile Tek Dosya Vektörleştirme
-```bash
-cargo run --release -p vectorizer-app -- vectorize data/real/fluent_rocket.png -o out.svg --engine open_vectorizer --profile logo
-```
-
-### 4. Benchmark Çalıştırma (İki Katmanlı)
-```bash
 cargo run --release -p bench -- generate-synthetic
-cargo run --release -p bench -- run --save-baseline bench/baselines/faz1_baseline.json
+cargo run --release -p bench -- run
 ```
-Rapor `bench/out/report.html` ve `bench/out/results.json` olarak üretilir.
 
-## Benchmark & Merge Kapısı Kuralı
-- **Gerçek Görsel Seti (`data/real/`) — Merge Kapısı:** Açık lisanslı (MIT / ISC / CC0) gerçek ikon, logo, illüstrasyon ve düşük çözünürlüklü JPEG örnekleri. Gerçek sette skor düşüren değişiklikler merge edilmez.
-- **Sentetik Altın Set (`data/synthetic/`) — Hızlı Geri Bildirim:** Yapısal primitive doğruluğu (`<circle>`, `<ellipse>`, `<rect>`) ve hızlı regresyon testi içindir. Seed ve üretici `ml/` eğitim setinden kesin olarak izoledir.
+The HTML benchmark report is written to `bench/out/report.html`.
 
-## Lisans
-Bu proje `MIT OR Apache-2.0` ile lisanslanmıştır ([LICENSE](LICENSE)). Tüm bağımlılıklar ve kaynak varlıkların SPDX lisans kayıtları [LICENSES.md](LICENSES.md) dosyasındadır (GPL kod kabul edilmez).
+## License
+
+Dual-licensed under `MIT OR Apache-2.0` ([LICENSE](LICENSE)). All crate and dataset licenses are tracked in [LICENSES.md](LICENSES.md).
