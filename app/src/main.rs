@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
+use std::process::Command;
 use std::time::Instant;
 use svg_export::export_svg;
 use tiny_http::{Header, Method, Request, Response, StatusCode};
@@ -15,10 +16,13 @@ use tiny_http::{Header, Method, Request, Response, StatusCode};
 const INDEX_HTML: &str = include_str!("../../ui/index.html");
 
 #[derive(Parser)]
-#[command(name = "vectorizer-app", about = "Lokal Vectorizer AI — CLI & Local Web UI")]
+#[command(
+    name = "vectorizer-app",
+    about = "Lokal Vectorizer AI — CLI & Local Web UI (defaults to `serve`)"
+)]
 struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -28,7 +32,7 @@ enum Commands {
         input: PathBuf,
         #[arg(short, long)]
         output: PathBuf,
-        #[arg(long, default_value = "open_vectorizer")]
+        #[arg(long, default_value = "vector_graph")]
         engine: String,
         #[arg(long, default_value = "auto")]
         profile: String,
@@ -45,12 +49,15 @@ enum Commands {
         #[arg(long)]
         cutout: bool,
     },
-    /// Starts the interactive local Web UI server.
+    /// Starts the local Web UI server and opens it in your default browser.
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
         #[arg(long, default_value_t = 3000)]
         port: u16,
+        /// Do not open the browser automatically.
+        #[arg(long)]
+        no_open: bool,
     },
 }
 
@@ -71,7 +78,7 @@ struct CompareRequestPayload {
 }
 
 fn default_engine_name() -> String {
-    "open_vectorizer".to_string()
+    "vector_graph".to_string()
 }
 
 #[derive(Debug, Serialize)]
@@ -94,6 +101,15 @@ struct HealthPayload {
 #[derive(Debug, Serialize)]
 struct ErrorPayload {
     error: String,
+}
+
+fn open_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = Command::new("xdg-open").arg(url).spawn();
 }
 
 fn decode_raster_bytes(bytes: &[u8]) -> Result<RasterImage> {
@@ -219,10 +235,26 @@ fn handle_request(mut req: Request) {
     let _ = req.respond(res);
 }
 
+fn serve_ui(host: &str, port: u16, no_open: bool) -> Result<()> {
+    let addr = format!("{host}:{port}");
+    let url = format!("http://{addr}");
+    let server = tiny_http::Server::http(&addr)
+        .map_err(|e| anyhow!("failed to bind HTTP server at {addr}: {e}"))?;
+    println!("Local Vectorizer Web UI running at {url}");
+    println!("Press Ctrl+C to stop");
+    if !no_open {
+        open_browser(&url);
+    }
+    for req in server.incoming_requests() {
+        handle_request(req);
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Vectorize {
+        Some(Commands::Vectorize {
             input,
             output,
             engine,
@@ -233,7 +265,7 @@ fn main() -> Result<()> {
             tolerance,
             speckle,
             cutout,
-        } => {
+        }) => {
             let bytes = fs::read(&input)
                 .with_context(|| format!("failed to read input {}", input.display()))?;
             let raster = decode_raster_bytes(&bytes)?;
@@ -265,15 +297,15 @@ fn main() -> Result<()> {
                 res.runtime_ms
             );
         }
-        Commands::Serve { host, port } => {
-            let addr = format!("{host}:{port}");
-            let server = tiny_http::Server::http(&addr)
-                .map_err(|e| anyhow!("failed to bind HTTP server at {addr}: {e}"))?;
-            println!("Lokal Vectorizer AI Web UI hazır -> http://{addr}");
-            println!("Durdurmak için Ctrl+C");
-            for req in server.incoming_requests() {
-                handle_request(req);
-            }
+        Some(Commands::Serve {
+            host,
+            port,
+            no_open,
+        }) => {
+            serve_ui(&host, port, no_open)?;
+        }
+        None => {
+            serve_ui("127.0.0.1", 3000, false)?;
         }
     }
     Ok(())
@@ -286,7 +318,7 @@ mod tests {
     #[test]
     fn cli_and_engine_wiring_smoke() {
         let raster = RasterImage::new_rgba(16, 16, vec![200u8; 16 * 16 * 4]).unwrap();
-        let res = run_single_engine("open_vectorizer", &raster, &EngineConfig::default()).unwrap();
+        let res = run_single_engine("vector_graph", &raster, &EngineConfig::default()).unwrap();
         assert!(res.svg.starts_with("<svg"));
     }
 }

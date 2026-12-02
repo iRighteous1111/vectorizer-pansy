@@ -1,275 +1,366 @@
 <!DOCTYPE html>
-<html lang="tr">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Lokal Vectorizer AI — Yerel Web UI</title>
+<title>Vectorizer</title>
 <style>
   :root {
-    --bg: #0b1020;
-    --panel: #11182c;
-    --panel-2: #18223d;
-    --border: #253358;
-    --text: #e6ecf7;
-    --muted: #93a3c4;
+    --bg: #09090b;
+    --panel: #111114;
+    --panel-2: #18181b;
+    --border: #27272a;
+    --text: #fafafa;
+    --muted: #a1a1aa;
     --accent: #38bdf8;
-    --accent-2: #818cf8;
     --good: #34d399;
-    --warn: #fbbf24;
     --danger: #f87171;
   }
   * { box-sizing: border-box; }
-  html, body { height: 100%; margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); }
-  .layout { display: grid; grid-template-columns: 320px 1fr; grid-template-rows: 54px 1fr 48px; height: 100vh; }
-  header {
-    grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between;
-    padding: 0 20px; border-bottom: 1px solid var(--border); background: #0e1528;
+  html, body {
+    height: 100%;
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
   }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
-  .brand-pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: rgba(56, 189, 248, 0.14); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.35); }
-  .top-actions { display: flex; gap: 8px; align-items: center; }
+  .layout {
+    display: grid;
+    grid-template-columns: 272px 1fr;
+    grid-template-rows: 48px 1fr 36px;
+    height: 100vh;
+  }
+  header {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+  }
+  .brand {
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .brand span {
+    font-size: 11px;
+    color: var(--muted);
+    font-weight: 500;
+  }
+  .top-actions { display: flex; gap: 8px; }
 
   aside {
-    background: var(--panel); border-right: 1px solid var(--border); padding: 16px;
-    overflow-y: auto; display: flex; flex-direction: column; gap: 14px;
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    padding: 14px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
   }
   .dropzone {
-    border: 2px dashed var(--border); border-radius: 10px; padding: 16px 12px; text-align: center;
-    cursor: pointer; transition: border-color 0.15s, background 0.15s; background: rgba(24, 34, 61, 0.45);
+    border: 1px dashed var(--border);
+    border-radius: 8px;
+    padding: 16px 10px;
+    text-align: center;
+    cursor: pointer;
+    background: var(--panel-2);
+    transition: border-color 0.15s;
   }
-  .dropzone.dragover { border-color: var(--accent); background: rgba(56, 189, 248, 0.1); }
-  .dropzone strong { display: block; font-size: 13px; margin-bottom: 4px; }
+  .dropzone.dragover { border-color: var(--accent); }
+  .dropzone strong { display: block; font-size: 12px; font-weight: 600; margin-bottom: 2px; }
   .dropzone span { font-size: 11px; color: var(--muted); }
-  .ctrl-group { display: flex; flex-direction: column; gap: 6px; }
-  .ctrl-label { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
-  .ctrl-label b { color: var(--text); font-weight: 600; }
-  select, input[type="range"] { width: 100%; }
-  select {
-    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
-    padding: 7px 10px; border-radius: 7px; font-size: 13px;
-  }
-  input[type="range"] { accent-color: var(--accent); cursor: pointer; }
-  .check-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); cursor: pointer; }
-  .btn-row { display: grid; grid-template-columns: 1fr; gap: 8px; }
-  button {
-    border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
-    padding: 8px 12px; border-radius: 7px; font-size: 13px; font-weight: 600; cursor: pointer;
-    transition: background 0.12s, border-color 0.12s;
-  }
-  button:hover:not(:disabled) { border-color: var(--accent); }
-  button:disabled { opacity: 0.45; cursor: not-allowed; }
-  button.primary { background: linear-gradient(135deg, #0284c7, #2563eb); border-color: transparent; }
-  button.primary:hover:not(:disabled) { filter: brightness(1.1); }
-  button.secondary { background: rgba(129, 140, 248, 0.16); border-color: rgba(129, 140, 248, 0.4); color: #c7d2fe; }
-  button.active { border-color: var(--accent); background: rgba(56, 189, 248, 0.16); color: var(--accent); }
 
-  main { display: flex; flex-direction: column; overflow: hidden; background: #090e1c; }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field-label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .field-label b { color: var(--text); font-weight: 500; font-family: ui-monospace, SFMono-Regular, monospace; }
+  select {
+    width: 100%;
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    padding: 7px 9px;
+    border-radius: 6px;
+    font-size: 12px;
+  }
+  input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+  details {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    background: rgba(24, 24, 27, 0.55);
+  }
+  summary {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--muted);
+    cursor: pointer;
+    user-select: none;
+  }
+  .details-body { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+  .check-row { display: flex; align-items: center; gap: 7px; font-size: 11px; color: var(--muted); cursor: pointer; }
+
+  .btn-stack { display: grid; gap: 7px; margin-top: 2px; }
+  button {
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text);
+    padding: 7px 11px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: #52525b; }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  button.primary { background: var(--text); color: #09090b; border-color: var(--text); font-weight: 600; }
+  button.primary:hover:not(:disabled) { opacity: 0.9; }
+  button.active { border-color: var(--accent); color: var(--accent); }
+
+  main { display: flex; flex-direction: column; overflow: hidden; background: var(--bg); }
   .toolbar {
-    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
-    padding: 8px 14px; border-bottom: 1px solid var(--border); background: var(--panel);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
   }
   .seg { display: flex; gap: 4px; flex-wrap: wrap; }
-  .seg button { padding: 5px 10px; font-size: 12px; font-weight: 500; }
+  .seg button { padding: 4px 9px; font-size: 11px; }
+  .bg-dot { width: 22px; height: 22px; padding: 0; border-radius: 999px; }
 
   .viewport {
-    position: relative; flex: 1; overflow: hidden; display: flex; align-items: center; justify-content: center;
+    position: relative;
+    flex: 1;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
     user-select: none;
   }
   .bg-checker {
-    background-color: #e2e8f0;
-    background-image: linear-gradient(45deg, #cbd5e1 25%, transparent 25%),
-      linear-gradient(-45deg, #cbd5e1 25%, transparent 25%),
-      linear-gradient(45deg, transparent 75%, #cbd5e1 75%),
-      linear-gradient(-45deg, transparent 75%, #cbd5e1 75%);
-    background-size: 20px 20px;
-    background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+    background-color: #e4e4e7;
+    background-image: linear-gradient(45deg, #d4d4d8 25%, transparent 25%),
+      linear-gradient(-45deg, #d4d4d8 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #d4d4d8 75%),
+      linear-gradient(-45deg, transparent 75%, #d4d4d8 75%);
+    background-size: 18px 18px;
+    background-position: 0 0, 0 9px, 9px -9px, -9px 0;
   }
   .bg-white { background: #ffffff; }
-  .bg-dark { background: #0f172a; }
+  .bg-dark { background: #09090b; }
 
   .empty-hint {
-    text-align: center; color: var(--muted); padding: 28px; background: rgba(17, 24, 44, 0.85);
-    border: 1px solid var(--border); border-radius: 12px; max-width: 420px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 12px;
+    padding: 20px 24px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: rgba(17, 17, 20, 0.9);
   }
   .stage-pan { position: relative; transform-origin: center center; cursor: grab; }
   .stage-pan:active { cursor: grabbing; }
-
-  .compare-box {
-    position: relative; box-shadow: 0 14px 40px rgba(0,0,0,0.45); border-radius: 4px; overflow: hidden;
-  }
+  .compare-box { position: relative; box-shadow: 0 12px 36px rgba(0,0,0,0.45); overflow: hidden; }
   .compare-box img, .compare-box .svg-layer { display: block; width: 100%; height: 100%; pointer-events: none; }
   .svg-layer { position: absolute; inset: 0; }
   .svg-layer svg { width: 100%; height: 100%; display: block; }
-  .wireframe svg * { fill: none !important; stroke: #ef4444 !important; stroke-width: 1.4px !important; vector-effect: non-scaling-stroke; }
+  .wireframe svg * { fill: none !important; stroke: #ef4444 !important; stroke-width: 1.25px !important; vector-effect: non-scaling-stroke; }
+
   .slider-overlay { position: absolute; inset: 0; overflow: hidden; }
-  .slider-line {
-    position: absolute; top: 0; bottom: 0; width: 2px; background: var(--accent);
-    box-shadow: 0 0 8px rgba(56,189,248,0.8); cursor: ew-resize; z-index: 10;
-  }
+  .slider-line { position: absolute; top: 0; bottom: 0; width: 1.5px; background: var(--accent); cursor: ew-resize; z-index: 10; }
   .slider-knob {
     position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
-    width: 28px; height: 28px; border-radius: 50%; background: var(--accent); color: #082f49;
-    font-weight: 800; font-size: 12px; display: flex; align-items: center; justify-content: center;
-    box-shadow: 0 2px 10px rgba(0,0,0,0.5);
+    width: 24px; height: 24px; border-radius: 50%; background: var(--accent); color: #09090b;
+    font-size: 11px; font-weight: 700; display: flex; align-items: center; justify-content: center;
   }
-  .layer-tag {
-    position: absolute; top: 8px; padding: 3px 8px; border-radius: 5px; font-size: 11px; font-weight: 700;
-    background: rgba(15,23,42,0.78); color: #fff; pointer-events: none; z-index: 5;
+  .tag {
+    position: absolute; top: 8px; padding: 2px 7px; border-radius: 4px; font-size: 10px; font-weight: 600;
+    background: rgba(9,9,11,0.75); color: #fafafa; pointer-events: none; z-index: 5;
   }
-  .tag-left { left: 8px; }
-  .tag-right { right: 8px; }
+  .tag-l { left: 8px; }
+  .tag-r { right: 8px; }
 
-  .side-grid {
-    display: grid; grid-template-columns: 1fr 1fr; gap: 18px; padding: 20px; width: 100%; height: 100%;
-    overflow: auto; align-items: center; justify-items: center;
+  .side-grid, .multi-grid {
+    display: grid;
+    gap: 14px;
+    padding: 16px;
+    width: 100%;
+    height: 100%;
+    overflow: auto;
+    align-content: start;
   }
-  .multi-grid {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px;
-    padding: 18px; width: 100%; height: 100%; overflow: auto; align-content: start;
-  }
+  .side-grid { grid-template-columns: 1fr 1fr; align-items: center; }
+  .multi-grid { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
   .card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px;
-    display: flex; flex-direction: column; gap: 8px; width: 100%;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
   }
-  .card-title { font-size: 13px; font-weight: 700; color: var(--accent); display: flex; justify-content: space-between; }
+  .card-head { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; }
+  .card-head span:last-child { color: var(--muted); font-family: ui-monospace, SFMono-Regular, monospace; font-weight: 400; }
   .card-preview {
-    border-radius: 6px; overflow: hidden; border: 1px solid var(--border);
-    display: flex; align-items: center; justify-content: center; min-height: 220px; padding: 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    min-height: 200px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 8px;
+    overflow: hidden;
   }
-  .card-preview svg, .card-preview img { max-width: 100%; max-height: 280px; height: auto; }
-  .card-stats { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 10px; }
+  .card-preview svg, .card-preview img { max-width: 100%; max-height: 250px; height: auto; }
+  .card-stats { font-size: 11px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 10px; font-family: ui-monospace, SFMono-Regular, monospace; }
 
   footer {
-    grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    padding: 0 20px; border-top: 1px solid var(--border); background: #0e1528; font-size: 12px; color: var(--muted);
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    border-top: 1px solid var(--border);
+    background: var(--panel);
+    font-size: 11px;
+    color: var(--muted);
   }
-  .telemetry { display: flex; gap: 16px; flex-wrap: wrap; }
-  .telemetry b { color: var(--text); }
-  .status-msg { color: var(--good); font-weight: 600; }
-  .status-err { color: var(--danger); font-weight: 600; }
-  @media (max-width: 900px) {
-    .layout { grid-template-columns: 1fr; grid-template-rows: 54px auto 1fr auto; height: auto; min-height: 100vh; }
-    .viewport { min-height: 420px; }
+  .telemetry { display: flex; gap: 14px; font-family: ui-monospace, SFMono-Regular, monospace; flex-wrap: wrap; }
+  .telemetry b { color: var(--text); font-weight: 500; }
+  .ok { color: var(--good); }
+  .err { color: var(--danger); }
+
+  @media (max-width: 860px) {
+    .layout { grid-template-columns: 1fr; grid-template-rows: 48px auto 1fr auto; height: auto; min-height: 100vh; }
+    .viewport { min-height: 380px; }
   }
 </style>
 </head>
 <body>
 <div class="layout">
   <header>
-    <div class="brand">
-      <span>Lokal Vectorizer AI</span>
-      <span class="brand-pill">Faz 1 · Lokal Web UI</span>
-    </div>
+    <div class="brand">Vectorizer <span>Local</span></div>
     <div class="top-actions">
-      <button id="btnCopy" disabled onclick="copySvg()">SVG Kodu Kopyala</button>
-      <button id="btnDownload" class="primary" disabled onclick="downloadSvg()">SVG İndir (.svg)</button>
+      <button id="btnCopy" disabled onclick="copySvg()">Copy SVG</button>
+      <button id="btnDownload" class="primary" disabled onclick="downloadSvg()">Download SVG</button>
     </div>
   </header>
 
   <aside>
     <div id="dropzone" class="dropzone" onclick="document.getElementById('fileInput').click()">
-      <strong>Görsel Yükle / Sürükle-Bırak</strong>
-      <span>PNG, JPG, WEBP veya Ctrl+V ile yapıştır</span>
+      <strong>Drop image or Ctrl+V</strong>
+      <span>PNG, JPG, WEBP</span>
       <input id="fileInput" type="file" accept="image/png,image/jpeg,image/webp" hidden />
     </div>
 
-    <div class="ctrl-group">
-      <label class="ctrl-label" for="engineSel">Motor <b>(Engine)</b></label>
+    <div class="field">
+      <label class="field-label" for="engineSel">Engine</label>
       <select id="engineSel" onchange="onParamChange()">
-        <option value="open_vectorizer">Open Vectorizer (MIT · Sub-pixel + Primitives)</option>
-        <option value="vtracer_stacked">VTracer 1.0 (Stacked)</option>
-        <option value="vtracer_cutout">VTracer 1.0 (Cutout / Mosaic)</option>
+        <option value="vector_graph">Vector Graph (Faz 2 · Local)</option>
+        <option value="open_vectorizer">Open Vectorizer</option>
+        <option value="vtracer_stacked">VTracer — Stacked</option>
+        <option value="vtracer_cutout">VTracer — Cutout</option>
       </select>
     </div>
 
-    <div class="ctrl-group">
-      <label class="ctrl-label" for="profileSel">Profil <b>(Preset)</b></label>
+    <div class="field">
+      <label class="field-label" for="profileSel">Profile</label>
       <select id="profileSel" onchange="onParamChange()">
-        <option value="auto">Otomatik (auto)</option>
-        <option value="logo">Logo / İkon (logo)</option>
-        <option value="poster">Düz İllüstrasyon (poster)</option>
-        <option value="photo">Fotoğraf (photo)</option>
-        <option value="pixel">Pixel-Art (pixel)</option>
-        <option value="bw">Siyah-Beyaz / Çizim (bw)</option>
+        <option value="auto">Auto</option>
+        <option value="logo">Logo / Icon</option>
+        <option value="poster">Flat Illustration</option>
+        <option value="photo">Photo</option>
+        <option value="pixel">Pixel Art</option>
+        <option value="bw">Black &amp; White</option>
       </select>
     </div>
 
-    <div class="ctrl-group">
-      <div class="ctrl-label"><span>Maks. Renk Sayısı</span><b id="valColors">8</b></div>
-      <input id="rngColors" type="range" min="2" max="64" step="1" value="8" oninput="syncSliders()" onchange="onParamChange()" />
-    </div>
+    <details>
+      <summary>Parameters</summary>
+      <div class="details-body">
+        <div class="field">
+          <div class="field-label"><span>Colors</span><b id="valColors">16</b></div>
+          <input id="rngColors" type="range" min="2" max="64" step="1" value="16" oninput="syncSliders()" onchange="onParamChange()" />
+        </div>
+        <div class="field">
+          <div class="field-label"><span>Detail</span><b id="valDetail">0.60</b></div>
+          <input id="rngDetail" type="range" min="0" max="1" step="0.05" value="0.60" oninput="syncSliders()" onchange="onParamChange()" />
+        </div>
+        <div class="field">
+          <div class="field-label"><span>Smoothness</span><b id="valSmooth">0.50</b></div>
+          <input id="rngSmooth" type="range" min="0" max="1" step="0.05" value="0.50" oninput="syncSliders()" onchange="onParamChange()" />
+        </div>
+        <div class="field">
+          <div class="field-label"><span>Tolerance</span><b id="valTol">1.50</b></div>
+          <input id="rngTol" type="range" min="0.2" max="5.0" step="0.1" value="1.5" oninput="syncSliders()" onchange="onParamChange()" />
+        </div>
+        <div class="field">
+          <div class="field-label"><span>Speckle</span><b id="valSpeckle">4</b></div>
+          <input id="rngSpeckle" type="range" min="0" max="32" step="1" value="4" oninput="syncSliders()" onchange="onParamChange()" />
+        </div>
+        <label class="check-row">
+          <input id="chkAuto" type="checkbox" checked />
+          <span>Auto-update</span>
+        </label>
+      </div>
+    </details>
 
-    <div class="ctrl-group">
-      <div class="ctrl-label"><span>Detay (detail)</span><b id="valDetail">0.60</b></div>
-      <input id="rngDetail" type="range" min="0" max="1" step="0.05" value="0.60" oninput="syncSliders()" onchange="onParamChange()" />
-    </div>
-
-    <div class="ctrl-group">
-      <div class="ctrl-label"><span>Yumuşaklık (smoothness)</span><b id="valSmooth">0.50</b></div>
-      <input id="rngSmooth" type="range" min="0" max="1" step="0.05" value="0.50" oninput="syncSliders()" onchange="onParamChange()" />
-    </div>
-
-    <div class="ctrl-group">
-      <div class="ctrl-label"><span>Hata Toleransı (tolerance)</span><b id="valTol">1.50</b></div>
-      <input id="rngTol" type="range" min="0.2" max="5.0" step="0.1" value="1.5" oninput="syncSliders()" onchange="onParamChange()" />
-    </div>
-
-    <div class="ctrl-group">
-      <div class="ctrl-label"><span>Speckle Filtre (VTracer)</span><b id="valSpeckle">4</b></div>
-      <input id="rngSpeckle" type="range" min="0" max="32" step="1" value="4" oninput="syncSliders()" onchange="onParamChange()" />
-    </div>
-
-    <label class="check-row">
-      <input id="chkAuto" type="checkbox" checked />
-      <span>Ayar değişince otomatik güncelle</span>
-    </label>
-
-    <div class="btn-row">
-      <button id="btnRun" class="primary" disabled onclick="runVectorize()">Vektörleştir</button>
-      <button id="btnCompare" class="secondary" disabled onclick="runCompareAll()">Tüm Motorları Kıyasla (3 Motor)</button>
+    <div class="btn-stack">
+      <button id="btnRun" class="primary" disabled onclick="runVectorize()">Vectorize</button>
+      <button id="btnCompare" disabled onclick="runCompareAll()">Compare All</button>
     </div>
   </aside>
 
   <main>
     <div class="toolbar">
       <div class="seg" id="viewModes">
-        <button class="active" data-mode="slider" onclick="setViewMode('slider')">Önce / Sonra</button>
-        <button data-mode="side" onclick="setViewMode('side')">Yan Yana</button>
-        <button data-mode="wireframe" onclick="setViewMode('wireframe')">Wireframe / Kontur</button>
-        <button data-mode="compare" onclick="setViewMode('compare')">3 Motor Kıyas</button>
+        <button class="active" data-mode="slider" onclick="setViewMode('slider')">Split</button>
+        <button data-mode="side" onclick="setViewMode('side')">Side by Side</button>
+        <button data-mode="wireframe" onclick="setViewMode('wireframe')">Wireframe</button>
+        <button data-mode="compare" onclick="setViewMode('compare')">Compare</button>
       </div>
       <div class="seg">
-        <button onclick="setZoom(0.5)">50%</button>
+        <button onclick="resetPan()">Fit</button>
         <button onclick="setZoom(1)">100%</button>
         <button onclick="setZoom(2)">200%</button>
         <button onclick="setZoom(4)">400%</button>
-        <button onclick="resetPan()">Ortala</button>
       </div>
       <div class="seg" id="bgModes">
-        <button class="active" data-bg="bg-checker" onclick="setBg('bg-checker')">Dama</button>
-        <button data-bg="bg-white" onclick="setBg('bg-white')">Beyaz</button>
-        <button data-bg="bg-dark" onclick="setBg('bg-dark')">Koyu</button>
+        <button class="bg-dot active" title="Checkerboard" data-bg="bg-checker" style="background:#d4d4d8" onclick="setBg('bg-checker')"></button>
+        <button class="bg-dot" title="White" data-bg="bg-white" style="background:#ffffff" onclick="setBg('bg-white')"></button>
+        <button class="bg-dot" title="Dark" data-bg="bg-dark" style="background:#18181b" onclick="setBg('bg-dark')"></button>
       </div>
     </div>
 
     <div id="viewport" class="viewport bg-checker">
-      <div class="empty-hint" id="emptyHint">
-        <div style="font-size:15px;font-weight:700;margin-bottom:6px;">Başlamak için bir görsel seçin</div>
-        <div style="font-size:12px;">Soldaki alana PNG/JPG/WEBP sürükleyip bırakabilir veya doğrudan sayfaya <b>Ctrl+V</b> ile görsel yapıştırabilirsiniz.</div>
-      </div>
+      <div class="empty-hint">Drop a PNG, JPG, or WEBP image — or press Ctrl+V</div>
     </div>
   </main>
 
   <footer>
-    <div class="telemetry" id="telemetry">
-      <span>Görsel: <b id="tDims">-</b></span>
-      <span>Şekil: <b id="tShapes">-</b></span>
-      <span>Düğüm: <b id="tNodes">-</b></span>
-      <span>Primitives (C/E/R/P): <b id="tPrims">-</b></span>
-      <span>SVG Boyutu: <b id="tBytes">-</b></span>
-      <span>Süre: <b id="tTime">-</b></span>
+    <div class="telemetry">
+      <span><b id="tDims">-</b></span>
+      <span>Shapes <b id="tShapes">-</b></span>
+      <span>Nodes <b id="tNodes">-</b></span>
+      <span>C/E/R/RR/P <b id="tPrims">-</b></span>
+      <span>Size <b id="tBytes">-</b></span>
+      <span>Time <b id="tTime">-</b></span>
     </div>
-    <div id="statusMsg" class="status-msg">Hazır (100% lokal)</div>
+    <div id="statusMsg" class="ok">Ready</div>
   </footer>
 </div>
 
@@ -318,7 +409,7 @@
   function setStatus(text, isErr = false) {
     const el = document.getElementById("statusMsg");
     el.textContent = text;
-    el.className = isErr ? "status-err" : "status-msg";
+    el.className = isErr ? "err" : "ok";
   }
 
   function handleFile(file) {
@@ -331,7 +422,7 @@
       probe.onload = () => {
         state.imgWidth = probe.naturalWidth;
         state.imgHeight = probe.naturalHeight;
-        document.getElementById("tDims").textContent = `${probe.naturalWidth}×${probe.naturalHeight}`;
+        document.getElementById("tDims").textContent = `${probe.naturalWidth}x${probe.naturalHeight}`;
         document.getElementById("btnRun").disabled = false;
         document.getElementById("btnCompare").disabled = false;
         fitDefaultZoom();
@@ -344,8 +435,8 @@
 
   function fitDefaultZoom() {
     const vp = document.getElementById("viewport");
-    const maxW = Math.max(200, vp.clientWidth - 60);
-    const maxH = Math.max(200, vp.clientHeight - 60);
+    const maxW = Math.max(200, vp.clientWidth - 48);
+    const maxH = Math.max(200, vp.clientHeight - 48);
     const fit = Math.min(maxW / Math.max(1, state.imgWidth), maxH / Math.max(1, state.imgHeight), 2.5);
     state.zoom = Math.max(0.25, Number(fit.toFixed(2)));
     state.panX = 0;
@@ -357,37 +448,30 @@
     if (!document.getElementById("chkAuto").checked) return;
     clearTimeout(state.debounceTimer);
     state.debounceTimer = setTimeout(() => {
-      if (state.viewMode === "compare") {
-        runCompareAll();
-      } else {
-        runVectorize();
-      }
+      if (state.viewMode === "compare") runCompareAll();
+      else runVectorize();
     }, 150);
   }
 
   async function runVectorize() {
     if (!state.imageBase64) return;
     const engine = document.getElementById("engineSel").value;
-    setStatus("Vektörleştiriliyor...");
+    setStatus("Vectorizing...");
     try {
       const resp = await fetch("/api/vectorize", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          image_base64: state.imageBase64,
-          engine,
-          config: currentConfig(),
-        }),
+        body: JSON.stringify({ image_base64: state.imageBase64, engine, config: currentConfig() }),
       });
       const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "API hatası");
+      if (!resp.ok) throw new Error(data.error || "Request failed");
       state.lastResult = data;
       updateTelemetry(data);
       document.getElementById("btnCopy").disabled = false;
       document.getElementById("btnDownload").disabled = false;
       if (state.viewMode === "compare") setViewMode("slider");
       else renderViewport();
-      setStatus(`Tamamlandı (${data.engine} · ${data.runtime_ms.toFixed(1)} ms)`);
+      setStatus(`${data.engine} · ${data.runtime_ms.toFixed(1)} ms`);
     } catch (err) {
       setStatus(err.message, true);
     }
@@ -395,18 +479,15 @@
 
   async function runCompareAll() {
     if (!state.imageBase64) return;
-    setStatus("3 motor çalıştırılıyor...");
+    setStatus("Comparing engines...");
     try {
       const resp = await fetch("/api/compare", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          image_base64: state.imageBase64,
-          config: currentConfig(),
-        }),
+        body: JSON.stringify({ image_base64: state.imageBase64, config: currentConfig() }),
       });
       const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "API hatası");
+      if (!resp.ok) throw new Error(data.error || "Request failed");
       state.compareResults = data;
       if (data.length > 0) {
         state.lastResult = data[0];
@@ -415,7 +496,7 @@
         document.getElementById("btnDownload").disabled = false;
       }
       setViewMode("compare");
-      setStatus("3 motor kıyaslaması hazır");
+      setStatus("Comparison ready");
     } catch (err) {
       setStatus(err.message, true);
     }
@@ -425,10 +506,10 @@
     const s = res.stats;
     document.getElementById("tShapes").textContent = s.shape_count;
     document.getElementById("tNodes").textContent = s.node_count;
-    document.getElementById("tPrims").textContent = `${s.circle_count}/${s.ellipse_count}/${s.rect_count}/${s.polygon_count}`;
-    document.getElementById("tBytes").textContent = res.svg_bytes >= 1024
-      ? `${(res.svg_bytes / 1024).toFixed(1)} KB`
-      : `${res.svg_bytes} B`;
+    document.getElementById("tPrims").textContent =
+      `${s.circle_count}/${s.ellipse_count}/${s.rect_count}/${s.rounded_rect_count}/${s.polygon_count}`;
+    document.getElementById("tBytes").textContent =
+      res.svg_bytes >= 1024 ? `${(res.svg_bytes / 1024).toFixed(1)} KB` : `${res.svg_bytes} B`;
     document.getElementById("tTime").textContent = `${res.runtime_ms.toFixed(1)} ms`;
   }
 
@@ -446,8 +527,7 @@
 
   function setBg(bgClass) {
     state.bgClass = bgClass;
-    const vp = document.getElementById("viewport");
-    vp.className = `viewport ${bgClass}`;
+    document.getElementById("viewport").className = `viewport ${bgClass}`;
     for (const btn of document.querySelectorAll("#bgModes button")) {
       btn.classList.toggle("active", btn.dataset.bg === bgClass);
     }
@@ -466,15 +546,12 @@
 
   function applyPanZoom() {
     const pan = document.getElementById("stagePan");
-    if (pan) {
-      pan.style.transform = `translate(${state.panX}px, ${state.panY}px) scale(${state.zoom})`;
-    }
+    if (pan) pan.style.transform = `translate(${state.panX}px, ${state.panY}px) scale(${state.zoom})`;
   }
 
   function renderViewport() {
     const vp = document.getElementById("viewport");
     if (!state.imageBase64 || !state.lastResult) return;
-
     const w = state.imgWidth;
     const h = state.imgHeight;
 
@@ -483,24 +560,22 @@
       const grid = document.createElement("div");
       grid.className = "multi-grid";
 
-      // Source card
-      const srcCard = document.createElement("div");
-      srcCard.className = "card";
-      srcCard.innerHTML = `<div class="card-title"><span>Orijinal Raster</span><span>${w}×${h}</span></div>
+      const src = document.createElement("div");
+      src.className = "card";
+      src.innerHTML = `<div class="card-head"><span>Source</span><span>${w}x${h}</span></div>
         <div class="card-preview ${state.bgClass}"><img src="${state.imageBase64}" /></div>
-        <div class="card-stats"><span>Referans girdi</span></div>`;
-      grid.appendChild(srcCard);
+        <div class="card-stats"><span>Original raster</span></div>`;
+      grid.appendChild(src);
 
       for (const r of state.compareResults) {
         const c = document.createElement("div");
         c.className = "card";
-        c.innerHTML = `<div class="card-title"><span>${r.engine}</span><span>${r.runtime_ms.toFixed(1)} ms</span></div>
+        c.innerHTML = `<div class="card-head"><span>${r.engine}</span><span>${r.runtime_ms.toFixed(1)} ms</span></div>
           <div class="card-preview ${state.bgClass}">${r.svg}</div>
           <div class="card-stats">
-            <span>Şekil: <b>${r.stats.shape_count}</b></span>
-            <span>Düğüm: <b>${r.stats.node_count}</b></span>
-            <span>Daire/Elips/Dikdörtgen: <b>${r.stats.circle_count}/${r.stats.ellipse_count}/${r.stats.rect_count}</b></span>
-            <span>Boyut: <b>${(r.svg_bytes / 1024).toFixed(1)} KB</b></span>
+            <span>shapes:${r.stats.shape_count}</span>
+            <span>nodes:${r.stats.node_count}</span>
+            <span>size:${(r.svg_bytes / 1024).toFixed(1)}KB</span>
           </div>`;
         grid.appendChild(c);
       }
@@ -512,11 +587,11 @@
       vp.innerHTML = `
         <div class="side-grid">
           <div class="card">
-            <div class="card-title"><span>Kaynak Raster</span><span>${w}×${h}</span></div>
+            <div class="card-head"><span>Source</span><span>${w}x${h}</span></div>
             <div class="card-preview ${state.bgClass}"><img src="${state.imageBase64}" /></div>
           </div>
           <div class="card">
-            <div class="card-title"><span>Vektör (${state.lastResult.engine})</span><span>${state.lastResult.stats.node_count} düğüm</span></div>
+            <div class="card-head"><span>${state.lastResult.engine}</span><span>${state.lastResult.stats.node_count} nodes</span></div>
             <div class="card-preview ${state.bgClass}">${state.lastResult.svg}</div>
           </div>
         </div>`;
@@ -533,10 +608,10 @@
               <img src="${state.imageBase64}" />
             </div>
             <div class="slider-line" id="sliderLine" style="left:${state.sliderPct}%;">
-              <div class="slider-knob">⇄</div>
+              <div class="slider-knob">&#8644;</div>
             </div>
-            <div class="layer-tag tag-left">Kaynak</div>
-            <div class="layer-tag tag-right">${state.lastResult.engine}</div>
+            <div class="tag tag-l">Source</div>
+            <div class="tag tag-r">${state.lastResult.engine}</div>
           `}
         </div>
       </div>`;
@@ -550,7 +625,6 @@
     }
   }
 
-  // Drag & drop + paste + pan + zoom + slider listeners
   const dz = document.getElementById("dropzone");
   dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("dragover"); });
   dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
@@ -574,8 +648,7 @@
 
   const vpEl = document.getElementById("viewport");
   vpEl.addEventListener("mousedown", (e) => {
-    if (state.viewMode === "compare" || state.viewMode === "side") return;
-    if (state.draggingSlider) return;
+    if (state.viewMode === "compare" || state.viewMode === "side" || state.draggingSlider) return;
     state.draggingPan = true;
     state.panStartX = e.clientX - state.panX;
     state.panStartY = e.clientY - state.panY;
@@ -623,7 +696,7 @@
   async function copySvg() {
     if (!state.lastResult) return;
     await navigator.clipboard.writeText(state.lastResult.svg);
-    setStatus("SVG kodu panoya kopyalandı");
+    setStatus("Copied SVG to clipboard");
   }
 </script>
 </body>
