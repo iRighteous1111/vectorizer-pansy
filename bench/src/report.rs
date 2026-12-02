@@ -167,35 +167,35 @@ pub fn write_reports(out_dir: &Path, report: &BenchReportData) -> Result<()> {
     let mut html = String::new();
     html.push_str(
         r#"<!DOCTYPE html>
-<html lang="tr">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Lokal Vectorizer AI — Benchmark Raporu (Faz 1 Baseline)</title>
+<title>Lokal Vectorizer AI — Benchmark Report (Faz 2)</title>
 <style>
   :root {
-    --bg: #0b1020;
-    --panel: #131a2e;
-    --panel2: #1a233d;
-    --border: #263252;
-    --text: #e6ebf5;
-    --muted: #9aa7c2;
+    --bg: #09090b;
+    --panel: #111114;
+    --panel2: #18181b;
+    --border: #27272a;
+    --text: #fafafa;
+    --muted: #a1a1aa;
     --accent: #38bdf8;
     --good: #34d399;
     --warn: #fbbf24;
   }
   * { box-sizing: border-box; }
   body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.45; }
-  header { padding: 24px 32px; border-bottom: 1px solid var(--border); background: linear-gradient(135deg, #0f172a, #17203a); }
-  h1 { margin: 0 0 6px; font-size: 22px; }
+  header { padding: 24px 32px; border-bottom: 1px solid var(--border); background: var(--panel); }
+  h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; }
   .subtitle { color: var(--muted); font-size: 13px; }
   .badges { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
-  .badge { font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel); }
+  .badge { font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel2); }
   .badge.gate { border-color: var(--good); color: var(--good); font-weight: 600; }
   .badge.synth { border-color: var(--accent); color: var(--accent); }
   main { padding: 24px 32px; max-width: 1440px; margin: 0 auto; }
   section { margin-bottom: 32px; }
-  h2 { font-size: 17px; margin: 0 0 12px; color: var(--accent); }
+  h2 { font-size: 15px; margin: 0 0 12px; color: var(--accent); font-weight: 600; }
   table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; font-size: 13px; }
   th, td { padding: 9px 12px; border-bottom: 1px solid var(--border); text-align: left; }
   th { background: var(--panel2); color: var(--muted); font-weight: 600; }
@@ -203,15 +203,15 @@ pub fn write_reports(out_dir: &Path, report: &BenchReportData) -> Result<()> {
   select, input { background: var(--panel); color: var(--text); border: 1px solid var(--border); padding: 7px 11px; border-radius: 6px; font-size: 13px; }
   .case-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
   .case-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
-  .case-title { font-weight: 600; font-size: 15px; }
+  .case-title { font-weight: 600; font-size: 14px; }
   .case-meta { font-size: 12px; color: var(--muted); }
   .engine-block { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
   .engine-name { font-size: 13px; font-weight: 600; color: var(--warn); margin-bottom: 8px; }
   .triad { display: grid; grid-template-columns: repeat(3, minmax(140px, 200px)) 1fr; gap: 14px; align-items: start; }
   .img-box { background: #ffffff; border-radius: 6px; padding: 6px; text-align: center; border: 1px solid var(--border); }
-  .img-box.dark { background: #0f172a; }
+  .img-box.dark { background: #09090b; }
   .img-box img { width: 100%; height: auto; display: block; image-rendering: pixelated; }
-  .img-cap { font-size: 11px; color: #334155; margin-top: 4px; font-weight: 600; }
+  .img-cap { font-size: 11px; color: #3f3f46; margin-top: 4px; font-weight: 600; }
   .img-box.dark .img-cap { color: var(--muted); }
   .metric-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
   .m-cell { background: var(--panel2); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; }
@@ -222,17 +222,17 @@ pub fn write_reports(out_dir: &Path, report: &BenchReportData) -> Result<()> {
 </head>
 <body>
 <header>
-  <h1>Lokal Vectorizer AI — Benchmark Raporu (Faz 1 Baseline)</h1>
-  <div class="subtitle">Otomatik <code>resvg</code> yeniden-rasterizasyon, fark haritası ve Vector IR yapısal metrikleri</div>
+  <h1>Lokal Vectorizer AI — Benchmark Report (Faz 2)</h1>
+  <div class="subtitle">Automated <code>resvg</code> re-rasterization, diff heatmaps, and Vector IR structural metrics</div>
   <div class="badges">
-    <span class="badge gate">MERGE KAPISI: "#,
+    <span class="badge gate">MERGE GATE: "#,
     );
     html.push_str(&escape_html(&report.merge_gate_tier.to_uppercase()));
     html.push_str(" SET</span>");
     if let (Some(gen_id), Some(seed)) = (&report.synthetic_generator_id, report.synthetic_seed) {
         let _ = write!(
             html,
-            "<span class=\"badge synth\">SENTETİK ALTIN SET: {} (seed={}, ML eğitiminden izole)</span>",
+            "<span class=\"badge synth\">SYNTHETIC GOLDEN SET: {} (seed={}, isolated from ML training)</span>",
             escape_html(gen_id),
             seed
         );
@@ -243,20 +243,20 @@ pub fn write_reports(out_dir: &Path, report: &BenchReportData) -> Result<()> {
 </header>
 <main>
   <section>
-    <h2>Özet Skorlar</h2>
+    <h2>Summary Scores</h2>
     <table>
       <thead>
         <tr>
-          <th>Katman (Tier)</th>
-          <th>Motor</th>
-          <th>Adet</th>
-          <th>Ort. Kapsama Hatası ↓</th>
-          <th>Ort. SSIM ↑</th>
-          <th>Ort. Kenar F1 ↑</th>
-          <th>Ort. Düğüm ↓</th>
-          <th>Ort. Primitive Eşleşme ↑</th>
-          <th>Ort. SVG Boyutu</th>
-          <th>Ort. Süre (ms)</th>
+          <th>Tier</th>
+          <th>Engine</th>
+          <th>Count</th>
+          <th>Coverage Error ↓</th>
+          <th>SSIM ↑</th>
+          <th>Edge F1 ↑</th>
+          <th>Nodes ↓</th>
+          <th>Primitive Match ↑</th>
+          <th>Avg SVG Size</th>
+          <th>Runtime (ms)</th>
         </tr>
       </thead>
       <tbody>
@@ -295,20 +295,20 @@ pub fn write_reports(out_dir: &Path, report: &BenchReportData) -> Result<()> {
   </section>
 
   <section>
-    <h2>Kategori Bazlı Kırılım</h2>
+    <h2>Category Breakdown</h2>
     <table>
       <thead>
         <tr>
-          <th>Katman</th>
-          <th>Kategori</th>
-          <th>Motor</th>
-          <th>Adet</th>
-          <th>Kapsama Hatası ↓</th>
+          <th>Tier</th>
+          <th>Category</th>
+          <th>Engine</th>
+          <th>Count</th>
+          <th>Coverage Error ↓</th>
           <th>SSIM ↑</th>
-          <th>Kenar F1 ↑</th>
-          <th>Düğüm ↓</th>
-          <th>Primitive ↑</th>
-          <th>Süre (ms)</th>
+          <th>Edge F1 ↑</th>
+          <th>Nodes ↓</th>
+          <th>Primitives ↑</th>
+          <th>Runtime (ms)</th>
         </tr>
       </thead>
       <tbody>
@@ -342,22 +342,22 @@ pub fn write_reports(out_dir: &Path, report: &BenchReportData) -> Result<()> {
   </section>
 
   <section>
-    <h2>Görsel Karşılaştırma (Kaynak | Çıktı | Fark Haritası)</h2>
+    <h2>Visual Comparison (Source | Output | Diff Heatmap)</h2>
     <div class="controls">
-      <label>Katman:
+      <label>Tier:
         <select id="tierFilter" onchange="filterCases()">
-          <option value="all">Tümü</option>
+          <option value="all">All</option>
           <option value="real">real (Merge Gate)</option>
           <option value="synthetic">synthetic (Fast Feedback)</option>
         </select>
       </label>
-      <label>Kategori:
+      <label>Category:
         <select id="catFilter" onchange="filterCases()">
-          <option value="all">Tümü</option>
+          <option value="all">All</option>
         </select>
       </label>
-      <label>Ara:
-        <input id="searchBox" type="text" placeholder="id ara..." oninput="filterCases()" />
+      <label>Search:
+        <input id="searchBox" type="text" placeholder="filter by id..." oninput="filterCases()" />
       </label>
     </div>
     <div id="casesContainer">
@@ -374,7 +374,7 @@ pub fn write_reports(out_dir: &Path, report: &BenchReportData) -> Result<()> {
         );
         let _ = writeln!(
             html,
-            "        <div class=\"case-head\"><div class=\"case-title\">[{}] {}</div><div class=\"case-meta\">kategori: {} · lisans: {}</div></div>",
+            "        <div class=\"case-head\"><div class=\"case-title\">[{}] {}</div><div class=\"case-meta\">category: {} · license: {}</div></div>",
             escape_html(&c.tier),
             escape_html(&c.id),
             escape_html(&c.category),
@@ -389,33 +389,33 @@ pub fn write_reports(out_dir: &Path, report: &BenchReportData) -> Result<()> {
             let _ = writeln!(html, "        <div class=\"engine-block\">");
             let _ = writeln!(
                 html,
-                "          <div class=\"engine-name\">Motor: {} (<a href=\"{}\" style=\"color:#38bdf8\">SVG</a>)</div>",
+                "          <div class=\"engine-name\">Engine: {} (<a href=\"{}\" style=\"color:#38bdf8\">SVG</a>)</div>",
                 escape_html(&ev.engine),
                 escape_html(&ev.svg_rel)
             );
             html.push_str("          <div class=\"triad\">\n");
             let _ = writeln!(
                 html,
-                "            <div class=\"img-box\"><img src=\"{}\" loading=\"lazy\" /><div class=\"img-cap\">Kaynak</div></div>",
+                "            <div class=\"img-box\"><img src=\"{}\" loading=\"lazy\" /><div class=\"img-cap\">Source</div></div>",
                 escape_html(&c.reference_png_rel)
             );
             let _ = writeln!(
                 html,
-                "            <div class=\"img-box\"><img src=\"{}\" loading=\"lazy\" /><div class=\"img-cap\">{} Çıktı</div></div>",
+                "            <div class=\"img-box\"><img src=\"{}\" loading=\"lazy\" /><div class=\"img-cap\">{} Output</div></div>",
                 escape_html(&ev.rendered_png_rel),
                 escape_html(&ev.engine)
             );
             let _ = writeln!(
                 html,
-                "            <div class=\"img-box dark\"><img src=\"{}\" loading=\"lazy\" /><div class=\"img-cap\">Fark Haritası</div></div>",
+                "            <div class=\"img-box dark\"><img src=\"{}\" loading=\"lazy\" /><div class=\"img-cap\">Diff Heatmap</div></div>",
                 escape_html(&ev.diff_png_rel)
             );
             html.push_str("            <div class=\"metric-grid\">\n");
             let items = [
-                ("Kapsama Hatası", format!("{:.4}", m.mean_coverage_error)),
+                ("Coverage Error", format!("{:.4}", m.mean_coverage_error)),
                 ("SSIM", format!("{:.4}", m.ssim)),
-                ("Kenar F1", format!("{:.4}", m.edge_f1)),
-                ("Düğüm / Path", format!("{} / {}", m.node_count, m.path_count)),
+                ("Edge F1", format!("{:.4}", m.edge_f1)),
+                ("Nodes / Paths", format!("{} / {}", m.node_count, m.path_count)),
                 (
                     "Primitives (C/E/R/RR/P)",
                     format!(
@@ -427,9 +427,9 @@ pub fn write_reports(out_dir: &Path, report: &BenchReportData) -> Result<()> {
                         m.polygon_count
                     ),
                 ),
-                ("Primitive Eşleşme", prim),
-                ("SVG Boyutu", format!("{} B", m.file_size_bytes)),
-                ("Süre", format!("{:.2} ms", m.runtime_ms)),
+                ("Primitive Match", prim),
+                ("SVG Size", format!("{} B", m.file_size_bytes)),
+                ("Runtime", format!("{:.2} ms", m.runtime_ms)),
             ];
             for (k, v) in items {
                 let _ = writeln!(
