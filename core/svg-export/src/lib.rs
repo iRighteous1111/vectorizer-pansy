@@ -1,3 +1,9 @@
+pub mod dxf;
+pub mod pdf;
+
+pub use dxf::export_dxf;
+pub use pdf::export_pdf;
+
 use ir::{FillRule, FillStyle, PathSegment, Primitive, Rgba8, Shape, StrokeStyle, VectorDocument};
 use std::fmt::Write;
 
@@ -335,5 +341,44 @@ mod tests {
         });
         let svg = export_svg(&doc);
         assert!(svg.contains("fill-rule=\"evenodd\""));
+    }
+
+    #[test]
+    fn exports_valid_pdf_and_dxf() {
+        let mut doc = VectorDocument::new(128.0, 128.0);
+        doc.background = Some(Rgba8::rgb(255, 255, 255));
+        doc.shapes.push(Shape::solid(
+            Some("c1".into()),
+            Primitive::Circle { cx: 64.0, cy: 64.0, r: 30.0 },
+            Rgba8::rgb(220, 40, 40),
+        ));
+        doc.shapes.push(Shape::solid(
+            Some("p1".into()),
+            Primitive::Path {
+                segments: vec![
+                    PathSegment::MoveTo { to: Point::new(10.0, 10.0) },
+                    PathSegment::CubicTo {
+                        ctrl1: Point::new(20.0, 5.0),
+                        ctrl2: Point::new(30.0, 25.0),
+                        to: Point::new(40.0, 10.0),
+                    },
+                    PathSegment::Close,
+                ],
+            },
+            Rgba8::rgb(10, 20, 30),
+        ));
+
+        let pdf_bytes = export_pdf(&doc);
+        let pdf_str = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_str.starts_with("%PDF-1.4\n"));
+        assert!(pdf_str.contains("/MediaBox [0 0 128 128]"));
+        assert!(pdf_str.contains("xref\n0 5\n"));
+        assert!(pdf_str.trim_end().ends_with("%%EOF"));
+
+        let dxf = export_dxf(&doc);
+        assert!(dxf.contains("SECTION\n2\nENTITIES\n"));
+        assert!(dxf.contains("0\nCIRCLE\n"));
+        assert!(dxf.contains("0\nPOLYLINE\n"));
+        assert!(dxf.trim_end().ends_with("EOF"));
     }
 }

@@ -1,0 +1,229 @@
+use ir::{FillRule, FillStyle, PathSegment, Primitive, Rgba8, Shape, VectorDocument};
+use std::fmt::Write;
+
+const KAPPA: f64 = 0.552_284_749_830_793_6;
+
+fn fmt(v: f64) -> String {
+    let s = format!("{v:.3}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn push_ellipse_path(out: &mut String, cx: f64, cy: f64, rx: f64, ry: f64, rot_deg: f64) {
+    let th = rot_deg.to_radians();
+    let ct = th.cos();
+    let st = th.sin();
+    let xform = |lx: f64, ly: f64| -> (f64, f64) { (cx + lx * ct - ly * st, cy + lx * st + ly * ct) };
+
+    let kx = rx * KAPPA;
+    let ky = ry * KAPPA;
+    let p0 = xform(rx, 0.0);
+    let p1 = xform(0.0, ry);
+    let p2 = xform(-rx, 0.0);
+    let p3 = xform(0.0, -ry);
+
+    let c0a = xform(rx, ky);
+    let c0b = xform(kx, ry);
+    let c1a = xform(-kx, ry);
+    let c1b = xform(-rx, ky);
+    let c2a = xform(-rx, -ky);
+    let c2b = xform(-kx, -ry);
+    let c3a = xform(kx, -ry);
+    let c3b = xform(rx, -ky);
+
+    let _ = writeln!(out, "{} {} m", fmt(p0.0), fmt(p0.1));
+    let _ = writeln!(out, "{} {} {} {} {} {} c", fmt(c0a.0), fmt(c0a.1), fmt(c0b.0), fmt(c0b.1), fmt(p1.0), fmt(p1.1));
+    let _ = writeln!(out, "{} {} {} {} {} {} c", fmt(c1a.0), fmt(c1a.1), fmt(c1b.0), fmt(c1b.1), fmt(p2.0), fmt(p2.1));
+    let _ = writeln!(out, "{} {} {} {} {} {} c", fmt(c2a.0), fmt(c2a.1), fmt(c2b.0), fmt(c2b.1), fmt(p3.0), fmt(p3.1));
+    let _ = writeln!(out, "{} {} {} {} {} {} c", fmt(c3a.0), fmt(c3a.1), fmt(c3b.0), fmt(c3b.1), fmt(p0.0), fmt(p0.1));
+    out.push_str("h\n");
+}
+
+fn push_rect_path(out: &mut String, x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) {
+    let r_x = rx.min(w * 0.5).max(0.0);
+    let r_y = ry.min(h * 0.5).max(0.0);
+    if r_x <= 1e-4 && r_y <= 1e-4 {
+        let _ = writeln!(out, "{} {} {} {} re", fmt(x), fmt(y), fmt(w), fmt(h));
+        return;
+    }
+    let kx = r_x * KAPPA;
+    let ky = r_y * KAPPA;
+    let x1 = x + w;
+    let y1 = y + h;
+
+    let _ = writeln!(out, "{} {} m", fmt(x + r_x), fmt(y));
+    let _ = writeln!(out, "{} {} l", fmt(x1 - r_x), fmt(y));
+    let _ = writeln!(out, "{} {} {} {} {} {} c", fmt(x1 - r_x + kx), fmt(y), fmt(x1), fmt(y + r_y - ky), fmt(x1), fmt(y + r_y));
+    let _ = writeln!(out, "{} {} l", fmt(x1), fmt(y1 - r_y));
+    let _ = writeln!(out, "{} {} {} {} {} {} c", fmt(x1), fmt(y1 - r_y + ky), fmt(x1 - r_x + kx), fmt(y1), fmt(x1 - r_x), fmt(y1));
+    let _ = writeln!(out, "{} {} l", fmt(x + r_x), fmt(y1));
+    let _ = writeln!(out, "{} {} {} {} {} {} c", fmt(x + r_x - kx), fmt(y1), fmt(x), fmt(y1 - r_y + ky), fmt(x), fmt(y1 - r_y));
+    let _ = writeln!(out, "{} {} l", fmt(x), fmt(y + r_y));
+    let _ = writeln!(out, "{} {} {} {} {} {} c", fmt(x), fmt(y + r_y - ky), fmt(x + r_x - kx), fmt(y), fmt(x + r_x), fmt(y));
+    out.push_str("h\n");
+}
+
+fn push_rgb(out: &mut String, op: &str, c: Rgba8) {
+    let _ = writeln!(
+        out,
+        "{:.4} {:.4} {:.4} {op}",
+        c.r as f64 / 255.0,
+        c.g as f64 / 255.0,
+        c.b as f64 / 255.0
+    );
+}
+
+fn write_pdf_shape(out: &mut String, shape: &Shape) {
+    let has_fill = matches!(shape.fill, Some(FillStyle::Solid(_)));
+    let has_stroke = shape.stroke.is_some();
+    if !has_fill && !has_stroke {
+        return;
+    }
+
+    out.push_str("q\n");
+    if let Some(FillStyle::Solid(c)) = shape.fill {
+        push_rgb(out, "rg", c);
+    }
+    if let Some(st) = &shape.stroke {
+        push_rgb(out, "RG", st.color);
+        let _ = writeln!(out, "{} w 1 J 1 j", fmt(st.width));
+    }
+
+    match &shape.primitive {
+        Primitive::Circle { cx, cy, r } => push_ellipse_path(out, *cx, *cy, *r, *r, 0.0),
+        Primitive::Ellipse { cx, cy, rx, ry, rotation_deg } => {
+            push_ellipse_path(out, *cx, *cy, *rx, *ry, *rotation_deg)
+        }
+        Primitive::Rect { x, y, width, height, rx, ry } => {
+            push_rect_path(out, *x, *y, *width, *height, *rx, *ry)
+        }
+        Primitive::Polygon { points } => {
+            if let Some(first) = points.first() {
+                let _ = writeln!(out, "{} {} m", fmt(first.x), fmt(first.y));
+                for p in &points[1..] {
+                    let _ = writeln!(out, "{} {} l", fmt(p.x), fmt(p.y));
+                }
+                out.push_str("h\n");
+            }
+        }
+        Primitive::Path { segments } => {
+            let mut cur = ir::Point::new(0.0, 0.0);
+            let mut start = cur;
+            for seg in segments {
+                match *seg {
+                    PathSegment::MoveTo { to } => {
+                        let _ = writeln!(out, "{} {} m", fmt(to.x), fmt(to.y));
+                        cur = to;
+                        start = to;
+                    }
+                    PathSegment::LineTo { to } => {
+                        let _ = writeln!(out, "{} {} l", fmt(to.x), fmt(to.y));
+                        cur = to;
+                    }
+                    PathSegment::QuadTo { ctrl, to } => {
+                        let c1x = cur.x + (2.0 / 3.0) * (ctrl.x - cur.x);
+                        let c1y = cur.y + (2.0 / 3.0) * (ctrl.y - cur.y);
+                        let c2x = to.x + (2.0 / 3.0) * (ctrl.x - to.x);
+                        let c2y = to.y + (2.0 / 3.0) * (ctrl.y - to.y);
+                        let _ = writeln!(
+                            out,
+                            "{} {} {} {} {} {} c",
+                            fmt(c1x),
+                            fmt(c1y),
+                            fmt(c2x),
+                            fmt(c2y),
+                            fmt(to.x),
+                            fmt(to.y)
+                        );
+                        cur = to;
+                    }
+                    PathSegment::CubicTo { ctrl1, ctrl2, to } => {
+                        let _ = writeln!(
+                            out,
+                            "{} {} {} {} {} {} c",
+                            fmt(ctrl1.x),
+                            fmt(ctrl1.y),
+                            fmt(ctrl2.x),
+                            fmt(ctrl2.y),
+                            fmt(to.x),
+                            fmt(to.y)
+                        );
+                        cur = to;
+                    }
+                    PathSegment::ArcTo { to, .. } => {
+                        let _ = writeln!(out, "{} {} l", fmt(to.x), fmt(to.y));
+                        cur = to;
+                    }
+                    PathSegment::Close => {
+                        out.push_str("h\n");
+                        cur = start;
+                    }
+                }
+            }
+        }
+    }
+
+    let paint_op = match (has_fill, has_stroke, shape.fill_rule) {
+        (true, true, FillRule::EvenOdd) => "B*",
+        (true, true, FillRule::NonZero) => "B",
+        (true, false, FillRule::EvenOdd) => "f*",
+        (true, false, FillRule::NonZero) => "f",
+        (false, true, _) => "S",
+        (false, false, _) => "n",
+    };
+    out.push_str(paint_op);
+    out.push('\n');
+    out.push_str("Q\n");
+}
+
+/// Export a `VectorDocument` as a self-contained PDF 1.4 byte vector using exact cubic Béziers.
+pub fn export_pdf(doc: &VectorDocument) -> Vec<u8> {
+    let w = doc.width.max(1.0);
+    let h = doc.height.max(1.0);
+
+    // Flip top-down SVG Y axis to bottom-up PDF user space once at page root
+    let mut stream = format!("q\n1 0 0 -1 0 {} cm\n", fmt(h));
+    if let Some(bg) = doc.background {
+        push_rgb(&mut stream, "rg", bg);
+        let _ = writeln!(stream, "0 0 {} {} re f", fmt(w), fmt(h));
+    }
+    for shape in &doc.shapes {
+        write_pdf_shape(&mut stream, shape);
+    }
+    stream.push_str("Q\n");
+
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+
+    let mut offsets = vec![0usize; 6];
+
+    offsets[1] = pdf.len();
+    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+    offsets[2] = pdf.len();
+    pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+
+    offsets[3] = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Contents 4 0 R /Resources << >> >>\nendobj\n",
+            fmt(w),
+            fmt(h)
+        )
+        .as_bytes(),
+    );
+
+    offsets[4] = pdf.len();
+    pdf.extend_from_slice(format!("4 0 obj\n<< /Length {} >>\nstream\n", stream.len()).as_bytes());
+    pdf.extend_from_slice(stream.as_bytes());
+    pdf.extend_from_slice(b"endstream\nendobj\n");
+
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+    for off in &offsets[1..=4] {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
+    );
+    pdf
+}
