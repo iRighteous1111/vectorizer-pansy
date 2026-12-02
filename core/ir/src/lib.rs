@@ -226,6 +226,7 @@ pub struct EngineConfig {
     pub filter_speckle: usize,
     pub cutout: bool,
     pub strip_background: bool,
+    pub ai_preprocess: String,
 }
 
 impl Default for EngineConfig {
@@ -240,6 +241,7 @@ impl Default for EngineConfig {
             filter_speckle: 4,
             cutout: false,
             strip_background: false,
+            ai_preprocess: "auto".to_string(),
         }
     }
 }

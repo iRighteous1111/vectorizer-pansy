@@ -5,10 +5,31 @@ pub use geom::VectorGraphEngine;
 pub use open_vectorizer_engine::OpenVectorizerEngine;
 pub use vtracer_engine::VTracerEngine;
 
-use ir::VectorizerEngine;
+use ir::{EngineConfig, EngineError, RasterImage, VectorDocument, VectorizerEngine};
+use preprocess::preprocess_image;
+
+/// Wrapper around `VectorGraphEngine` that runs Faz 3 AI cleanup before vectorization
+/// unless the clean-input bypass gate or `config.ai_preprocess` disables it.
+pub struct VectorGraphAiEngine;
+
+impl VectorizerEngine for VectorGraphAiEngine {
+    fn name(&self) -> &'static str {
+        "vector_graph_ai"
+    }
+
+    fn vectorize(
+        &self,
+        image: &RasterImage,
+        config: &EngineConfig,
+    ) -> Result<VectorDocument, EngineError> {
+        let (cleaned, _outcome) = preprocess_image(image, config);
+        VectorGraphEngine.vectorize(&cleaned, config)
+    }
+}
 
 pub fn available_engines() -> &'static [&'static str] {
     &[
+        "vector_graph_ai",
         "vector_graph",
         "open_vectorizer",
         "vtracer_stacked",
@@ -18,6 +39,7 @@ pub fn available_engines() -> &'static [&'static str] {
 
 pub fn create_engine(name: &str) -> Option<Box<dyn VectorizerEngine>> {
     match name {
+        "vector_graph_ai" => Some(Box::new(VectorGraphAiEngine)),
         "vector_graph" => Some(Box::new(VectorGraphEngine)),
         "open_vectorizer" => Some(Box::new(OpenVectorizerEngine)),
         "vtracer_stacked" => Some(Box::new(VTracerEngine { cutout: false })),

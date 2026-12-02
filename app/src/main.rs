@@ -32,10 +32,12 @@ enum Commands {
         input: PathBuf,
         #[arg(short, long)]
         output: PathBuf,
-        #[arg(long, default_value = "vector_graph")]
+        #[arg(long, default_value = "vector_graph_ai")]
         engine: String,
         #[arg(long, default_value = "auto")]
         profile: String,
+        #[arg(long, default_value = "auto")]
+        ai: String,
         #[arg(long)]
         colors: Option<usize>,
         #[arg(long, default_value_t = 0.6)]
@@ -78,7 +80,7 @@ struct CompareRequestPayload {
 }
 
 fn default_engine_name() -> String {
-    "vector_graph".to_string()
+    "vector_graph_ai".to_string()
 }
 
 #[derive(Debug, Serialize)]
@@ -259,6 +261,7 @@ fn main() -> Result<()> {
             output,
             engine,
             profile,
+            ai,
             colors,
             detail,
             smoothness,
@@ -279,6 +282,7 @@ fn main() -> Result<()> {
                 filter_speckle: speckle,
                 cutout,
                 strip_background: false,
+                ai_preprocess: ai,
             };
             let res = run_single_engine(&engine, &raster, &cfg)?;
             if let Some(parent) = output.parent() {

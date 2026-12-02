@@ -29,7 +29,8 @@ cargo run --release -p vectorizer-app -- vectorize input.png -o output.svg
 
 ## Engines
 
-- `vector_graph` *(default)*: Oklab interior palette, sRGB sub-pixel coverage, shared-edge Vector Graph (zero seams), native primitive detection, and cubic Bézier fairing.
+- `vector_graph_ai` *(default)*: Runs Faz 3 AI cleanup (`VectorCleanNet` + automatic clean-input bypass gate) followed by the shared-edge Vector Graph engine, native primitive detection, and cubic Bézier fairing.
+- `vector_graph`: Raw Vector Graph engine without AI preprocessing.
 - `open_vectorizer`: MIT sub-pixel coverage baseline.
 - `vtracer_stacked` / `vtracer_cutout`: VTracer 1.0 baselines (also used as fallback for photographic inputs).
 

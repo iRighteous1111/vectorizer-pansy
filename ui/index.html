@@ -270,7 +270,8 @@
     <div class="field">
       <label class="field-label" for="engineSel">Engine</label>
       <select id="engineSel" onchange="onParamChange()">
-        <option value="vector_graph">Vector Graph (Faz 2 · Local)</option>
+        <option value="vector_graph_ai">Vector Graph (Faz 3 · AI)</option>
+        <option value="vector_graph">Vector Graph (Raw · No AI)</option>
         <option value="open_vectorizer">Open Vectorizer</option>
         <option value="vtracer_stacked">VTracer — Stacked</option>
         <option value="vtracer_cutout">VTracer — Cutout</option>
@@ -286,6 +287,15 @@
         <option value="photo">Photo</option>
         <option value="pixel">Pixel Art</option>
         <option value="bw">Black &amp; White</option>
+      </select>
+    </div>
+
+    <div class="field">
+      <label class="field-label" for="aiSel">AI Cleanup</label>
+      <select id="aiSel" onchange="onParamChange()">
+        <option value="auto">Auto (Recommended)</option>
+        <option value="on">Always On</option>
+        <option value="off">Off</option>
       </select>
     </div>
 
@@ -408,6 +418,7 @@
       filter_speckle: Number(document.getElementById("rngSpeckle").value),
       cutout: document.getElementById("engineSel").value === "vtracer_cutout",
       strip_background: document.getElementById("chkStripBg").checked,
+      ai_preprocess: document.getElementById("aiSel").value,
     };
   }
 
