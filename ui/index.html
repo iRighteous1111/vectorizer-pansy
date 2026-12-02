@@ -313,6 +313,10 @@
           <input id="rngSpeckle" type="range" min="0" max="32" step="1" value="4" oninput="syncSliders()" onchange="onParamChange()" />
         </div>
         <label class="check-row">
+          <input id="chkStripBg" type="checkbox" onchange="onParamChange()" />
+          <span>Remove background</span>
+        </label>
+        <label class="check-row">
           <input id="chkAuto" type="checkbox" checked />
           <span>Auto-update</span>
         </label>
@@ -403,6 +407,7 @@
       tolerance: Number(document.getElementById("rngTol").value),
       filter_speckle: Number(document.getElementById("rngSpeckle").value),
       cutout: document.getElementById("engineSel").value === "vtracer_cutout",
+      strip_background: document.getElementById("chkStripBg").checked,
     };
   }
 
