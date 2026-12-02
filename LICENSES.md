@@ -33,8 +33,10 @@
 | --- | --- | --- | --- |
 | *(Reserved for OFL fonts)* | `OFL-1.1` | Google Fonts / Open Font Library | Only SIL Open Font License (`OFL-1.1`) fonts permitted |
 
-## Planned External Models (Future Phases)
+## Embedded & ML Models (`models/` & `ml/`)
 
 | Component | License (SPDX) | Phase | Notes |
 | --- | --- | --- | --- |
-| `realesr-animevideov3` (Real-ESRGAN) | `BSD-3-Clause` | Faz 3 | Optional lightweight flat-graphic / animation upscaler baseline |
+| `VectorCleanNet` (`models/vector_clean_v1.onnx`, `models/vector_clean_v1.vcw`) | `MIT OR Apache-2.0` | Faz 3 | Self-trained compact flat-graphic restoration model trained exclusively on procedural synthetic pairs |
+| `PyTorch`, `numpy`, `pillow`, `opencv-python-headless`, `onnx`, `onnxruntime` | `BSD-3-Clause` / `MIT` / `Apache-2.0` / `HPND` | Faz 3 | Offline training & ONNX export toolchain (`ml/.venv/`, not linked into Rust binary) |
+| `realesr-animevideov3` (Real-ESRGAN) | `BSD-3-Clause` | Faz 3 | Optional external animation upscaler reference (no GPL) |

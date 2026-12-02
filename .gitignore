@@ -7,6 +7,9 @@ data/synthetic/*.ir.json
 data/synthetic/manifest.json
 data/real/svg_src/
 .venv/
+ml/.venv/
+ml/checkpoints/
+ml/__pycache__/
 __pycache__/
 *.pyc
 .DS_Store
