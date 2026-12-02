@@ -7,10 +7,10 @@ use ir::{EngineConfig, RasterImage, StructuralStats};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
-use svg_export::export_svg;
+use svg_export::{export_dxf, export_pdf, export_svg};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 
 const INDEX_HTML: &str = include_str!("../../ui/index.html");
@@ -50,6 +50,24 @@ enum Commands {
         speckle: usize,
         #[arg(long)]
         cutout: bool,
+        #[arg(long, default_value = "auto")]
+        format: String,
+    },
+    /// Batch-vectorizes all PNG/JPG/WEBP images in a directory.
+    Batch {
+        input_dir: PathBuf,
+        #[arg(short, long)]
+        output_dir: PathBuf,
+        #[arg(long, default_value = "svg")]
+        format: String,
+        #[arg(long, default_value = "vector_graph_ai")]
+        engine: String,
+        #[arg(long, default_value = "auto")]
+        profile: String,
+        #[arg(long, default_value = "auto")]
+        ai: String,
+        #[arg(long)]
+        colors: Option<usize>,
     },
     /// Starts the local Web UI server and opens it in your default browser.
     Serve {
@@ -77,6 +95,21 @@ struct CompareRequestPayload {
     image_base64: String,
     #[serde(default)]
     config: EngineConfig,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExportRequestPayload {
+    image_base64: String,
+    #[serde(default = "default_engine_name")]
+    engine: String,
+    #[serde(default)]
+    config: EngineConfig,
+    #[serde(default = "default_export_format")]
+    format: String,
+}
+
+fn default_export_format() -> String {
+    "svg".to_string()
 }
 
 fn default_engine_name() -> String {
@@ -132,6 +165,33 @@ fn decode_base64_image(raw_b64: &str) -> Result<RasterImage> {
         .decode(b64_part)
         .context("invalid base64 image payload")?;
     decode_raster_bytes(&bytes)
+}
+
+fn resolve_export_format(fmt_arg: &str, out_path: Option<&Path>) -> Result<&'static str> {
+    let lower = fmt_arg.trim().to_ascii_lowercase();
+    let picked = if lower == "auto" {
+        out_path
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_else(|| "svg".to_string())
+    } else {
+        lower
+    };
+    match picked.as_str() {
+        "svg" => Ok("svg"),
+        "pdf" => Ok("pdf"),
+        "dxf" => Ok("dxf"),
+        other => bail!("unsupported export format '{other}' (expected svg, pdf, or dxf)"),
+    }
+}
+
+fn encode_doc_format(doc: &ir::VectorDocument, fmt: &str) -> (&'static str, Vec<u8>) {
+    match fmt {
+        "pdf" => ("application/pdf", export_pdf(doc)),
+        "dxf" => ("application/dxf; charset=utf-8", export_dxf(doc).into_bytes()),
+        _ => ("image/svg+xml; charset=utf-8", export_svg(doc).into_bytes()),
+    }
 }
 
 fn run_single_engine(
@@ -226,6 +286,33 @@ fn handle_request(mut req: Request) {
                 Err(err) => json_response(400, &ErrorPayload { error: err.to_string() }),
             }
         }
+        (Method::Post, "/api/export") => {
+            match read_body_string(&mut req, 32 * 1024 * 1024)
+                .and_then(|s| serde_json::from_str::<ExportRequestPayload>(&s).map_err(Into::into))
+                .and_then(|p| {
+                    let fmt = resolve_export_format(&p.format, None)?;
+                    let raster = decode_base64_image(&p.image_base64)?;
+                    let eng = create_engine(&p.engine).ok_or_else(|| {
+                        anyhow!(
+                            "unknown engine '{}' (available: {})",
+                            p.engine,
+                            available_engines().join(", ")
+                        )
+                    })?;
+                    let doc = eng
+                        .vectorize(&raster, &p.config)
+                        .map_err(|e| anyhow!("vectorization failed: {e}"))?;
+                    Ok(encode_doc_format(&doc, fmt))
+                }) {
+                Ok((ct, bytes)) => {
+                    let header = Header::from_bytes("Content-Type", ct).unwrap();
+                    Response::from_data(bytes)
+                        .with_status_code(StatusCode(200))
+                        .with_header(header)
+                }
+                Err(err) => json_response(400, &ErrorPayload { error: err.to_string() }),
+            }
+        }
         _ => json_response(
             404,
             &ErrorPayload {
@@ -268,7 +355,9 @@ fn main() -> Result<()> {
             tolerance,
             speckle,
             cutout,
+            format,
         }) => {
+            let fmt = resolve_export_format(&format, Some(&output))?;
             let bytes = fs::read(&input)
                 .with_context(|| format!("failed to read input {}", input.display()))?;
             let raster = decode_raster_bytes(&bytes)?;
@@ -284,23 +373,86 @@ fn main() -> Result<()> {
                 strip_background: false,
                 ai_preprocess: ai,
             };
-            let res = run_single_engine(&engine, &raster, &cfg)?;
+            let eng = create_engine(&engine).ok_or_else(|| {
+                anyhow!(
+                    "unknown engine '{engine}' (available: {})",
+                    available_engines().join(", ")
+                )
+            })?;
+            let t0 = Instant::now();
+            let doc = eng
+                .vectorize(&raster, &cfg)
+                .map_err(|e| anyhow!("vectorization failed: {e}"))?;
+            let runtime_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let stats = doc.structural_stats();
+            let (_ct, out_bytes) = encode_doc_format(&doc, fmt);
             if let Some(parent) = output.parent() {
                 if !parent.as_os_str().is_empty() {
                     fs::create_dir_all(parent)?;
                 }
             }
-            fs::write(&output, &res.svg)?;
+            fs::write(&output, &out_bytes)?;
             println!(
-                "Vectorized {} -> {} | engine={} shapes={} nodes={} size={}B time={:.2}ms",
+                "Vectorized {} -> {} ({}) | engine={} shapes={} nodes={} size={}B time={:.2}ms",
                 input.display(),
                 output.display(),
-                res.engine,
-                res.stats.shape_count,
-                res.stats.node_count,
-                res.svg_bytes,
-                res.runtime_ms
+                fmt,
+                eng.name(),
+                stats.shape_count,
+                stats.node_count,
+                out_bytes.len(),
+                runtime_ms
             );
+        }
+        Some(Commands::Batch {
+            input_dir,
+            output_dir,
+            format,
+            engine,
+            profile,
+            ai,
+            colors,
+        }) => {
+            let fmt = resolve_export_format(&format, None)?;
+            let eng = create_engine(&engine).ok_or_else(|| {
+                anyhow!(
+                    "unknown engine '{engine}' (available: {})",
+                    available_engines().join(", ")
+                )
+            })?;
+            let cfg = EngineConfig {
+                profile,
+                max_colors: colors,
+                ai_preprocess: ai,
+                ..EngineConfig::default()
+            };
+            fs::create_dir_all(&output_dir)?;
+            let mut entries: Vec<PathBuf> = fs::read_dir(&input_dir)
+                .with_context(|| format!("failed to read {}", input_dir.display()))?
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp"))
+                        .unwrap_or(false)
+                })
+                .collect();
+            entries.sort();
+            let mut ok_count = 0usize;
+            for src_path in &entries {
+                let bytes = fs::read(src_path)?;
+                let raster = decode_raster_bytes(&bytes)?;
+                let doc = eng
+                    .vectorize(&raster, &cfg)
+                    .map_err(|e| anyhow!("vectorization failed on {}: {e}", src_path.display()))?;
+                let (_ct, out_bytes) = encode_doc_format(&doc, fmt);
+                let stem = src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
+                let dst_path = output_dir.join(format!("{stem}.{fmt}"));
+                fs::write(&dst_path, &out_bytes)?;
+                ok_count += 1;
+                println!("Batch [{ok_count}/{}] {} -> {}", entries.len(), src_path.display(), dst_path.display());
+            }
+            println!("Batch completed: {ok_count} file(s) written to {}", output_dir.display());
         }
         Some(Commands::Serve {
             host,

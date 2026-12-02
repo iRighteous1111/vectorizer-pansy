@@ -1,6 +1,6 @@
 # Lokal Vectorizer AI
 
-Local raster-to-SVG vectorizer built in Rust with a shared-edge Vector Graph engine, native geometric primitives (`<circle>`, `<ellipse>`, `<rect>`, `<polygon>`), and a minimalist local Web UI.
+Local raster-to-SVG/PDF/DXF vectorizer built in Rust with a shared-edge Vector Graph engine, Faz 3/4 local AI cleanup & structure hints, native geometric primitives (`<circle>`, `<ellipse>`, `<rect>`, `<polygon>`), and a minimalist local Web UI.
 
 ## Quick Start
 
@@ -16,20 +16,22 @@ cd vectorizer-pansy
 ```bash
 cargo run --release -p vectorizer-app
 ```
-This starts the local server at `http://127.0.0.1:3000` and opens your default browser automatically. Drop a PNG/JPG/WEBP image (or press `Ctrl+V`) to vectorize and download SVG.
+This starts the local server at `http://127.0.0.1:3000` and opens your default browser automatically. Drop a PNG/JPG/WEBP image (or press `Ctrl+V`) to vectorize, inspect nodes, and download SVG, PDF, or DXF.
 
 *(Use `cargo run --release -p vectorizer-app -- serve --port 3000 --no-open` to skip opening the browser.)*
 
-### 3. Convert a file via CLI
+### 3. Convert files via CLI
 ```bash
 cargo run --release -p vectorizer-app -- vectorize input.png -o output.svg
+cargo run --release -p vectorizer-app -- vectorize input.png -o output.pdf
+cargo run --release -p vectorizer-app -- batch ./input_dir -o ./output_dir --format svg
 ```
 
 ---
 
 ## Engines
 
-- `vector_graph_ai` *(default)*: Runs Faz 3 AI cleanup (`VectorCleanNet` + automatic clean-input bypass gate) followed by the shared-edge Vector Graph engine, native primitive detection, and cubic Bézier fairing.
+- `vector_graph_ai` *(default)*: Runs Faz 3 AI cleanup (`VectorCleanNet` + automatic clean-input bypass gate) and Faz 4 `StructureHintNet` corner/straightness guidance, followed by the shared-edge Vector Graph engine, sub-pixel edge coverage optimization, native primitive detection, and cubic Bézier fairing.
 - `vector_graph`: Raw Vector Graph engine without AI preprocessing.
 - `open_vectorizer`: MIT sub-pixel coverage baseline.
 - `vtracer_stacked` / `vtracer_cutout`: VTracer 1.0 baselines (also used as fallback for photographic inputs).

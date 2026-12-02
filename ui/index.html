@@ -257,6 +257,8 @@
     <div class="top-actions">
       <button id="btnCopy" disabled onclick="copySvg()">Copy SVG</button>
       <button id="btnDownload" class="primary" disabled onclick="downloadSvg()">Download SVG</button>
+      <button id="btnPdf" disabled onclick="downloadFormat('pdf')">PDF</button>
+      <button id="btnDxf" disabled onclick="downloadFormat('dxf')">DXF</button>
     </div>
   </header>
 
@@ -270,7 +272,7 @@
     <div class="field">
       <label class="field-label" for="engineSel">Engine</label>
       <select id="engineSel" onchange="onParamChange()">
-        <option value="vector_graph_ai">Vector Graph (Faz 3 · AI)</option>
+        <option value="vector_graph_ai">Vector Graph (Faz 4 · AI)</option>
         <option value="vector_graph">Vector Graph (Raw · No AI)</option>
         <option value="open_vectorizer">Open Vectorizer</option>
         <option value="vtracer_stacked">VTracer — Stacked</option>
@@ -358,6 +360,9 @@
         <button class="bg-dot" title="White" data-bg="bg-white" style="background:#ffffff" onclick="setBg('bg-white')"></button>
         <button class="bg-dot" title="Dark" data-bg="bg-dark" style="background:#18181b" onclick="setBg('bg-dark')"></button>
       </div>
+      <div class="seg">
+        <button id="btnNodes" onclick="toggleNodes()">Nodes</button>
+      </div>
     </div>
 
     <div id="viewport" class="viewport bg-checker">
@@ -394,6 +399,7 @@
     sliderPct: 50,
     draggingPan: false,
     draggingSlider: false,
+    showNodes: false,
     panStartX: 0,
     panStartY: 0,
     debounceTimer: null,
@@ -485,6 +491,8 @@
       updateTelemetry(data);
       document.getElementById("btnCopy").disabled = false;
       document.getElementById("btnDownload").disabled = false;
+      document.getElementById("btnPdf").disabled = false;
+      document.getElementById("btnDxf").disabled = false;
       if (state.viewMode === "compare") setViewMode("slider");
       else renderViewport();
       setStatus(`${data.engine} · ${data.runtime_ms.toFixed(1)} ms`);
@@ -510,6 +518,8 @@
         updateTelemetry(data[0]);
         document.getElementById("btnCopy").disabled = false;
         document.getElementById("btnDownload").disabled = false;
+        document.getElementById("btnPdf").disabled = false;
+        document.getElementById("btnDxf").disabled = false;
       }
       setViewMode("compare");
       setStatus("Comparison ready");
@@ -558,6 +568,58 @@
   function resetPan() {
     fitDefaultZoom();
     applyPanZoom();
+  }
+
+  function toggleNodes() {
+    state.showNodes = !state.showNodes;
+    document.getElementById("btnNodes").classList.toggle("active", state.showNodes);
+    renderViewport();
+  }
+
+  function buildNodeOverlaySvg(svgStr, w, h) {
+    if (!state.showNodes || !svgStr) return "";
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(svgStr, "image/svg+xml");
+    const pts = [];
+    for (const el of doc.querySelectorAll("circle, ellipse, rect, polygon, path")) {
+      const tag = el.tagName.toLowerCase();
+      if (tag === "circle" || tag === "ellipse") {
+        pts.push([Number(el.getAttribute("cx") || 0), Number(el.getAttribute("cy") || 0)]);
+      } else if (tag === "rect") {
+        const x = Number(el.getAttribute("x") || 0);
+        const y = Number(el.getAttribute("y") || 0);
+        const rw = Number(el.getAttribute("width") || 0);
+        const rh = Number(el.getAttribute("height") || 0);
+        pts.push([x, y], [x + rw, y], [x + rw, y + rh], [x, y + rh]);
+      } else if (tag === "polygon") {
+        const raw = (el.getAttribute("points") || "").trim().split(/[\s,]+/).map(Number);
+        for (let i = 0; i + 1 < raw.length; i += 2) pts.push([raw[i], raw[i + 1]]);
+      } else if (tag === "path") {
+        const d = el.getAttribute("d") || "";
+        const toks = d.match(/[MLCZmlcz]|-?\d*\.?\d+(?:e[+-]?\d+)?/g) || [];
+        let i = 0;
+        let cmd = "M";
+        while (i < toks.length) {
+          if (/^[A-Za-z]$/.test(toks[i])) {
+            cmd = toks[i++];
+            continue;
+          }
+          if (cmd === "M" || cmd === "L") {
+            pts.push([Number(toks[i++]), Number(toks[i++])]);
+          } else if (cmd === "C") {
+            i += 4;
+            pts.push([Number(toks[i++]), Number(toks[i++])]);
+          } else {
+            i++;
+          }
+        }
+      }
+    }
+    const r = Math.max(0.9, Math.min(2.2, Math.max(w, h) / 140));
+    const dots = pts.slice(0, 1200).map(([x, y]) =>
+      `<circle cx="${x}" cy="${y}" r="${r}" fill="#ef4444" stroke="#ffffff" stroke-width="${(r * 0.45).toFixed(2)}" />`
+    ).join("");
+    return `<svg viewBox="0 0 ${w} ${h}" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:4;">${dots}</svg>`;
   }
 
   function applyPanZoom() {
@@ -619,6 +681,7 @@
       <div id="stagePan" class="stage-pan" style="transform: translate(${state.panX}px, ${state.panY}px) scale(${state.zoom});">
         <div class="compare-box" id="compareBox" style="width:${w}px;height:${h}px;">
           <div class="svg-layer ${isWire ? "wireframe" : ""}">${state.lastResult.svg}</div>
+          ${buildNodeOverlaySvg(state.lastResult.svg, w, h)}
           ${isWire ? "" : `
             <div class="slider-overlay" id="sliderOverlay" style="clip-path: inset(0 ${100 - state.sliderPct}% 0 0);">
               <img src="${state.imageBase64}" />
@@ -707,6 +770,38 @@
     a.download = `${state.fileName}_${state.lastResult.engine}.svg`;
     a.click();
     URL.revokeObjectURL(url);
+  }
+
+  async function downloadFormat(fmt) {
+    if (!state.imageBase64 || !state.lastResult) return;
+    const engine = document.getElementById("engineSel").value;
+    setStatus(`Exporting ${fmt.toUpperCase()}...`);
+    try {
+      const resp = await fetch("/api/export", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          image_base64: state.imageBase64,
+          engine,
+          config: currentConfig(),
+          format: fmt,
+        }),
+      });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({ error: "Export failed" }));
+        throw new Error(err.error || "Export failed");
+      }
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${state.fileName}_${engine}.${fmt}`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setStatus(`Exported ${fmt.toUpperCase()}`);
+    } catch (err) {
+      setStatus(err.message, true);
+    }
   }
 
   async function copySvg() {
