@@ -1,17 +1,24 @@
 pub mod open_vectorizer_engine;
 pub mod vtracer_engine;
 
+pub use geom::VectorGraphEngine;
 pub use open_vectorizer_engine::OpenVectorizerEngine;
 pub use vtracer_engine::VTracerEngine;
 
 use ir::VectorizerEngine;
 
 pub fn available_engines() -> &'static [&'static str] {
-    &["open_vectorizer", "vtracer_stacked", "vtracer_cutout"]
+    &[
+        "vector_graph",
+        "open_vectorizer",
+        "vtracer_stacked",
+        "vtracer_cutout",
+    ]
 }
 
 pub fn create_engine(name: &str) -> Option<Box<dyn VectorizerEngine>> {
     match name {
+        "vector_graph" => Some(Box::new(VectorGraphEngine)),
         "open_vectorizer" => Some(Box::new(OpenVectorizerEngine)),
         "vtracer_stacked" => Some(Box::new(VTracerEngine { cutout: false })),
         "vtracer_cutout" => Some(Box::new(VTracerEngine { cutout: true })),
@@ -45,7 +52,7 @@ mod tests {
     }
 
     #[test]
-    fn all_faz1_engines_vectorize_circle_into_valid_svg() {
+    fn all_engines_vectorize_circle_into_valid_svg() {
         let img = sample_circle_image();
         let cfg = EngineConfig::default();
 

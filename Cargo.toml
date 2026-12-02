@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core/ir", "core/svg-export", "core/engines", "bench", "app"]
+members = ["core/ir", "core/svg-export", "core/geom", "core/engines", "bench", "app"]
 
 [workspace.package]
 edition = "2021"

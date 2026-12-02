@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 ir = { path = "../ir" }
+geom = { path = "../geom" }
 vtracer = "1.0"
 png2svg-core = { git = "https://github.com/vardirhq/open-vectorizer.git", branch = "main", default-features = false }
 
