@@ -13,6 +13,7 @@ cd vectorizer-pansy
 ```
 
 ### 2. Launch the Local Web UI
+Double-click [`start.bat`](start.bat) on Windows, or run:
 ```bash
 cargo run --release -p vectorizer-app
 ```
