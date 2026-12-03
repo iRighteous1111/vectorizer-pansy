@@ -200,12 +200,13 @@ fn detect_corners(
     is_closed: bool,
     smoothness: f32,
     hints: Option<&StructureHints>,
+    thresh_offset: f64,
 ) -> Vec<usize> {
     let n = pts.len();
     if n < 5 {
         return if is_closed { vec![0] } else { vec![0, n - 1] };
     }
-    let thresh_deg = 22.0 + smoothness.clamp(0.0, 1.0) as f64 * 26.0;
+    let thresh_deg = 22.0 + smoothness.clamp(0.0, 1.0) as f64 * 26.0 + thresh_offset;
     let mut scores = vec![0.0f64; n];
     let mut mid_angles = vec![0.0f64; n];
     let mut raw_angs = vec![0.0f64; n];
@@ -495,6 +496,35 @@ struct CornerInfo {
     trim_fwd: usize,
 }
 
+/// True when the contour around `c` is a round bend rather than a corner. A real corner has
+/// all of its turning concentrated inside the AA fillet, so each leg keeps one direction: the
+/// leg just outside the fillet points the same way as the leg further out. On a round bend the
+/// direction keeps rotating along the leg. Scale-free, so it works at any input resolution.
+fn corner_is_round_bend(pts: &[Point], c: usize, is_closed: bool, room_back: f64, room_fwd: f64) -> bool {
+    let leg_dirs = |dir: isize, room: f64| -> Option<(Point, Point)> {
+        let reach = (room * 0.6).min(9.0);
+        if reach < 4.0 {
+            return None;
+        }
+        let w = arc_walk(pts, c, dir, reach, is_closed);
+        let split = 1.0 + (reach - 1.0) * 0.45;
+        let near: Vec<Point> = w.iter().filter(|(_, a)| *a >= 1.0 && *a <= split).map(|(i, _)| pts[*i]).collect();
+        let far: Vec<Point> = w.iter().filter(|(_, a)| *a >= split).map(|(i, _)| pts[*i]).collect();
+        if near.len() < 2 || far.len() < 2 {
+            return None;
+        }
+        Some((fit_leg(&near)?.1, fit_leg(&far)?.1))
+    };
+    let rot = |d: Option<(Point, Point)>| d.map(|(a, b)| dot(a, b).clamp(-1.0, 1.0).acos().to_degrees());
+    let rb = rot(leg_dirs(-1, room_back));
+    let rf = rot(leg_dirs(1, room_fwd));
+    // Total turn across the candidate, to scale the allowed leg rotation.
+    let (Some(rb), Some(rf)) = (rb, rf) else {
+        return false;
+    };
+    rb.max(rf) > 11.0 && rb.min(rf) > 5.0
+}
+
 /// Reconstructs a crisp corner from its two flanking legs: each leg is fitted by least squares
 /// beyond the AA fillet, the apex is their intersection, and fillet samples are discarded so
 /// the Bézier fit never sees the rounded blob.
@@ -708,6 +738,7 @@ fn fit_cubic_span(
     tol: f64,
     depth: usize,
     hints: Option<&StructureHints>,
+    hard_edged: bool,
     out: &mut Vec<FittedSegment>,
 ) {
     let n = pts.len();
@@ -721,9 +752,15 @@ fn fit_cubic_span(
     // Check if a single straight line fits within strict modulated MDL tolerance
     // and endpoints share consistent direction (< 14 deg turn) so curves never flatten to chords.
     let mut max_line_err = 0.0f64;
+    let mut signed_sum = 0.0f64;
+    let chord_dir = normalize(sub(pts[n - 1], pts[0]));
     for &p in &pts[1..(n - 1)] {
         max_line_err = max_line_err.max(point_line_dist(p, pts[0], pts[n - 1]));
+        let v = sub(p, pts[0]);
+        signed_sum += v.x * chord_dir.y - v.y * chord_dir.x;
     }
+    // Noise scatters both sides of a straight edge; a gentle arc sits consistently on one side.
+    let mean_bias = (signed_sum / (n - 2).max(1) as f64).abs();
     let span_turn = dot(t_hat1, scale(t_hat2, -1.0)).clamp(-1.0, 1.0).acos().to_degrees();
     let line_factor = match mean_straight_prob(pts, hints) {
         Some(p) if p > 0.75 => 0.58,
@@ -732,12 +769,23 @@ fn fit_cubic_span(
     };
     // Straight runs must come out as true lines: a sub-0.2px threshold lets compression
     // noise turn every straight stroke into a chain of slightly bent cubics (visible wobble).
-    let line_thresh = if depth == 0 {
+    let line_thresh = if depth == 0 && hard_edged {
+        // Pixel staircases (no AA) deviate up to ~0.5px from the true straight edge.
+        0.62
+    } else if depth == 0 {
         (tol * line_factor * 1.6).clamp(0.22, 0.42)
     } else {
         (tol * line_factor).min(0.22)
     };
-    if max_line_err <= line_thresh && span_turn < 16.0 {
+    // Below the top level both end tangents are shared with neighbouring curves (G1 joins);
+    // a line is only allowed if its own direction already matches them, otherwise the join
+    // becomes a visible kink.
+    let chord_ok = depth == 0 || {
+        let c_in = dot(chord_dir, t_hat1).clamp(-1.0, 1.0).acos().to_degrees();
+        let c_out = dot(scale(chord_dir, -1.0), t_hat2).clamp(-1.0, 1.0).acos().to_degrees();
+        c_in < 3.0 && c_out < 3.0
+    };
+    if max_line_err <= line_thresh && span_turn < 16.0 && chord_ok && (depth > 0 || mean_bias <= if hard_edged { 0.14 } else { 0.07 }) {
         out.push(FittedSegment::Line { to: pts[n - 1] });
         return;
     }
@@ -756,17 +804,25 @@ fn fit_cubic_span(
     let mut max_err = f64::MAX;
     let mut split_idx = n / 2;
 
+    // Noise-aware acceptance: a cubic may deviate up to `tol_loose` at isolated samples as long
+    // as its RMS error stays small. Low-frequency contour ripple (JPEG / AI-cleanup artifacts)
+    // then gets bridged by one smooth curve instead of being traced by a wavy chain.
+    let (loose_mult, rms_frac) = (2.5f64, 0.35f64);
+    let tol_loose = (tol * loose_mult).clamp(tol, 0.8);
     for _iter in 0..4 {
         max_err = 0.0;
+        let mut sq = 0.0f64;
         for i in 1..(n - 1) {
             let q = eval_cubic(bez.0, bez.1, bez.2, bez.3, u[i]);
             let e = dist(pts[i], q);
+            sq += e * e;
             if e > max_err {
                 max_err = e;
                 split_idx = i;
             }
         }
-        if max_err <= tol {
+        let rms = (sq / (n - 2).max(1) as f64).sqrt();
+        if max_err <= tol || (max_err <= tol_loose && rms <= tol_loose * rms_frac) {
             out.push(FittedSegment::Cubic {
                 c1: bez.1,
                 c2: bez.2,
@@ -774,7 +830,7 @@ fn fit_cubic_span(
             });
             return;
         }
-        if max_err > tol * 4.0 && depth < 8 {
+        if max_err > tol_loose * 4.0 && depth < 8 {
             break;
         }
         reparameterize(pts, &mut u, bez);
@@ -790,8 +846,13 @@ fn fit_cubic_span(
         return;
     }
 
-    // G1 continuity: shared unit tangent at split point
-    let t_center = normalize(sub(pts[split_idx + 1], pts[split_idx - 1]));
+    // G1 continuity: shared unit tangent at split point, estimated over +-2px of arc
+    // (a 2-sample difference is dominated by contour noise and tilts every join).
+    let t_center = {
+        let a = walk_arc(pts, split_idx, -1, 2.0, false).unwrap_or(pts[split_idx - 1]);
+        let b = walk_arc(pts, split_idx, 1, 2.0, false).unwrap_or(pts[split_idx + 1]);
+        normalize(sub(b, a))
+    };
     let t_center_rev = scale(t_center, -1.0);
     fit_cubic_span(
         &pts[..=split_idx],
@@ -800,6 +861,7 @@ fn fit_cubic_span(
         tol,
         depth + 1,
         hints,
+        hard_edged,
         out,
     );
     fit_cubic_span(
@@ -809,6 +871,7 @@ fn fit_cubic_span(
         tol,
         depth + 1,
         hints,
+        hard_edged,
         out,
     );
 }
@@ -1015,6 +1078,39 @@ fn simplify_segments(start: Point, mut segs: Vec<FittedSegment>, tol: f64) -> Ve
     segs
 }
 
+/// Resamples a polyline at uniform arc-length `step`, keeping both endpoints exactly.
+fn resample_uniform(pts: &[Point], step: f64) -> Vec<Point> {
+    let n = pts.len();
+    if n < 3 {
+        return pts.to_vec();
+    }
+    let mut total = 0.0;
+    for i in 1..n {
+        total += dist(pts[i - 1], pts[i]);
+    }
+    let m = (total / step).round().max(2.0) as usize;
+    let st = total / m as f64;
+    let mut out = Vec::with_capacity(m + 1);
+    out.push(pts[0]);
+    let mut seg = 1usize;
+    let mut seg_start = 0.0;
+    let mut seg_len = dist(pts[0], pts[1]);
+    for k in 1..m {
+        let target = st * k as f64;
+        while seg_start + seg_len < target && seg + 1 < n {
+            seg_start += seg_len;
+            seg += 1;
+            seg_len = dist(pts[seg - 1], pts[seg]);
+        }
+        let t = if seg_len > 1e-12 { ((target - seg_start) / seg_len).clamp(0.0, 1.0) } else { 0.0 };
+        let a = pts[seg - 1];
+        let b = pts[seg];
+        out.push(Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t));
+    }
+    out.push(pts[n - 1]);
+    out
+}
+
 /// Corner-preserving Taubin smoothing (`lambda = 0.45, mu = -0.46`, zero area shrinkage)
 /// clamped strictly within `max_disp` px of the raw sub-pixel contour.
 fn taubin_fair_span(pts: &[Point], cyclic: bool, max_disp: f64, iters: usize) -> Vec<Point> {
@@ -1054,6 +1150,45 @@ fn taubin_fair_span(pts: &[Point], cyclic: bool, max_disp: f64, iters: usize) ->
     cur
 }
 
+/// Closed loop with at most one corner. If that seam point is not a genuine corner the loop is
+/// smooth, so both ends share one tangent (no seam kink).
+fn fit_closed_single(
+    pts: &[Point],
+    c0: usize,
+    max_fair_disp: f64,
+    fair_iters: usize,
+    tol: f64,
+    hints: Option<&StructureHints>,
+    hard_edged: bool,
+) -> FittedEdge {
+    let n = pts.len();
+    let faired = taubin_fair_span(pts, true, max_fair_disp, fair_iters);
+    let mut loop_pts = Vec::with_capacity(n + 1);
+    loop_pts.extend_from_slice(&faired[c0..]);
+    loop_pts.extend_from_slice(&faired[..c0]);
+    loop_pts.push(faired[c0]);
+    let half = loop_pts.len() as f64 * 0.5;
+    let (t1, t2) = match corner_info(&faired, c0, true, half, half, 1.3) {
+        Some(ci) if dot(ci.back, ci.fwd).clamp(-1.0, 1.0).acos().to_degrees() < 140.0 => {
+            (leg_tangent(&loop_pts, false), leg_tangent(&loop_pts, true))
+        }
+        _ => {
+            let a = leg_tangent(&loop_pts, false);
+            let b = scale(leg_tangent(&loop_pts, true), -1.0);
+            let t = normalize(add(a, b));
+            (t, scale(t, -1.0))
+        }
+    };
+    let mut segments = Vec::new();
+    fit_cubic_span(&loop_pts, t1, t2, tol, 0, hints, hard_edged, &mut segments);
+    let start = loop_pts[0];
+    let simplified = simplify_segments(start, segments, tol);
+    FittedEdge {
+        start,
+        segments: simplified,
+    }
+}
+
 /// Fits a `GraphEdge` (either an open junction-to-junction span or a closed loop)
 /// into crisp lines and G1-continuous cubic Béziers, guided by optional AI structure hints.
 pub fn fit_graph_edge(
@@ -1061,6 +1196,7 @@ pub fn fit_graph_edge(
     cfg: &EngineConfig,
     is_noisy: bool,
     hints: Option<&StructureHints>,
+    hard_edged: bool,
 ) -> FittedEdge {
     if cfg.profile == "pixel" {
         return fit_pixel_polyline(&edge.points, edge.is_closed);
@@ -1084,28 +1220,24 @@ pub fn fit_graph_edge(
     if is_noisy {
         tol *= 1.25;
     }
-    let (fair_iters, max_fair_disp) = if is_noisy { (3usize, 0.45) } else { (2usize, 0.22) };
+    // Spans are resampled uniformly before fairing, so these act as a real low-pass on contour
+    // noise (staircase / JPEG ripple) while the displacement clamp keeps the shape.
+    let (fair_iters, max_fair_disp) = if is_noisy { (14usize, 0.8) } else { (10usize, 0.6) };
 
-    let corners = detect_corners(pts, edge.is_closed, cfg.smoothness, hints);
+    // Weak candidates (lower threshold) catch obtuse corners beside curved edges; they are kept
+    // only if the leg-based reconstruction below confirms them.
+    let strong = detect_corners(pts, edge.is_closed, cfg.smoothness, hints, 0.0);
+    let corners = detect_corners(pts, edge.is_closed, cfg.smoothness, hints, -13.0);
     let n = pts.len();
+    let is_strong = |c: usize| -> bool {
+        strong.iter().any(|&sc| {
+            let d = sc.abs_diff(c);
+            d <= 2 || (edge.is_closed && n - d <= 2)
+        })
+    };
 
     if edge.is_closed && corners.len() == 1 && !edge.touches_border && n >= 10 {
-        let sharp = pts.to_vec();
-        let mut segments = Vec::new();
-        let faired = taubin_fair_span(&sharp, true, max_fair_disp, fair_iters);
-        let mut loop_pts = Vec::with_capacity(n + 1);
-        loop_pts.extend_from_slice(&faired[corners[0]..]);
-        loop_pts.extend_from_slice(&faired[..corners[0]]);
-        loop_pts.push(faired[corners[0]]);
-        let t1 = leg_tangent(&loop_pts, false);
-        let t2 = leg_tangent(&loop_pts, true);
-        fit_cubic_span(&loop_pts, t1, t2, tol, 0, hints, &mut segments);
-        let start = loop_pts[0];
-        let simplified = simplify_segments(start, segments, tol);
-        return FittedEdge {
-            start,
-            segments: simplified,
-        };
+        return fit_closed_single(pts, corners[0], max_fair_disp, fair_iters, tol, hints, hard_edged);
     }
 
     // Arc-length bookkeeping so each corner knows how much room its legs have.
@@ -1190,6 +1322,44 @@ pub fn fit_graph_edge(
         }
     }
 
+    // Demote false corners on tight round bends: splitting there and estimating the two
+    // tangents independently is exactly what produces visible kinks on smooth curves.
+    if n >= 10 {
+        let mut k = 0usize;
+        while k < corners.len() {
+            let len = corners.len();
+            let is_end = !edge.is_closed && (k == 0 || k + 1 == len);
+            if is_end || fillets[k] > 1.3 || (edge.is_closed && len <= 1) {
+                k += 1;
+                continue;
+            }
+            let c = corners[k];
+            let prev = corners[(k + len - 1) % len];
+            let next = corners[(k + 1) % len];
+            let rb = if len == 1 { total * 0.5 } else { arc_between(prev, c) };
+            let rf = if len == 1 { total * 0.5 } else { arc_between(c, next) };
+            let info = corner_info(pts, c, edge.is_closed, rb, rf, 1.3);
+            let interior = info.map(|ci| dot(ci.back, ci.fwd).clamp(-1.0, 1.0).acos().to_degrees());
+            let weak_unconfirmed = !is_strong(c) && interior.map_or(true, |a| a > 140.0);
+            // Legs converging to a nearby apex at a sharp angle is a spike tip, even if the legs
+            // themselves curve (claws, horns, flame tips) - never round those off.
+            let is_spike = interior.map_or(false, |a| a < 70.0);
+            if weak_unconfirmed || (!is_spike && corner_is_round_bend(pts, c, edge.is_closed, rb, rf)) {
+                corners.remove(k);
+                fillets.remove(k);
+            } else {
+                k += 1;
+            }
+        }
+        if corners.is_empty() {
+            corners.push(0);
+            fillets.push(1.3);
+        }
+        if edge.is_closed && corners.len() == 1 {
+            return fit_closed_single(pts, corners[0], max_fair_disp, fair_iters, tol, hints, hard_edged);
+        }
+    }
+
     let c_len = corners.len();
     let infos: Vec<Option<CornerInfo>> = (0..c_len)
         .map(|k| {
@@ -1243,13 +1413,14 @@ pub fn fit_graph_edge(
         span.push(corner_pt(k1));
 
         let faired = if span.len() >= 6 {
-            taubin_fair_span(&span, false, max_fair_disp, fair_iters)
+            let even = resample_uniform(&span, 0.5);
+            taubin_fair_span(&even, false, max_fair_disp, fair_iters)
         } else {
             span
         };
         let t1 = infos[k].map(|ci| ci.fwd).unwrap_or_else(|| leg_tangent(&faired, false));
         let t2 = infos[k1].map(|ci| ci.back).unwrap_or_else(|| leg_tangent(&faired, true));
-        fit_cubic_span(&faired, t1, t2, tol, 0, hints, &mut segments);
+        fit_cubic_span(&faired, t1, t2, tol, 0, hints, hard_edged, &mut segments);
     }
 
     let start = corner_pt(0);

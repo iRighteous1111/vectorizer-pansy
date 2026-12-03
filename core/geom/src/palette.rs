@@ -8,6 +8,8 @@ pub struct Palette {
     pub background_idx: Option<usize>,
     pub has_transparency: bool,
     pub interior_ratio: f32,
+    /// Exact-palette input (hard edges, no AA): boundaries are pixel staircases.
+    pub exact: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -127,6 +129,7 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
             background_idx: if has_transparency { None } else { Some(0) },
             has_transparency,
             interior_ratio: 1.0,
+            exact: false,
         };
     }
 
@@ -138,6 +141,7 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
             background_idx: None,
             has_transparency: true,
             interior_ratio: 1.0,
+            exact: false,
         };
     }
 
@@ -217,6 +221,45 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
     }
 
     let interior_ratio = smooth_total as f32 / opaque_total.max(1) as f32;
+
+    // Exact-palette rasters: every colour is intentional (no AA blends, no compression noise),
+    // so keep them all verbatim instead of clustering subtle shades together.
+    let exact_limit = cfg.max_colors.unwrap_or(64).clamp(2, 64);
+    if cfg.profile != "photo" {
+        if let Some(_k) = img.exact_palette_size(exact_limit) {
+            let mut counts: std::collections::HashMap<(u8, u8, u8), u64> = std::collections::HashMap::new();
+            for (idx, c) in flat_rgb.iter().enumerate() {
+                if !is_transparent[idx] {
+                    *counts.entry((c.r, c.g, c.b)).or_default() += 1;
+                }
+            }
+            let mut cols: Vec<((u8, u8, u8), u64)> = counts.into_iter().collect();
+            cols.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            // Drop only imperceptible variants (1-2 RGB units, render quantisation); their
+            // pixels snap to the dominant twin during segmentation.
+            let mut final_colors: Vec<Rgba8> = Vec::new();
+            let mut final_labs: Vec<Oklab> = Vec::new();
+            for ((r, g, b), _) in &cols {
+                let c = Rgba8::rgb(*r, *g, *b);
+                let lab = srgb_to_oklab(c);
+                if final_labs.iter().all(|&e| oklab_distance(e, lab) >= 0.008) {
+                    final_colors.push(c);
+                    final_labs.push(lab);
+                }
+            }
+            let background_idx =
+                detect_background(&flat_rgb, &is_transparent, w, h, &final_labs, &mut has_transparency);
+            return Palette {
+                colors: final_colors,
+                oklab: final_labs,
+                background_idx,
+                has_transparency,
+                // Hard edges, not noise: keep the clean-input fitting path.
+                interior_ratio: 1.0,
+                exact: true,
+            };
+        }
+    }
     let noise_level = estimate_noise_oklab(&flat_rgb, &is_transparent, w, h);
 
     // Fallback to all opaque pixels if image has very thin 1px strokes with few interior pixels.
@@ -291,7 +334,9 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
         // compression / AI-cleanup patches, never an intended design distinction.
         0.03f32.max(noise_merge)
     };
-    let dark_merge_linf: u8 = if cfg.profile == "pixel" || cfg.profile == "photo" { 10 } else { 26 };
+    // Near-black splits are a compression artefact; on clean inputs dark shades are intentional.
+    let noisy_darks = noise_merge > 0.02 && cfg.profile != "pixel" && cfg.profile != "photo";
+    let (dark_max, dark_merge_linf): (u8, u8) = if noisy_darks { (48, 26) } else { (32, 10) };
 
     let mut centroids_lab: Vec<Oklab> = Vec::new();
     for b in &bins {
@@ -474,8 +519,8 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
             .iter()
             .zip(final_labs.iter())
             .all(|(&existing_col, &existing_lab)| {
-                let dark_both = col.r.max(col.g).max(col.b) <= 48
-                    && existing_col.r.max(existing_col.g).max(existing_col.b) <= 48;
+                let dark_both = col.r.max(col.g).max(col.b) <= dark_max
+                    && existing_col.r.max(existing_col.g).max(existing_col.b) <= dark_max;
                 if dark_both && srgb_linf(*col, existing_col) <= dark_merge_linf {
                     return false;
                 }
@@ -492,8 +537,29 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
         final_labs.push(candidates[0].2);
     }
 
+    let background_idx =
+        detect_background(&flat_rgb, &is_transparent, w, h, &final_labs, &mut has_transparency);
+
+    Palette {
+        colors: final_colors,
+        oklab: final_labs,
+        background_idx,
+        has_transparency,
+        interior_ratio,
+        exact: false,
+    }
+}
+
+fn detect_background(
+    flat_rgb: &[Rgba8],
+    is_transparent: &[bool],
+    w: usize,
+    h: usize,
+    final_labs: &[Oklab],
+    has_transparency: &mut bool,
+) -> Option<usize> {
     // Border background detection: transparent border beats any opaque border color.
-    let mut border_counts = vec![0usize; final_colors.len()];
+    let mut border_counts = vec![0usize; final_labs.len()];
     let mut border_trans = 0usize;
     let mut border_total = 0usize;
 
@@ -530,8 +596,8 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
         }
     }
 
-    let background_idx = if border_total > 0 && border_trans * 10 >= border_total * 4 {
-        has_transparency = true;
+    if border_total > 0 && border_trans * 10 >= border_total * 4 {
+        *has_transparency = true;
         None
     } else if border_total > 0 {
         border_counts
@@ -547,13 +613,5 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
             })
     } else {
         None
-    };
-
-    Palette {
-        colors: final_colors,
-        oklab: final_labs,
-        background_idx,
-        has_transparency,
-        interior_ratio,
     }
 }

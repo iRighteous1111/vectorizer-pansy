@@ -195,6 +195,64 @@ pub struct RasterImage {
 }
 
 impl RasterImage {
+    /// Number of distinct opaque colours if the image is an exact-palette raster: hard alpha
+    /// (only 0 or 255), at most `limit` distinct colours, and nearly every colour owns flat
+    /// interior pixels. That last test separates indexed art / hard-edged renders (every colour
+    /// is an intentional fill) from small anti-aliased graphics, whose few dozen extra colours
+    /// are edge-only AA blends. Returns `None` otherwise.
+    pub fn exact_palette_size(&self, limit: usize) -> Option<usize> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let key_at = |i: usize| -> Option<u32> {
+            let px = &self.rgba[i * 4..i * 4 + 4];
+            if px[3] == 0 {
+                None
+            } else {
+                Some(u32::from_le_bytes([px[0], px[1], px[2], 0]))
+            }
+        };
+        // (colour, has_interior) sorted by colour
+        let mut seen: Vec<(u32, bool)> = Vec::with_capacity(limit + 1);
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let a = self.rgba[i * 4 + 3];
+                if a == 0 {
+                    continue;
+                }
+                if a != 255 {
+                    return None;
+                }
+                let k = key_at(i).unwrap_or(0);
+                let interior = x > 0
+                    && y > 0
+                    && x + 1 < w
+                    && y + 1 < h
+                    && key_at(i - 1) == Some(k)
+                    && key_at(i + 1) == Some(k)
+                    && key_at(i - w) == Some(k)
+                    && key_at(i + w) == Some(k);
+                match seen.binary_search_by_key(&k, |e| e.0) {
+                    Ok(pos) => seen[pos].1 |= interior,
+                    Err(pos) => {
+                        if seen.len() >= limit {
+                            return None;
+                        }
+                        seen.insert(pos, (k, interior));
+                    }
+                }
+            }
+        }
+        if seen.is_empty() {
+            return None;
+        }
+        let with_interior = seen.iter().filter(|e| e.1).count();
+        if with_interior * 10 < seen.len() * 6 {
+            return None;
+        }
+        Some(seen.len())
+    }
+
     pub fn new_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, EngineError> {
         let expected = (width as usize)
             .checked_mul(height as usize)

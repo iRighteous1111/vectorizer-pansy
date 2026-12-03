@@ -142,9 +142,13 @@ pub fn analyze_degradation(img: &RasterImage) -> DegradationMetrics {
     let edge_frac = edge_count as f32 / interior_total.max(1) as f32;
     let ring_to_edge = ring_frac / edge_frac.max(0.005);
 
-    let needs_cleaning = (ring_frac > 0.03 && ring_to_edge > 0.45)
+    // Exact-palette rasters (pixel art, indexed PNGs, hard-edged renders) cannot carry JPEG
+    // ringing or blur; their many small edges only *look* noisy to the heuristics above, and
+    // running VectorCleanNet on them melts crisp blocks into blobs.
+    let needs_cleaning = ((ring_frac > 0.03 && ring_to_edge > 0.45)
         || interior_ratio < 0.70
-        || (blockiness_8x8 > 1.18 && interior_ratio < 0.88);
+        || (blockiness_8x8 > 1.18 && interior_ratio < 0.88))
+        && img.exact_palette_size(256).is_none();
 
     DegradationMetrics {
         interior_ratio,

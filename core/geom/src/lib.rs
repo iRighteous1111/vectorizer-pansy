@@ -40,6 +40,74 @@ fn assemble_loop_segments(
     out.push(PathSegment::Close);
 }
 
+/// Emits the boundary of the union of several graph faces as closed path loops. Edges shared
+/// by two faces of the set appear once in each direction and cancel; what remains is chained
+/// end-to-start into loops (fill with even-odd).
+fn assemble_union_segments(
+    loops: &[&RegionLoop],
+    fitted_edges: &[FittedEdge],
+    out: &mut Vec<PathSegment>,
+) -> bool {
+    use std::collections::HashMap;
+    let mut count: HashMap<usize, (u32, u32)> = HashMap::new();
+    for l in loops {
+        for se in &l.edges {
+            let c = count.entry(se.edge_id).or_default();
+            if se.forward {
+                c.0 += 1;
+            } else {
+                c.1 += 1;
+            }
+        }
+    }
+    let mut pieces: Vec<FittedEdge> = Vec::new();
+    for l in loops {
+        for se in &l.edges {
+            let c = count[&se.edge_id];
+            if c.0 > 0 && c.1 > 0 {
+                continue; // interior edge of the union
+            }
+            let e = &fitted_edges[se.edge_id];
+            pieces.push(if se.forward { e.clone() } else { e.reversed() });
+        }
+    }
+    if pieces.is_empty() {
+        return false;
+    }
+    let key = |p: ir::Point| ((p.x * 1e4).round() as i64, (p.y * 1e4).round() as i64);
+    let mut by_start: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for (i, pc) in pieces.iter().enumerate() {
+        by_start.entry(key(pc.start)).or_default().push(i);
+    }
+    let mut used = vec![false; pieces.len()];
+    for first in 0..pieces.len() {
+        if used[first] {
+            continue;
+        }
+        let loop_start = key(pieces[first].start);
+        let mut cur = first;
+        let mut emit_move = true;
+        loop {
+            used[cur] = true;
+            pieces[cur].append_to_path(out, emit_move);
+            emit_move = false;
+            let end = key(pieces[cur].end_point());
+            if end == loop_start {
+                break;
+            }
+            let next = by_start
+                .get(&end)
+                .and_then(|c| c.iter().copied().find(|&i| !used[i]));
+            match next {
+                Some(n) => cur = n,
+                None => break,
+            }
+        }
+        out.push(PathSegment::Close);
+    }
+    true
+}
+
 impl VectorGraphEngine {
     pub fn vectorize_with_hints(
         &self,
@@ -80,7 +148,7 @@ impl VectorGraphEngine {
         let mut fitted_edges: Vec<FittedEdge> = vg
             .edges
             .iter()
-            .map(|e| fit_graph_edge(e, config, is_noisy, hints))
+            .map(|e| fit_graph_edge(e, config, is_noisy, hints, palette.exact))
             .collect();
         report("Optimizing sub-pixel edge coverage", 93);
         optimize_fitted_edges(image, &vg.edges, &mut fitted_edges, &palette, is_pixel_mode);
@@ -98,6 +166,20 @@ impl VectorGraphEngine {
         }
 
         let prim_tol = (config.tolerance as f64 * 0.85).clamp(0.4, 3.0);
+
+        // Stacking: which regions border each graph edge. A region may extend underneath every
+        // neighbour painted after it, so shared edges are never anti-aliased against the
+        // background (no hairline seams between adjacent colours).
+        let mut edge_regions: Vec<Vec<usize>> = vec![Vec::new(); vg.edges.len()];
+        for (ri, region) in vg.regions.iter().enumerate() {
+            for l in std::iter::once(&region.outer).chain(region.holes.iter()) {
+                for se in &l.edges {
+                    if !edge_regions[se.edge_id].contains(&ri) {
+                        edge_regions[se.edge_id].push(ri);
+                    }
+                }
+            }
+        }
 
         for (r_idx, region) in vg.regions.iter().enumerate() {
             let fg_color = palette.colors[region.label as usize];
@@ -151,10 +233,34 @@ impl VectorGraphEngine {
 
             // General case (shared edges with neighbors or shapes with holes):
             // assemble strictly from canonical FittedEdge + reversed() for zero-gap seams.
+            let mut later: Vec<usize> = Vec::new();
+            if !is_pixel_mode {
+                for se in &region.outer.edges {
+                    for &ri in &edge_regions[se.edge_id] {
+                        if ri > r_idx && !later.contains(&ri) {
+                            later.push(ri);
+                        }
+                    }
+                }
+            }
+
             let mut segments = Vec::new();
-            assemble_loop_segments(&region.outer, &fitted_edges, &mut segments);
-            for hole in &region.holes {
-                assemble_loop_segments(hole, &fitted_edges, &mut segments);
+            let mut stacked = false;
+            if !later.is_empty() {
+                let mut loops: Vec<&RegionLoop> = vec![&region.outer];
+                loops.extend(region.holes.iter());
+                for &ri in &later {
+                    loops.push(&vg.regions[ri].outer);
+                    loops.extend(vg.regions[ri].holes.iter());
+                }
+                stacked = assemble_union_segments(&loops, &fitted_edges, &mut segments);
+            }
+            if !stacked {
+                segments.clear();
+                assemble_loop_segments(&region.outer, &fitted_edges, &mut segments);
+                for hole in &region.holes {
+                    assemble_loop_segments(hole, &fitted_edges, &mut segments);
+                }
             }
 
             if !segments.is_empty() {
@@ -162,7 +268,7 @@ impl VectorGraphEngine {
                     id: Some(format!("vg_{r_idx}")),
                     primitive: Primitive::Path { segments },
                     fill: Some(FillStyle::Solid(fg_color)),
-                    fill_rule: if region.holes.is_empty() {
+                    fill_rule: if region.holes.is_empty() && !stacked {
                         FillRule::NonZero
                     } else {
                         FillRule::EvenOdd
@@ -617,7 +723,7 @@ mod tests {
         let mut fitted: Vec<FittedEdge> = vg
             .edges
             .iter()
-            .map(|e| fit_graph_edge(e, &cfg, false, None))
+            .map(|e| fit_graph_edge(e, &cfg, false, None, false))
             .collect();
         let before = fitted.clone();
         optimize_fitted_edges(&img, &vg.edges, &mut fitted, &palette, false);
