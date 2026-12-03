@@ -75,7 +75,7 @@ impl VectorGraphEngine {
         let vg = build_vector_graph(image, &label_map, &palette, config);
 
         // Fit each canonical shared edge ONCE (optionally guided by Faz 4 StructureHints).
-        report("Fairing & fitting Bézier curves", 86);
+        report("Corner sharpening & Bézier fairing", 86);
         let is_noisy = palette.interior_ratio < 0.68 && !is_pixel_mode;
         let mut fitted_edges: Vec<FittedEdge> = vg
             .edges
@@ -622,9 +622,13 @@ mod tests {
         let before = fitted.clone();
         optimize_fitted_edges(&img, &vg.edges, &mut fitted, &palette, false);
 
-        for (fe, b) in fitted.iter().zip(before.iter()) {
-            assert_eq!(fe.start, b.start);
-            assert_eq!(fe.end_point(), b.end_point());
+        for ((edge, fe), b) in vg.edges.iter().zip(fitted.iter()).zip(before.iter()) {
+            if edge.is_closed {
+                assert_eq!(fe.start, fe.end_point(), "closed edge must remain seamlessly closed");
+            } else {
+                assert_eq!(fe.start, b.start, "open edge start junction must stay locked");
+                assert_eq!(fe.end_point(), b.end_point(), "open edge end junction must stay locked");
+            }
             assert_eq!(fe.reversed().reversed(), *fe);
         }
     }
