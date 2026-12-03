@@ -178,6 +178,73 @@
   .svg-layer { position: absolute; inset: 0; }
   .svg-layer svg { width: 100%; height: 100%; display: block; }
   .wireframe svg * { fill: none !important; stroke: #ef4444 !important; stroke-width: 1.25px !important; vector-effect: non-scaling-stroke; }
+  .outlines-layer svg #background { display: none !important; }
+  .outlines-layer svg * { fill: none !important; stroke: #22d3ee !important; stroke-width: 1.5px !important; vector-effect: non-scaling-stroke; }
+
+  .inspect-bar { display: none; gap: 6px; align-items: center; }
+  .inspect-bar.visible { display: flex; }
+  .inspect-hint { font-size: 11px; color: var(--muted); margin-left: 4px; }
+  .inspect-lens {
+    position: absolute;
+    width: 240px;
+    height: 240px;
+    border-radius: 50%;
+    border: 2.5px solid #22d3ee;
+    box-shadow: 0 14px 40px rgba(0,0,0,0.68), inset 0 0 0 1px rgba(255,255,255,0.12);
+    overflow: hidden;
+    pointer-events: none;
+    z-index: 30;
+    background: #18181b;
+    display: none;
+  }
+  .inspect-lens.visible { display: block; }
+  .lens-world {
+    position: absolute;
+    top: 0;
+    left: 0;
+    transform-origin: 0 0;
+  }
+  .lens-split-left {
+    position: absolute;
+    inset: 0 50% 0 0;
+    overflow: hidden;
+  }
+  .lens-split-line {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    width: 1.5px;
+    background: #22d3ee;
+    pointer-events: none;
+    z-index: 6;
+  }
+  .lens-hud {
+    position: absolute;
+    bottom: 10px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 2px 8px;
+    border-radius: 99px;
+    background: rgba(9, 9, 11, 0.82);
+    border: 1px solid rgba(34, 211, 238, 0.4);
+    color: #e4e4e7;
+    font-size: 10px;
+    font-family: ui-monospace, SFMono-Regular, monospace;
+    white-space: nowrap;
+    z-index: 8;
+  }
+  .lens-crosshair {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 10px;
+    height: 10px;
+    transform: translate(-50%, -50%);
+    border: 1px solid rgba(34, 211, 238, 0.75);
+    border-radius: 50%;
+    z-index: 7;
+  }
 
   .slider-overlay { position: absolute; inset: 0; overflow: hidden; }
   .slider-line { position: absolute; top: 0; bottom: 0; width: 1.5px; background: var(--accent); cursor: ew-resize; z-index: 10; }
@@ -246,45 +313,77 @@
 
   .vp-wrap { position: relative; min-height: 0; overflow: hidden; display: flex; }
   .vp-wrap .viewport { width: 100%; height: 100%; }
+  @keyframes popIn {
+    from { opacity: 0; transform: scale(0.95); }
+    to { opacity: 1; transform: scale(1); }
+  }
+  @keyframes spinRing {
+    to { transform: rotate(360deg); }
+  }
   .loading-overlay {
-    position: absolute;
+    position: fixed;
     inset: 0;
     display: none;
     align-items: center;
     justify-content: center;
-    background: rgba(9, 9, 11, 0.56);
-    backdrop-filter: blur(4px);
-    z-index: 25;
+    background: rgba(9, 9, 11, 0.74);
+    backdrop-filter: blur(8px);
+    z-index: 9999;
   }
   .loading-overlay.visible { display: flex; }
   .loading-card {
-    width: 340px;
-    max-width: calc(100% - 32px);
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 16px;
-    box-shadow: 0 16px 40px rgba(0,0,0,0.48);
+    width: 480px;
+    max-width: calc(100vw - 32px);
+    background: #141418;
+    border: 1px solid #303038;
+    border-radius: 14px;
+    padding: 26px 28px;
+    box-shadow: 0 24px 64px rgba(0,0,0,0.72);
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 14px;
+    animation: popIn 160ms ease-out;
   }
   .loading-head {
     display: flex;
     justify-content: space-between;
-    align-items: baseline;
-    font-size: 13px;
-    font-weight: 600;
+    align-items: center;
+    gap: 12px;
   }
-  .loading-head span:last-child {
+  .loading-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .spinner-svg {
+    width: 22px;
+    height: 22px;
+    color: #22d3ee;
+    animation: spinRing 0.9s linear infinite;
+    flex-shrink: 0;
+  }
+  .loading-pct {
     font-family: ui-monospace, SFMono-Regular, monospace;
-    font-size: 11px;
+    font-size: 15px;
+    font-weight: 700;
+    color: #22d3ee;
+    background: rgba(34, 211, 238, 0.1);
+    border: 1px solid rgba(34, 211, 238, 0.25);
+    padding: 3px 10px;
+    border-radius: 99px;
+  }
+  .loading-sub {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
     color: var(--muted);
-    font-weight: 400;
   }
   .prog-track {
     width: 100%;
-    height: 6px;
+    height: 10px;
     border-radius: 99px;
     background: #27272a;
     overflow: hidden;
@@ -292,23 +391,28 @@
   .prog-fill {
     height: 100%;
     width: 4%;
-    background: var(--accent);
+    background: linear-gradient(90deg, #06b6d4, #22d3ee);
+    box-shadow: 0 0 14px rgba(34, 211, 238, 0.55);
     transition: width 120ms ease;
   }
   .stage-list {
     display: flex;
     flex-direction: column;
-    gap: 5px;
-    font-size: 11px;
+    gap: 7px;
+    font-size: 12px;
     color: var(--muted);
-    max-height: 180px;
+    max-height: 240px;
     overflow: auto;
+    padding-top: 4px;
+    border-top: 1px solid #24242b;
   }
-  .stage-item { display: flex; justify-content: space-between; gap: 8px; }
-  .stage-item.active { color: var(--text); font-weight: 500; }
-  .stage-item .s-icon { margin-right: 6px; font-family: ui-monospace, SFMono-Regular, monospace; }
+  .stage-item { display: flex; justify-content: space-between; gap: 10px; align-items: center; }
+  .stage-item.active { color: #ffffff; font-weight: 600; }
+  .stage-item.pending { color: #52525b; }
+  .stage-item .s-icon { display: inline-block; width: 16px; font-family: ui-monospace, SFMono-Regular, monospace; }
   .stage-item.done .s-icon { color: var(--good); }
-  .stage-item .s-ms { font-family: ui-monospace, SFMono-Regular, monospace; color: var(--muted); }
+  .stage-item.active .s-icon { color: #22d3ee; }
+  .stage-item .s-ms { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 11px; color: var(--muted); }
 
   @media (max-width: 860px) {
     .layout { grid-template-columns: 1fr; grid-template-rows: 48px auto 1fr auto; height: auto; min-height: 100vh; }
@@ -411,9 +515,26 @@
     <div class="toolbar">
       <div class="seg" id="viewModes">
         <button class="active" data-mode="slider" onclick="setViewMode('slider')">Split</button>
+        <button data-mode="inspect" onclick="setViewMode('inspect')">Inspect</button>
+        <button data-mode="outlines" onclick="setViewMode('outlines')">Outlines</button>
         <button data-mode="side" onclick="setViewMode('side')">Side by Side</button>
         <button data-mode="wireframe" onclick="setViewMode('wireframe')">Wireframe</button>
         <button data-mode="compare" onclick="setViewMode('compare')">Compare</button>
+      </div>
+      <div class="inspect-bar" id="inspectControls">
+        <div class="seg" id="lensModes">
+          <button class="active" data-lens="outlines" onclick="setLensMode('outlines')">Outlines</button>
+          <button data-lens="original" onclick="setLensMode('original')">Original</button>
+          <button data-lens="vector" onclick="setLensMode('vector')">Vector</button>
+          <button data-lens="split" onclick="setLensMode('split')">Split</button>
+        </div>
+        <div class="seg" id="lensZooms">
+          <button data-lz="2" onclick="setLensZoom(2)">2x</button>
+          <button class="active" data-lz="4" onclick="setLensZoom(4)">4x</button>
+          <button data-lz="6" onclick="setLensZoom(6)">6x</button>
+          <button data-lz="8" onclick="setLensZoom(8)">8x</button>
+        </div>
+        <span class="inspect-hint" id="inspectHint">Click canvas to lock/unlock lens</span>
       </div>
       <div class="seg">
         <button onclick="resetPan()">Fit</button>
@@ -435,16 +556,6 @@
       <div id="viewport" class="viewport bg-checker">
         <div class="empty-hint">Drop a PNG, JPG, or WEBP image — or press Ctrl+V</div>
       </div>
-      <div id="loadingOverlay" class="loading-overlay" aria-live="polite">
-        <div class="loading-card">
-          <div class="loading-head">
-            <span id="loadStageTitle">Processing...</span>
-            <span id="loadElapsed">0% · 0.0s</span>
-          </div>
-          <div class="prog-track"><div id="loadBar" class="prog-fill"></div></div>
-          <div id="loadStages" class="stage-list"></div>
-        </div>
-      </div>
     </div>
   </main>
 
@@ -459,6 +570,27 @@
     </div>
     <div id="statusMsg" class="ok">Ready</div>
   </footer>
+</div>
+
+<div id="loadingOverlay" class="loading-overlay" aria-live="polite" role="dialog" aria-modal="true">
+  <div class="loading-card">
+    <div class="loading-head">
+      <div class="loading-title-wrap">
+        <svg class="spinner-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+          <circle cx="12" cy="12" r="9" opacity="0.22" />
+          <path d="M12 3a9 9 0 0 1 9 9" stroke-linecap="round" />
+        </svg>
+        <span>Vectorizing Image</span>
+      </div>
+      <span id="loadPctBadge" class="loading-pct">0%</span>
+    </div>
+    <div class="prog-track"><div id="loadBar" class="prog-fill"></div></div>
+    <div class="loading-sub">
+      <span id="loadStageTitle">Starting...</span>
+      <span id="loadElapsed">0.0s</span>
+    </div>
+    <div id="loadStages" class="stage-list"></div>
+  </div>
 </div>
 
 <script>
@@ -478,10 +610,17 @@
     draggingPan: false,
     draggingSlider: false,
     showNodes: false,
+    lensMode: "outlines",
+    lensZoom: 4,
+    lensLocked: false,
+    lensX: null,
+    lensY: null,
+    panMoved: false,
     panStartX: 0,
     panStartY: 0,
     debounceTimer: null,
     jobSeq: 0,
+    overlayShownAt: 0,
   };
 
   function syncSliders() {
@@ -554,22 +693,71 @@
     }, 150);
   }
 
-  function showLoadingOverlay(stage, percent, elapsedMs, stages) {
+  const PIPELINE_STEPS_AI = [
+    "Decoding image",
+    "Analyzing image quality",
+    "AI artifact cleanup (VectorCleanNet)",
+    "Predicting structure hints (StructureHintNet)",
+    "Extracting palette & removing fringes",
+    "Segmenting regions & anti-halo pass",
+    "Building shared-edge Vector Graph",
+    "Corner sharpening & Bézier fairing",
+    "Optimizing sub-pixel edge coverage",
+    "Generating SVG output",
+  ];
+
+  const PIPELINE_STEPS_RAW = [
+    "Decoding image",
+    "Extracting palette & removing fringes",
+    "Segmenting regions & anti-halo pass",
+    "Building shared-edge Vector Graph",
+    "Corner sharpening & Bézier fairing",
+    "Optimizing sub-pixel edge coverage",
+    "Generating SVG output",
+  ];
+
+  function showLoadingOverlay(stage, percent, elapsedMs, stages, engineName) {
     const ov = document.getElementById("loadingOverlay");
+    if (!ov.classList.contains("visible")) {
+      state.overlayShownAt = performance.now();
+    }
     ov.classList.add("visible");
+    document.getElementById("loadPctBadge").textContent = `${percent}%`;
     document.getElementById("loadStageTitle").textContent = stage || "Processing...";
-    document.getElementById("loadElapsed").textContent = `${percent}% · ${(elapsedMs / 1000).toFixed(1)}s`;
+    document.getElementById("loadElapsed").textContent = `${(elapsedMs / 1000).toFixed(1)}s elapsed`;
     document.getElementById("loadBar").style.width = `${Math.max(4, Math.min(100, percent))}%`;
+
+    const seenMap = new Map();
+    for (const s of stages || []) {
+      seenMap.set(s.label, s);
+    }
+    const baseList = (engineName === "vector_graph_ai") ? [...PIPELINE_STEPS_AI] : [...PIPELINE_STEPS_RAW];
+    if (seenMap.has("Clean input — bypassing AI cleanup")) {
+      const idx = baseList.indexOf("AI artifact cleanup (VectorCleanNet)");
+      if (idx >= 0) baseList[idx] = "Clean input — bypassing AI cleanup";
+    }
+    for (const s of stages || []) {
+      if (s.label !== "Complete" && !baseList.includes(s.label)) {
+        baseList.unshift(s.label);
+      }
+    }
+
+    const activeIdx = baseList.lastIndexOf(stage);
     const list = document.getElementById("loadStages");
-    list.innerHTML = (stages || []).map((s, idx) => {
-      const isLast = idx === stages.length - 1 && percent < 100;
-      const cls = isLast ? "stage-item active" : "stage-item done";
-      const icon = isLast ? "›" : "✓";
-      return `<div class="${cls}"><span><span class="s-icon">${icon}</span>${s.label}</span><span class="s-ms">${Math.round(s.ms)} ms</span></div>`;
+    list.innerHTML = baseList.map((label, idx) => {
+      const rec = seenMap.get(label);
+      const isDone = (percent >= 100 && !!rec) || (!!rec && idx < activeIdx);
+      const isActive = !isDone && (label === stage || (!!rec && idx === activeIdx));
+      const cls = isDone ? "stage-item done" : isActive ? "stage-item active" : "stage-item pending";
+      const icon = isDone ? "✓" : isActive ? "◉" : "○";
+      const msTxt = rec ? `${Math.round(rec.ms)} ms` : "";
+      return `<div class="${cls}"><span><span class="s-icon">${icon}</span>${label}</span><span class="s-ms">${msTxt}</span></div>`;
     }).join("");
   }
 
-  function hideLoadingOverlay() {
+  async function hideLoadingOverlay() {
+    const waitMs = Math.max(0, 350 - (performance.now() - state.overlayShownAt));
+    if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
     document.getElementById("loadingOverlay").classList.remove("visible");
   }
 
@@ -578,7 +766,7 @@
     const seq = ++state.jobSeq;
     const engine = document.getElementById("engineSel").value;
     setStatus("Vectorizing...");
-    showLoadingOverlay("Submitting image...", 4, 0, [{ label: "Submitting image", percent: 4, ms: 0 }]);
+    showLoadingOverlay("Decoding image", 4, 0, [{ label: "Decoding image", percent: 4, ms: 0 }], engine);
     try {
       const startResp = await fetch("/api/jobs/vectorize", {
         method: "POST",
@@ -596,7 +784,7 @@
         if (!pollResp.ok) throw new Error(job.error || "Job status failed");
         if (seq !== state.jobSeq) return;
 
-        showLoadingOverlay(job.stage, job.percent, job.elapsed_ms, job.stages);
+        showLoadingOverlay(job.stage, job.percent, job.elapsed_ms, job.stages, engine);
         if (job.status === "done") {
           finalResult = job.result;
           break;
@@ -608,7 +796,8 @@
       }
       if (seq !== state.jobSeq || !finalResult) return;
 
-      hideLoadingOverlay();
+      await hideLoadingOverlay();
+      if (seq !== state.jobSeq) return;
       state.lastResult = finalResult;
       updateTelemetry(finalResult);
       document.getElementById("btnCopy").disabled = false;
@@ -620,7 +809,7 @@
       setStatus(`${finalResult.engine} · ${finalResult.runtime_ms.toFixed(1)} ms`);
     } catch (err) {
       if (seq === state.jobSeq) {
-        hideLoadingOverlay();
+        await hideLoadingOverlay();
         setStatus(err.message, true);
       }
     }
@@ -632,7 +821,7 @@
     setStatus("Comparing engines...");
     showLoadingOverlay("Comparing all engines...", 45, 0, [
       { label: "Running all 5 vectorization engines", percent: 45, ms: 0 },
-    ]);
+    ], "compare");
     try {
       const resp = await fetch("/api/compare", {
         method: "POST",
@@ -642,7 +831,8 @@
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || "Request failed");
       if (seq !== state.jobSeq) return;
-      hideLoadingOverlay();
+      await hideLoadingOverlay();
+      if (seq !== state.jobSeq) return;
       state.compareResults = data;
       if (data.length > 0) {
         state.lastResult = data[0];
@@ -678,11 +868,30 @@
     for (const btn of document.querySelectorAll("#viewModes button")) {
       btn.classList.toggle("active", btn.dataset.mode === mode);
     }
+    const ic = document.getElementById("inspectControls");
+    if (ic) ic.classList.toggle("visible", mode === "inspect");
+    if (mode !== "inspect") state.lensLocked = false;
     if (mode === "compare" && !state.compareResults && state.imageBase64) {
       runCompareAll();
       return;
     }
     renderViewport();
+  }
+
+  function setLensMode(lm) {
+    state.lensMode = lm;
+    for (const btn of document.querySelectorAll("#lensModes button")) {
+      btn.classList.toggle("active", btn.dataset.lens === lm);
+    }
+    if (state.viewMode === "inspect") renderViewport();
+  }
+
+  function setLensZoom(lz) {
+    state.lensZoom = lz;
+    for (const btn of document.querySelectorAll("#lensZooms button")) {
+      btn.classList.toggle("active", Number(btn.dataset.lz) === lz);
+    }
+    updateInspectLens();
   }
 
   function setBg(bgClass) {
@@ -697,11 +906,13 @@
   function setZoom(z) {
     state.zoom = z;
     applyPanZoom();
+    if (state.viewMode === "inspect") updateInspectLens();
   }
 
   function resetPan() {
     fitDefaultZoom();
     applyPanZoom();
+    if (state.viewMode === "inspect") updateInspectLens();
   }
 
   function toggleNodes() {
@@ -811,12 +1022,48 @@
     }
 
     const isWire = state.viewMode === "wireframe";
+    const isOutlines = state.viewMode === "outlines";
+    const isInspect = state.viewMode === "inspect";
+    const showSlider = state.viewMode === "slider";
+
+    let lensInnerHtml = "";
+    if (isInspect) {
+      if (state.lensMode === "outlines") {
+        lensInnerHtml = `<div class="lens-world" id="lensWorldA" style="width:${w}px;height:${h}px;">
+          <img src="${state.imageBase64}" style="width:${w}px;height:${h}px;display:block;image-rendering:pixelated;" />
+          <div class="svg-layer outlines-layer">${state.lastResult.svg}</div>
+        </div>`;
+      } else if (state.lensMode === "original") {
+        lensInnerHtml = `<div class="lens-world" id="lensWorldA" style="width:${w}px;height:${h}px;">
+          <img src="${state.imageBase64}" style="width:${w}px;height:${h}px;display:block;image-rendering:pixelated;" />
+        </div>`;
+      } else if (state.lensMode === "vector") {
+        lensInnerHtml = `<div class="lens-world" id="lensWorldA" style="width:${w}px;height:${h}px;">
+          <div class="svg-layer">${state.lastResult.svg}</div>
+        </div>`;
+      } else {
+        lensInnerHtml = `
+          <div class="lens-split-left">
+            <div class="lens-world" id="lensWorldA" style="width:${w}px;height:${h}px;">
+              <img src="${state.imageBase64}" style="width:${w}px;height:${h}px;display:block;image-rendering:pixelated;" />
+            </div>
+          </div>
+          <div class="lens-split-left" style="inset:0 0 0 50%;">
+            <div class="lens-world" id="lensWorldB" style="width:${w}px;height:${h}px;left:-120px;">
+              <div class="svg-layer">${state.lastResult.svg}</div>
+            </div>
+          </div>
+          <div class="lens-split-line"></div>`;
+      }
+    }
+
     vp.innerHTML = `
       <div id="stagePan" class="stage-pan" style="transform: translate(${state.panX}px, ${state.panY}px) scale(${state.zoom});">
         <div class="compare-box" id="compareBox" style="width:${w}px;height:${h}px;">
-          <div class="svg-layer ${isWire ? "wireframe" : ""}">${state.lastResult.svg}</div>
+          ${isOutlines ? `<img src="${state.imageBase64}" />` : ""}
+          <div class="svg-layer ${isWire ? "wireframe" : ""} ${isOutlines ? "outlines-layer" : ""}">${state.lastResult.svg}</div>
           ${buildNodeOverlaySvg(state.lastResult.svg, w, h)}
-          ${isWire ? "" : `
+          ${showSlider ? `
             <div class="slider-overlay" id="sliderOverlay" style="clip-path: inset(0 ${100 - state.sliderPct}% 0 0);">
               <img src="${state.imageBase64}" />
             </div>
@@ -825,9 +1072,17 @@
             </div>
             <div class="tag tag-l">Source</div>
             <div class="tag tag-r">${state.lastResult.engine}</div>
-          `}
+          ` : ""}
+          ${isOutlines ? `<div class="tag tag-l">Original with vector outlines</div>` : ""}
         </div>
-      </div>`;
+      </div>
+      ${isInspect ? `
+        <div id="inspectLens" class="inspect-lens">
+          ${lensInnerHtml}
+          <div class="lens-crosshair"></div>
+          <div class="lens-hud" id="lensHud">${state.lensMode.toUpperCase()} · ${state.lensZoom}x</div>
+        </div>
+      ` : ""}`;
 
     const line = document.getElementById("sliderLine");
     if (line) {
@@ -835,6 +1090,44 @@
         e.stopPropagation();
         state.draggingSlider = true;
       });
+    }
+    if (isInspect) {
+      if (state.lensX === null || state.lensY === null) {
+        state.lensX = vp.clientWidth * 0.5;
+        state.lensY = vp.clientHeight * 0.5;
+      }
+      updateInspectLens();
+    }
+  }
+
+  function updateInspectLens() {
+    if (state.viewMode !== "inspect") return;
+    const lens = document.getElementById("inspectLens");
+    const box = document.getElementById("compareBox");
+    const vp = document.getElementById("viewport");
+    if (!lens || !box || !vp || state.lensX === null || state.lensY === null) return;
+
+    lens.classList.add("visible");
+    lens.style.left = `${state.lensX - 120}px`;
+    lens.style.top = `${state.lensY - 120}px`;
+
+    const vpRect = vp.getBoundingClientRect();
+    const boxRect = box.getBoundingClientRect();
+    const clientX = vpRect.left + state.lensX;
+    const clientY = vpRect.top + state.lensY;
+    const imgX = ((clientX - boxRect.left) / Math.max(1, boxRect.width)) * state.imgWidth;
+    const imgY = ((clientY - boxRect.top) / Math.max(1, boxRect.height)) * state.imgHeight;
+    const mag = (boxRect.width / Math.max(1, state.imgWidth)) * state.lensZoom;
+
+    const tx = 120 - imgX * mag;
+    const ty = 120 - imgY * mag;
+    const wa = document.getElementById("lensWorldA");
+    const wb = document.getElementById("lensWorldB");
+    if (wa) wa.style.transform = `translate(${tx}px, ${ty}px) scale(${mag})`;
+    if (wb) wb.style.transform = `translate(${tx}px, ${ty}px) scale(${mag})`;
+    const hud = document.getElementById("lensHud");
+    if (hud) {
+      hud.textContent = `${state.lensMode.toUpperCase()} · ${state.lensZoom}x${state.lensLocked ? " · LOCKED" : ""}`;
     }
   }
 
@@ -863,8 +1156,17 @@
   vpEl.addEventListener("mousedown", (e) => {
     if (state.viewMode === "compare" || state.viewMode === "side" || state.draggingSlider) return;
     state.draggingPan = true;
+    state.panMoved = false;
     state.panStartX = e.clientX - state.panX;
     state.panStartY = e.clientY - state.panY;
+  });
+  vpEl.addEventListener("mousemove", (e) => {
+    if (state.viewMode === "inspect" && !state.lensLocked && !state.draggingPan) {
+      const r = vpEl.getBoundingClientRect();
+      state.lensX = e.clientX - r.left;
+      state.lensY = e.clientY - r.top;
+      updateInspectLens();
+    }
   });
   window.addEventListener("mousemove", (e) => {
     if (state.draggingSlider) {
@@ -878,12 +1180,27 @@
       if (overlay) overlay.style.clipPath = `inset(0 ${100 - pct}% 0 0)`;
       if (line) line.style.left = `${pct}%`;
     } else if (state.draggingPan) {
-      state.panX = e.clientX - state.panStartX;
-      state.panY = e.clientY - state.panStartY;
+      const nx = e.clientX - state.panStartX;
+      const ny = e.clientY - state.panStartY;
+      if (Math.hypot(nx - state.panX, ny - state.panY) > 3) {
+        state.panMoved = true;
+      }
+      state.panX = nx;
+      state.panY = ny;
       applyPanZoom();
+      if (state.viewMode === "inspect") updateInspectLens();
     }
   });
-  window.addEventListener("mouseup", () => {
+  window.addEventListener("mouseup", (e) => {
+    if (state.draggingPan && !state.panMoved && state.viewMode === "inspect" && e.target.closest("#viewport")) {
+      state.lensLocked = !state.lensLocked;
+      if (!state.lensLocked) {
+        const r = vpEl.getBoundingClientRect();
+        state.lensX = e.clientX - r.left;
+        state.lensY = e.clientY - r.top;
+      }
+      updateInspectLens();
+    }
     state.draggingSlider = false;
     state.draggingPan = false;
   });
@@ -893,6 +1210,7 @@
     const factor = e.deltaY < 0 ? 1.12 : 0.89;
     state.zoom = Math.max(0.2, Math.min(12, Number((state.zoom * factor).toFixed(3))));
     applyPanZoom();
+    if (state.viewMode === "inspect") updateInspectLens();
   }, { passive: false });
 
   function downloadSvg() {
