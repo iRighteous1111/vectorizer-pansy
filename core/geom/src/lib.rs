@@ -8,8 +8,8 @@ pub mod segment;
 use fit::{fit_graph_edge, FittedEdge};
 use graph::{build_vector_graph, RegionLoop, OUTSIDE_LABEL};
 use ir::{
-    EngineConfig, EngineError, FillRule, FillStyle, PathSegment, Primitive, RasterImage, Rgba8,
-    Shape, StructureHints, VectorDocument, VectorizerEngine,
+    EngineConfig, EngineError, FillRule, FillStyle, PathSegment, Primitive, ProgressFn,
+    RasterImage, Rgba8, Shape, StructureHints, VectorDocument, VectorizerEngine,
 };
 use optimize::{optimize_fitted_edges, refine_primitive};
 use palette::extract_palette;
@@ -47,22 +47,42 @@ impl VectorGraphEngine {
         config: &EngineConfig,
         hints: Option<&StructureHints>,
     ) -> Result<VectorDocument, EngineError> {
+        self.vectorize_with_progress(image, config, hints, None)
+    }
+
+    pub fn vectorize_with_progress(
+        &self,
+        image: &RasterImage,
+        config: &EngineConfig,
+        hints: Option<&StructureHints>,
+        progress: Option<ProgressFn<'_>>,
+    ) -> Result<VectorDocument, EngineError> {
         if image.width == 0 || image.height == 0 {
             return Err(EngineError::InvalidInput("empty image".into()));
         }
+        let report = |label: &str, pct: u8| {
+            if let Some(cb) = progress {
+                cb(label, pct);
+            }
+        };
 
         let is_pixel_mode = config.profile == "pixel";
+        report("Extracting palette & removing fringes", 60);
         let palette = extract_palette(image, config);
+        report("Segmenting regions & anti-halo pass", 70);
         let label_map = segment_image(image, &palette, config);
+        report("Building shared-edge Vector Graph", 78);
         let vg = build_vector_graph(image, &label_map, &palette, config);
 
         // Fit each canonical shared edge ONCE (optionally guided by Faz 4 StructureHints).
+        report("Fairing & fitting Bézier curves", 86);
         let is_noisy = palette.interior_ratio < 0.68 && !is_pixel_mode;
         let mut fitted_edges: Vec<FittedEdge> = vg
             .edges
             .iter()
             .map(|e| fit_graph_edge(e, config, is_noisy, hints))
             .collect();
+        report("Optimizing sub-pixel edge coverage", 93);
         optimize_fitted_edges(image, &vg.edges, &mut fitted_edges, &palette, is_pixel_mode);
 
         let mut doc = VectorDocument::new(image.width as f64, image.height as f64);
@@ -607,5 +627,110 @@ mod tests {
             assert_eq!(fe.end_point(), b.end_point());
             assert_eq!(fe.reversed().reversed(), *fe);
         }
+    }
+
+    #[test]
+    fn anti_fringe_and_taubin_fairing_produces_smooth_red_black_white_mascot() {
+        let w = 160u32;
+        let h = 160u32;
+        let red = Rgba8::rgb(218, 18, 28);
+        let black = Rgba8::rgb(10, 10, 10);
+        let white = Rgba8::rgb(255, 255, 255);
+
+        let mut buf = vec![red; (w * h) as usize];
+        // Supersampled curved crescent horn + white inner eye
+        for py in 0..h {
+            for px in 0..w {
+                let mut black_cov = 0usize;
+                let mut white_cov = 0usize;
+                for sy in 0..4 {
+                    let y = py as f64 + (sy as f64 + 0.5) * 0.25;
+                    for sx in 0..4 {
+                        let x = px as f64 + (sx as f64 + 0.5) * 0.25;
+                        // Curved horn/head outer body
+                        let in_outer = (x - 76.0).hypot(y - 72.0) <= 52.0
+                            && (x - 54.0).hypot(y - 42.0) >= 34.0;
+                        let in_jaw = (x - 105.0).hypot(y - 102.0) <= 36.0;
+                        // Tapered horn tip on left
+                        let in_horn = x >= 22.0
+                            && x <= 75.0
+                            && y >= 32.0
+                            && y <= 98.0
+                            && ((x - 58.0) / 36.0).powi(2) + ((y - 68.0) / 30.0).powi(2) <= 1.0
+                            && (x - 45.0).hypot(y - 46.0) >= 22.0;
+                        // White curved eye inside black mask
+                        let in_eye = (x - 102.0).hypot(y - 90.0) <= 20.0
+                            && (x - 94.0).hypot(y - 78.0) >= 16.0;
+                        if in_eye {
+                            white_cov += 1;
+                        } else if in_outer || in_jaw || in_horn {
+                            black_cov += 1;
+                        }
+                    }
+                }
+                let idx = (py * w + px) as usize;
+                let bc = black_cov as f32 / 16.0;
+                let wc = white_cov as f32 / 16.0;
+                let mut col = srgb_linear_blend(black, red, bc);
+                col = srgb_linear_blend(white, col, wc);
+                buf[idx] = col;
+            }
+        }
+
+        // Apply mild 3x3 raster soften kernel simulating real-world AA/re-sampled PNG edges
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for py in 0..h {
+            for px in 0..w {
+                let mut r_acc = 0u32;
+                let mut g_acc = 0u32;
+                let mut b_acc = 0u32;
+                let mut w_acc = 0u32;
+                for dy in -1isize..=1 {
+                    let ny = (py as isize + dy).clamp(0, h as isize - 1) as usize;
+                    for dx in -1isize..=1 {
+                        let nx = (px as isize + dx).clamp(0, w as isize - 1) as usize;
+                        let wt = match (dx.abs(), dy.abs()) {
+                            (0, 0) => 4,
+                            (1, 0) | (0, 1) => 2,
+                            _ => 1,
+                        };
+                        let c = buf[ny * w as usize + nx];
+                        r_acc += c.r as u32 * wt;
+                        g_acc += c.g as u32 * wt;
+                        b_acc += c.b as u32 * wt;
+                        w_acc += wt;
+                    }
+                }
+                rgba.push((r_acc / w_acc) as u8);
+                rgba.push((g_acc / w_acc) as u8);
+                rgba.push((b_acc / w_acc) as u8);
+                rgba.push(255);
+            }
+        }
+
+        let img = RasterImage::new_rgba(w, h, rgba).unwrap();
+        let cfg = EngineConfig::default();
+        let doc = VectorGraphEngine.vectorize(&img, &cfg).unwrap();
+        let mut fills = std::collections::BTreeSet::new();
+        if let Some(bg) = doc.background {
+            fills.insert(bg.to_hex_rgb());
+        }
+        for s in &doc.shapes {
+            if let Some(FillStyle::Solid(c)) = s.fill {
+                fills.insert(c.to_hex_rgb());
+            }
+        }
+        assert!(
+            fills.len() <= 3,
+            "expected at most 3 clean fills (no dark-red/gray fringe halos), got {}: {:?}",
+            fills.len(),
+            fills
+        );
+        let stats = doc.structural_stats();
+        assert!(
+            stats.node_count <= 160,
+            "expected smooth sparse nodes <= 160 on curved mascot, got {}",
+            stats.node_count
+        );
     }
 }

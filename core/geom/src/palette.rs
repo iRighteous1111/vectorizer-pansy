@@ -1,4 +1,4 @@
-use ir::color::{oklab_distance, srgb_to_oklab, Oklab};
+use ir::color::{oklab_distance, solve_srgb_coverage, srgb_linear_blend, srgb_to_oklab, Oklab};
 use ir::{EngineConfig, RasterImage, Rgba8};
 
 #[derive(Debug, Clone)]
@@ -103,6 +103,7 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
     let mut b_sums = vec![0u64; BINS];
     let mut counts = vec![0u64; BINS];
     let mut interior_total = 0usize;
+    let mut smooth_total = 0usize;
 
     for y in 0..h {
         for x in 0..w {
@@ -112,6 +113,7 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
             }
             let c = flat_rgb[idx];
             let mut max_diff = 0u8;
+            let mut max_diff2 = 0u8;
             let mut touches_trans = false;
             if x > 0 {
                 if is_transparent[idx - 1] {
@@ -141,7 +143,22 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
                     max_diff = max_diff.max(srgb_linf(c, flat_rgb[idx + w]));
                 }
             }
+            if x >= 2 && !is_transparent[idx - 2] {
+                max_diff2 = max_diff2.max(srgb_linf(c, flat_rgb[idx - 2]));
+            }
+            if x + 2 < w && !is_transparent[idx + 2] {
+                max_diff2 = max_diff2.max(srgb_linf(c, flat_rgb[idx + 2]));
+            }
+            if y >= 2 && !is_transparent[idx - 2 * w] {
+                max_diff2 = max_diff2.max(srgb_linf(c, flat_rgb[idx - 2 * w]));
+            }
+            if y + 2 < h && !is_transparent[idx + 2 * w] {
+                max_diff2 = max_diff2.max(srgb_linf(c, flat_rgb[idx + 2 * w]));
+            }
             if !touches_trans && max_diff <= 14 {
+                smooth_total += 1;
+            }
+            if !touches_trans && max_diff <= 10 && max_diff2 <= 14 {
                 let bi = (((c.r >> 2) as usize) << 12)
                     | (((c.g >> 2) as usize) << 6)
                     | ((c.b >> 2) as usize);
@@ -154,7 +171,7 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
         }
     }
 
-    let interior_ratio = interior_total as f32 / opaque_total.max(1) as f32;
+    let interior_ratio = smooth_total as f32 / opaque_total.max(1) as f32;
 
     // Fallback to all opaque pixels if image has very thin 1px strokes with few interior pixels.
     if interior_total * 100 < opaque_total.max(1) {
@@ -304,19 +321,107 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
 
-    let mut final_colors = Vec::new();
-    let mut final_labs = Vec::new();
-    for (cnt, col, lab) in &candidates {
+    let nc = candidates.len();
+    let mut total_px = vec![0usize; nc];
+    let mut core_px = vec![0usize; nc];
+    if nc >= 3 && cfg.profile != "pixel" && cfg.profile != "photo" {
+        let mut pix_assign = vec![usize::MAX; w * h];
+        for idx in 0..(w * h) {
+            if is_transparent[idx] {
+                continue;
+            }
+            let px = flat_rgb[idx];
+            let mut best_i = 0usize;
+            let mut best_d = i32::MAX;
+            for (ci, &(_, col, _)) in candidates.iter().enumerate() {
+                let dr = px.r as i32 - col.r as i32;
+                let dg = px.g as i32 - col.g as i32;
+                let db = px.b as i32 - col.b as i32;
+                let d = dr * dr + dg * dg + db * db;
+                if d < best_d {
+                    best_d = d;
+                    best_i = ci;
+                }
+            }
+            pix_assign[idx] = best_i;
+            total_px[best_i] += 1;
+        }
+        for y in 2..h.saturating_sub(2) {
+            for x in 2..w.saturating_sub(2) {
+                let idx = y * w + x;
+                let ci = pix_assign[idx];
+                if ci < nc
+                    && pix_assign[idx - 2] == ci
+                    && pix_assign[idx + 2] == ci
+                    && pix_assign[idx - 2 * w] == ci
+                    && pix_assign[idx + 2 * w] == ci
+                {
+                    core_px[ci] += 1;
+                }
+            }
+        }
+    }
+
+    let mut final_colors: Vec<Rgba8> = Vec::new();
+    let mut final_labs: Vec<Oklab> = Vec::new();
+    let mut accepted_counts: Vec<u64> = Vec::new();
+    for (ci, (cnt, col, lab)) in candidates.iter().enumerate() {
         let frac = *cnt as f64 / total_bin_weight as f64;
         if final_colors.len() >= 2 && frac < min_cluster_frac {
             continue;
         }
-        if final_labs
-            .iter()
-            .all(|&existing| oklab_distance(existing, *lab) >= 0.012)
+
+        // Prune minor transition/halo colors that lie along the linear sRGB blend of two dominant colors
+        // and lack a coherent spatial interior core (<= 3px boundary ribbons).
+        if final_colors.len() >= 2
+            && frac < 0.05
+            && total_px[ci] > 0
+            && (core_px[ci] as f64 / total_px[ci] as f64) < 0.25
         {
+            let mut is_blend_fringe = false;
+            'blend_check: for i in 0..final_colors.len() {
+                if accepted_counts[i] < 3 * (*cnt) {
+                    continue;
+                }
+                for j in (i + 1)..final_colors.len() {
+                    if accepted_counts[j] < 3 * (*cnt) {
+                        continue;
+                    }
+                    let ca = final_colors[i];
+                    let cb = final_colors[j];
+                    let t = solve_srgb_coverage(*col, ca, cb);
+                    if (0.04..=0.96).contains(&t) {
+                        let b = srgb_linear_blend(ca, cb, t);
+                        let dr = col.r as i32 - b.r as i32;
+                        let dg = col.g as i32 - b.g as i32;
+                        let db = col.b as i32 - b.b as i32;
+                        if dr * dr + dg * dg + db * db <= 18 * 18 * 3 {
+                            is_blend_fringe = true;
+                            break 'blend_check;
+                        }
+                    }
+                }
+            }
+            if is_blend_fringe {
+                continue;
+            }
+        }
+
+        let is_distinct = final_colors
+            .iter()
+            .zip(final_labs.iter())
+            .all(|(&existing_col, &existing_lab)| {
+                let dark_both = col.r.max(col.g).max(col.b) <= 32
+                    && existing_col.r.max(existing_col.g).max(existing_col.b) <= 32;
+                if dark_both && srgb_linf(*col, existing_col) <= 10 {
+                    return false;
+                }
+                oklab_distance(existing_lab, *lab) >= 0.014
+            });
+        if is_distinct {
             final_colors.push(*col);
             final_labs.push(*lab);
+            accepted_counts.push(*cnt);
         }
     }
     if final_colors.is_empty() {

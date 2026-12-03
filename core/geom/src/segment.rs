@@ -66,10 +66,10 @@ pub fn segment_image(img: &RasterImage, palette: &Palette, cfg: &EngineConfig) -
         }
     }
 
-    // Anti-halo pass: resolve transition pixels along the sRGB line segment between 3x3 neighbor labels.
+    // Anti-halo pass: resolve transition pixels along the sRGB line segment between 5x5 neighbor labels.
     if cfg.profile != "pixel" && palette.colors.len() > 2 {
         let mut next_labels = labels.clone();
-        for _pass in 0..2 {
+        for _pass in 0..3 {
             for y in 0..h {
                 for x in 0..w {
                     let idx = y * w + x;
@@ -79,19 +79,19 @@ pub fn segment_image(img: &RasterImage, palette: &Palette, cfg: &EngineConfig) -
                     }
                     let px = flat_rgb[idx];
                     let cur_dist_sq = srgb_dist_sq(px, palette.colors[cur as usize]);
-                    if cur_dist_sq <= 144 {
+                    if cur_dist_sq <= 100 {
                         continue;
                     }
 
-                    // Collect unique opaque labels in 3x3 neighborhood
-                    let mut nbrs: [u16; 9] = [0; 9];
+                    // Collect unique opaque labels in 5x5 neighborhood
+                    let mut nbrs: [u16; 25] = [0; 25];
                     let mut ncnt = 0usize;
-                    for dy in -1isize..=1 {
+                    for dy in -2isize..=2 {
                         let ny = y as isize + dy;
                         if ny < 0 || ny >= h as isize {
                             continue;
                         }
-                        for dx in -1isize..=1 {
+                        for dx in -2isize..=2 {
                             let nx = x as isize + dx;
                             if nx < 0 || nx >= w as isize {
                                 continue;
@@ -119,7 +119,7 @@ pub fn segment_image(img: &RasterImage, palette: &Palette, cfg: &EngineConfig) -
                             let t = solve_srgb_coverage(px, ca, cb);
                             let blended = srgb_linear_blend(ca, cb, t);
                             let err = srgb_dist_sq(px, blended);
-                            if err + 64 < best_pair_err && err <= 18 * 18 * 3 {
+                            if err + 48 < best_pair_err && err <= 22 * 22 * 3 {
                                 best_pair_err = err;
                                 best_snap = if t >= 0.5 { a } else { b };
                             }
@@ -199,6 +199,95 @@ pub fn segment_image(img: &RasterImage, palette: &Palette, cfg: &EngineConfig) -
                 if let Some(new_l) = best_label {
                     for &pos in &comp {
                         labels[pos] = new_l;
+                    }
+                }
+            }
+        }
+    }
+
+    // Thin blend-sliver dissolution: remove 1-2px wide AA/JPEG boundary ribbons sandwiched between two dominant colors.
+    if cfg.profile != "pixel" && palette.colors.len() > 2 {
+        let mut visited = vec![false; w * h];
+        let mut queue = VecDeque::new();
+        let mut comp = Vec::new();
+        let mut neighbor_counts = vec![0usize; palette.colors.len()];
+        let max_sliver_area = (w * h) / 20;
+
+        for start in 0..(w * h) {
+            if visited[start] || labels[start] == TRANSPARENT_LABEL {
+                continue;
+            }
+            let target = labels[start];
+            visited[start] = true;
+            queue.clear();
+            comp.clear();
+            neighbor_counts.fill(0);
+            let mut interior_px = 0usize;
+
+            queue.push_back(start);
+            while let Some(pos) = queue.pop_front() {
+                comp.push(pos);
+                let x = pos % w;
+                let y = pos / w;
+                let mut all_same = true;
+                let dirs = [
+                    (x > 0).then(|| pos - 1),
+                    (x + 1 < w).then(|| pos + 1),
+                    (y > 0).then(|| pos - w),
+                    (y + 1 < h).then(|| pos + w),
+                ];
+                for nopt in dirs.into_iter().flatten() {
+                    let nl = labels[nopt];
+                    if nl == target {
+                        if !visited[nopt] {
+                            visited[nopt] = true;
+                            queue.push_back(nopt);
+                        }
+                    } else {
+                        all_same = false;
+                        if nl != TRANSPARENT_LABEL {
+                            neighbor_counts[nl as usize] += 1;
+                        }
+                    }
+                }
+                if all_same {
+                    interior_px += 1;
+                }
+            }
+
+            if comp.len() >= min_area
+                && comp.len() <= max_sliver_area
+                && interior_px * 10 <= comp.len()
+            {
+                let ext_total: usize = neighbor_counts.iter().sum();
+                if ext_total == 0 {
+                    continue;
+                }
+                let mut top1 = (0usize, 0usize);
+                let mut top2 = (0usize, 0usize);
+                for (ci, &cnt) in neighbor_counts.iter().enumerate() {
+                    if cnt > top1.1 {
+                        top2 = top1;
+                        top1 = (ci, cnt);
+                    } else if cnt > top2.1 {
+                        top2 = (ci, cnt);
+                    }
+                }
+                if top1.1 > 0 && top2.1 > 0 && (top1.1 + top2.1) * 10 >= ext_total * 7 {
+                    let ca = palette.colors[top1.0];
+                    let cb = palette.colors[top2.0];
+                    let ct = palette.colors[target as usize];
+                    let t = solve_srgb_coverage(ct, ca, cb);
+                    if (0.04..=0.96).contains(&t) {
+                        let blended = srgb_linear_blend(ca, cb, t);
+                        if srgb_dist_sq(ct, blended) <= 24 * 24 * 3 {
+                            let la = top1.0 as u16;
+                            let lb = top2.0 as u16;
+                            for &pos in &comp {
+                                let lt = solve_srgb_coverage(flat_rgb[pos], ca, cb);
+                                labels[pos] = if lt >= 0.5 { la } else { lb };
+                            }
+                        }
                     }
                 }
             }

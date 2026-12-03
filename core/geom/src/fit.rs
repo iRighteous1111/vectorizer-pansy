@@ -156,7 +156,45 @@ fn eval_cubic_d2(p0: Point, p1: Point, p2: Point, p3: Point, t: f64) -> Point {
     )
 }
 
-/// Multi-scale turning-angle corner detector that combines sub-pixel geometry with optional AI hints.
+fn walk_arc(pts: &[Point], start: usize, dir: isize, target_dist: f64, is_closed: bool) -> Option<Point> {
+    let n = pts.len();
+    if n < 2 {
+        return None;
+    }
+    let mut acc = 0.0f64;
+    let mut cur_i = start;
+    let max_steps = if is_closed { n / 2 } else { n };
+    for _ in 0..max_steps {
+        let next_i = if dir > 0 {
+            if cur_i + 1 < n {
+                cur_i + 1
+            } else if is_closed {
+                0
+            } else {
+                return None;
+            }
+        } else if cur_i > 0 {
+            cur_i - 1
+        } else if is_closed {
+            n - 1
+        } else {
+            return None;
+        };
+        let step = dist(pts[cur_i], pts[next_i]);
+        if acc + step >= target_dist && step > 1e-9 {
+            let rem = (target_dist - acc) / step;
+            return Some(Point::new(
+                pts[cur_i].x + (pts[next_i].x - pts[cur_i].x) * rem,
+                pts[cur_i].y + (pts[next_i].y - pts[cur_i].y) * rem,
+            ));
+        }
+        acc += step;
+        cur_i = next_i;
+    }
+    None
+}
+
+/// Multi-scale arc-length turning-angle corner detector combining sub-pixel geometry with AI hints.
 fn detect_corners(
     pts: &[Point],
     is_closed: bool,
@@ -169,13 +207,35 @@ fn detect_corners(
     }
     let thresh_deg = 24.0 + smoothness.clamp(0.0, 1.0) as f64 * 36.0;
     let mut scores = vec![0.0f64; n];
+    let mut cum_arc = vec![0.0f64; n];
+    for i in 1..n {
+        cum_arc[i] = cum_arc[i - 1] + dist(pts[i - 1], pts[i]);
+    }
+    let total_arc = if is_closed {
+        cum_arc[n - 1] + dist(pts[n - 1], pts[0])
+    } else {
+        cum_arc[n - 1]
+    };
 
     let start_i = if is_closed { 0 } else { 2 };
     let end_i = if is_closed { n } else { n.saturating_sub(2) };
-    let k_mid = if n < 28 { 3 } else { 4 };
-    let k_macro = if n < 40 { 5 } else { 6 };
 
-    let angle_at = |i: usize, k: usize| -> Option<f64> {
+    let angle_arc = |i: usize, d_arc: f64| -> Option<f64> {
+        let prev = walk_arc(pts, i, -1, d_arc, is_closed)?;
+        let next = walk_arc(pts, i, 1, d_arc, is_closed)?;
+        let cur = pts[i];
+        let v1 = sub(cur, prev);
+        let v2 = sub(next, cur);
+        let l1 = v1.x.hypot(v1.y);
+        let l2 = v2.x.hypot(v2.y);
+        if l1 < 1.0 || l2 < 1.0 {
+            return None;
+        }
+        let cos_a = (dot(v1, v2) / (l1 * l2)).clamp(-1.0, 1.0);
+        Some(cos_a.acos().to_degrees())
+    };
+
+    let angle_idx = |i: usize, k: usize| -> Option<f64> {
         if !is_closed && (i < k || i + k >= n) {
             return None;
         }
@@ -197,26 +257,39 @@ fn detect_corners(
     };
 
     for i in start_i..end_i {
-        let fine = angle_at(i, 2).unwrap_or(0.0);
-        let mid = angle_at(i, k_mid).or_else(|| angle_at(i, 3)).unwrap_or(fine);
-        let macro_s = if k_macro * 2 < n / 2 {
-            angle_at(i, k_macro).unwrap_or(mid) * 1.15
+        let fine = if n < 14 {
+            angle_idx(i, 2).unwrap_or(0.0)
+        } else {
+            angle_arc(i, 2.2).or_else(|| angle_idx(i, 2)).unwrap_or(0.0)
+        };
+        let mid = angle_arc(i, 4.5).unwrap_or(fine);
+        let macro_s = if total_arc >= 20.0 {
+            angle_arc(i, 8.0).unwrap_or(mid) * 1.15
         } else {
             mid * 1.15
         };
         let mut score = fine.min(mid).min(macro_s);
         if let Some(h) = hints {
             let c_prob = h.sample_corner(pts[i].x, pts[i].y);
-            if c_prob > 0.45 && fine >= 18.0 {
-                score += (c_prob as f64 - 0.35) * 28.0;
-            } else if c_prob < 0.12 {
-                score *= 0.88;
+            if c_prob > 0.48 && fine >= 22.0 {
+                score += (c_prob as f64 - 0.38) * 26.0;
+            } else if c_prob < 0.15 {
+                score *= 0.85;
             }
         }
         scores[i] = score;
     }
 
-    // Non-maximum suppression in a 4-point window
+    let arc_sep = |a: usize, b: usize| -> f64 {
+        let raw = (cum_arc[a] - cum_arc[b]).abs();
+        if is_closed {
+            raw.min((total_arc - raw).abs())
+        } else {
+            raw
+        }
+    };
+
+    // Non-maximum suppression within 3.0px arc-length window
     let mut corners = Vec::new();
     if !is_closed {
         corners.push(0);
@@ -227,18 +300,22 @@ fn detect_corners(
             continue;
         }
         let mut is_peak = true;
-        for d in 1usize..=4 {
+        for d in 1..=(n / 2).min(12) {
             if is_closed {
-                if scores[(i + n - d) % n] > s || scores[(i + d) % n] > s {
+                let li = (i + n - d) % n;
+                let ri = (i + d) % n;
+                if (arc_sep(i, li) <= 3.0 && scores[li] > s)
+                    || (arc_sep(i, ri) <= 3.0 && scores[ri] > s)
+                {
                     is_peak = false;
                     break;
                 }
             } else {
-                if i >= d && scores[i - d] > s {
+                if i >= d && arc_sep(i, i - d) <= 3.0 && scores[i - d] > s {
                     is_peak = false;
                     break;
                 }
-                if i + d < n && scores[i + d] > s {
+                if i + d < n && arc_sep(i, i + d) <= 3.0 && scores[i + d] > s {
                     is_peak = false;
                     break;
                 }
@@ -246,9 +323,12 @@ fn detect_corners(
         }
         if is_peak {
             if let Some(&last) = corners.last() {
-                if i.abs_diff(last) <= 3 {
+                if arc_sep(i, last) < 3.0 {
                     continue;
                 }
+            }
+            if is_closed && !corners.is_empty() && arc_sep(i, corners[0]) < 3.0 {
+                continue;
             }
             corners.push(i);
         }
@@ -529,30 +609,6 @@ fn fit_pixel_polyline(pts: &[Point], is_closed: bool) -> FittedEdge {
     FittedEdge { start, segments }
 }
 
-fn smooth_noisy_polyline(pts: &[Point], is_closed: bool) -> Vec<Point> {
-    let n = pts.len();
-    if n < 5 {
-        return pts.to_vec();
-    }
-    let mut out = pts.to_vec();
-    if is_closed {
-        for i in 0..n {
-            let p = pts[(i + n - 1) % n];
-            let c = pts[i];
-            let q = pts[(i + 1) % n];
-            out[i] = Point::new(0.25 * p.x + 0.5 * c.x + 0.25 * q.x, 0.25 * p.y + 0.5 * c.y + 0.25 * q.y);
-        }
-    } else {
-        for i in 1..(n - 1) {
-            let p = pts[i - 1];
-            let c = pts[i];
-            let q = pts[i + 1];
-            out[i] = Point::new(0.25 * p.x + 0.5 * c.x + 0.25 * q.x, 0.25 * p.y + 0.5 * c.y + 0.25 * q.y);
-        }
-    }
-    out
-}
-
 fn seg_end(s: FittedSegment) -> Point {
     match s {
         FittedSegment::Line { to } | FittedSegment::Cubic { to, .. } => to,
@@ -645,11 +701,11 @@ fn simplify_segments(start: Point, mut segs: Vec<FittedSegment>, tol: f64) -> Ve
                     continue;
                 }
 
-                // Merge consecutive smooth curves when junction tangent angle < 20 deg
+                // Merge consecutive smooth curves when junction tangent angle < 26 deg
                 let (t_in1, t_out1) = seg_tangents(p0, s1);
                 let (t_in2, t_out2) = seg_tangents(p1, s2);
                 let cos_j = dot(t_out1, t_in2).clamp(-1.0, 1.0);
-                if cos_j.acos().to_degrees() < 20.0 && dist(p0, p2) > 1.0 {
+                if cos_j.acos().to_degrees() < 26.0 && dist(p0, p2) > 1.0 {
                     let mut samples = Vec::with_capacity(13);
                     samples.push(p0);
                     sample_segment(p0, s1, 6, &mut samples);
@@ -676,7 +732,7 @@ fn simplify_segments(start: Point, mut segs: Vec<FittedSegment>, tol: f64) -> Ve
                         let q = eval_cubic(bez.0, bez.1, bez.2, bez.3, u[k]);
                         max_err = max_err.max(dist(samples[k], q));
                     }
-                    if max_err <= tol * 0.90 {
+                    if max_err <= tol * 1.02 {
                         next.push(FittedSegment::Cubic {
                             c1: bez.1,
                             c2: bez.2,
@@ -723,6 +779,45 @@ fn simplify_segments(start: Point, mut segs: Vec<FittedSegment>, tol: f64) -> Ve
     segs
 }
 
+/// Corner-preserving Taubin smoothing (`lambda = 0.45, mu = -0.46`, zero area shrinkage)
+/// clamped strictly within `max_disp` px of the raw sub-pixel contour.
+fn taubin_fair_span(pts: &[Point], cyclic: bool, max_disp: f64, iters: usize) -> Vec<Point> {
+    let n = pts.len();
+    if n < 6 {
+        return pts.to_vec();
+    }
+    let mut cur = pts.to_vec();
+    let mut tmp = pts.to_vec();
+    let start = if cyclic { 0 } else { 1 };
+    let end = if cyclic { n } else { n - 1 };
+
+    let step = |src: &[Point], dst: &mut [Point], orig: &[Point], wt: f64| {
+        for i in start..end {
+            let prev = if i == 0 { src[n - 1] } else { src[i - 1] };
+            let next = if i + 1 == n { src[0] } else { src[i + 1] };
+            let avg_x = 0.5 * (prev.x + next.x);
+            let avg_y = 0.5 * (prev.y + next.y);
+            let mut nx = src[i].x + wt * (avg_x - src[i].x);
+            let mut ny = src[i].y + wt * (avg_y - src[i].y);
+            let dx = nx - orig[i].x;
+            let dy = ny - orig[i].y;
+            let d = dx.hypot(dy);
+            if d > max_disp {
+                let s = max_disp / d;
+                nx = orig[i].x + dx * s;
+                ny = orig[i].y + dy * s;
+            }
+            dst[i] = Point::new(nx, ny);
+        }
+    };
+
+    for _ in 0..iters {
+        step(&cur, &mut tmp, pts, 0.45);
+        step(&tmp, &mut cur, pts, -0.46);
+    }
+    cur
+}
+
 /// Fits a `GraphEdge` (either an open junction-to-junction span or a closed loop)
 /// into crisp lines and G1-continuous cubic Béziers, guided by optional AI structure hints.
 pub fn fit_graph_edge(
@@ -735,32 +830,25 @@ pub fn fit_graph_edge(
         return fit_pixel_polyline(&edge.points, edge.is_closed);
     }
 
-    let raw_pts = &edge.points;
-    if raw_pts.len() < 2 {
+    let pts = &edge.points;
+    if pts.len() < 2 {
         return FittedEdge {
-            start: raw_pts.first().copied().unwrap_or(Point::new(0.0, 0.0)),
+            start: pts.first().copied().unwrap_or(Point::new(0.0, 0.0)),
             segments: Vec::new(),
         };
     }
-    if raw_pts.len() == 2 {
+    if pts.len() == 2 {
         return FittedEdge {
-            start: raw_pts[0],
-            segments: vec![FittedSegment::Line { to: raw_pts[1] }],
+            start: pts[0],
+            segments: vec![FittedSegment::Line { to: pts[1] }],
         };
     }
 
-    let smoothed_buf;
-    let pts: &[Point] = if is_noisy && !edge.touches_border && raw_pts.len() >= 5 {
-        smoothed_buf = smooth_noisy_polyline(raw_pts, edge.is_closed);
-        &smoothed_buf
-    } else {
-        raw_pts
-    };
-
-    let mut tol = (cfg.tolerance as f64 * 0.20).clamp(0.15, 1.4);
+    let mut tol = (cfg.tolerance as f64 * (0.14 + 0.12 * cfg.smoothness as f64)).clamp(0.15, 1.3);
     if is_noisy {
-        tol *= 1.45;
+        tol *= 1.25;
     }
+    let (fair_iters, max_fair_disp) = if is_noisy { (3usize, 0.45) } else { (2usize, 0.22) };
 
     let corners = detect_corners(pts, edge.is_closed, cfg.smoothness, hints);
     let mut segments = Vec::new();
@@ -768,6 +856,23 @@ pub fn fit_graph_edge(
     if edge.is_closed {
         let n = pts.len();
         let c_len = corners.len();
+        if c_len == 1 && !edge.touches_border && n >= 10 {
+            let faired = taubin_fair_span(pts, true, max_fair_disp, fair_iters);
+            let mut loop_pts = Vec::with_capacity(n + 1);
+            loop_pts.extend_from_slice(&faired[corners[0]..]);
+            loop_pts.extend_from_slice(&faired[..corners[0]]);
+            loop_pts.push(faired[corners[0]]);
+            let t1 = estimate_start_tangent(&loop_pts);
+            let t2 = estimate_end_tangent(&loop_pts);
+            fit_cubic_span(&loop_pts, t1, t2, tol, 0, hints, &mut segments);
+            let start = loop_pts[0];
+            let simplified = simplify_segments(start, segments, tol);
+            return FittedEdge {
+                start,
+                segments: simplified,
+            };
+        }
+
         for ci in 0..c_len {
             let i0 = corners[ci];
             let i1 = corners[(ci + 1) % c_len];
@@ -784,9 +889,14 @@ pub fn fit_graph_edge(
                 }
             }
             if span.len() >= 2 {
-                let t1 = estimate_start_tangent(&span);
-                let t2 = estimate_end_tangent(&span);
-                fit_cubic_span(&span, t1, t2, tol, 0, hints, &mut segments);
+                let faired = if !edge.touches_border && span.len() >= 6 {
+                    taubin_fair_span(&span, false, max_fair_disp, fair_iters)
+                } else {
+                    span
+                };
+                let t1 = estimate_start_tangent(&faired);
+                let t2 = estimate_end_tangent(&faired);
+                fit_cubic_span(&faired, t1, t2, tol, 0, hints, &mut segments);
             }
         }
         let start = pts[corners[0]];
@@ -802,9 +912,14 @@ pub fn fit_graph_edge(
         let i1 = w[1];
         let span = &pts[i0..=i1];
         if span.len() >= 2 {
-            let t1 = estimate_start_tangent(span);
-            let t2 = estimate_end_tangent(span);
-            fit_cubic_span(span, t1, t2, tol, 0, hints, &mut segments);
+            let faired = if !edge.touches_border && span.len() >= 6 {
+                taubin_fair_span(span, false, max_fair_disp, fair_iters)
+            } else {
+                span.to_vec()
+            };
+            let t1 = estimate_start_tangent(&faired);
+            let t2 = estimate_end_tangent(&faired);
+            fit_cubic_span(&faired, t1, t2, tol, 0, hints, &mut segments);
         }
     }
 

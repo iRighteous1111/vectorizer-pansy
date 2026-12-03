@@ -202,8 +202,8 @@ fn cracks_to_isoline_points(
             if is_horiz[k] != is_horiz[nk]
                 && crisps[k]
                 && crisps[nk]
-                && run_ending[k] >= 2
-                && run_starting[nk] >= 2
+                && run_ending[k] >= 4
+                && run_starting[nk] >= 4
             {
                 // Preserve crisp 90-degree box corner at grid vertex `steps[k].1`
                 push_dedup(&mut pts, grid_point(steps[k].1, w1));

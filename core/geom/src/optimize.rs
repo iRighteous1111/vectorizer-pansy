@@ -472,8 +472,44 @@ fn score_cubic_band(
     total_err / (band_pixels.len() as f64 * 3.0)
 }
 
+#[inline]
+fn unit_dir(a: Point, b: Point) -> Point {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let l = dx.hypot(dy);
+    if l <= 1e-12 {
+        Point::new(1.0, 0.0)
+    } else {
+        Point::new(dx / l, dy / l)
+    }
+}
+
+#[inline]
+fn seg_end_tangents(p0: Point, seg: FittedSegment) -> (Point, Point) {
+    match seg {
+        FittedSegment::Line { to } => {
+            let t = unit_dir(p0, to);
+            (t, t)
+        }
+        FittedSegment::Cubic { c1, c2, to } => {
+            let t_in = if (c1.x - p0.x).hypot(c1.y - p0.y) > 1e-6 {
+                unit_dir(p0, c1)
+            } else {
+                unit_dir(p0, to)
+            };
+            let t_out = if (to.x - c2.x).hypot(to.y - c2.y) > 1e-6 {
+                unit_dir(c2, to)
+            } else {
+                unit_dir(p0, to)
+            };
+            (t_in, t_out)
+        }
+    }
+}
+
 /// Optimize cubic Bézier control handles (`c1`, `c2`) along canonical graph edges directly
-/// against the local sRGB coverage field, keeping junction endpoints locked (zero seams).
+/// against the local sRGB coverage field, preserving G1 tangency at smooth joins and keeping
+/// junction endpoints locked (zero seams).
 pub fn optimize_fitted_edges(
     img: &RasterImage,
     edges: &[GraphEdge],
@@ -504,13 +540,49 @@ pub fn optimize_fitted_edges(
             continue;
         }
 
+        let seg_count = fe.segments.len();
+        let mut tangents = Vec::with_capacity(seg_count);
+        let mut p_scan = fe.start;
+        for &s in &fe.segments {
+            tangents.push(seg_end_tangents(p_scan, s));
+            p_scan = match s {
+                FittedSegment::Line { to } | FittedSegment::Cubic { to, .. } => to,
+            };
+        }
+
         let mut cur = fe.start;
-        for seg in &mut fe.segments {
-            if let FittedSegment::Cubic { c1, c2, to } = *seg {
-                if (to.x - cur.x).hypot(to.y - cur.y) < 3.0 {
+        for si in 0..seg_count {
+            let seg = fe.segments[si];
+            if let FittedSegment::Cubic { c1, c2, to } = seg {
+                let chord = (to.x - cur.x).hypot(to.y - cur.y);
+                if chord < 3.0 {
                     cur = to;
                     continue;
                 }
+
+                let start_g1 = if si > 0 {
+                    let t_prev = tangents[si - 1].1;
+                    let t_cur = tangents[si].0;
+                    t_prev.x * t_cur.x + t_prev.y * t_cur.y > 0.94
+                } else if edge.is_closed && seg_count > 1 {
+                    let t_prev = tangents[seg_count - 1].1;
+                    let t_cur = tangents[0].0;
+                    t_prev.x * t_cur.x + t_prev.y * t_cur.y > 0.94
+                } else {
+                    false
+                };
+
+                let end_g1 = if si + 1 < seg_count {
+                    let t_cur = tangents[si].1;
+                    let t_next = tangents[si + 1].0;
+                    t_cur.x * t_next.x + t_cur.y * t_next.y > 0.94
+                } else if edge.is_closed && seg_count > 1 {
+                    let t_cur = tangents[seg_count - 1].1;
+                    let t_next = tangents[0].0;
+                    t_cur.x * t_next.x + t_cur.y * t_next.y > 0.94
+                } else {
+                    false
+                };
 
                 let mut band_pixels: Vec<(usize, usize)> = Vec::new();
                 for k in 0..=10 {
@@ -540,6 +612,13 @@ pub fn optimize_fitted_edges(
 
                 let orig_c1 = c1;
                 let orig_c2 = c2;
+                let t_start = unit_dir(cur, c1);
+                let t_end = unit_dir(c2, to);
+                let mut len1 = (c1.x - cur.x).hypot(c1.y - cur.y);
+                let mut len2 = (to.x - c2.x).hypot(to.y - c2.y);
+                let min_h = 0.1 * chord;
+                let max_h = 1.2 * chord;
+
                 let mut cur_c1 = c1;
                 let mut cur_c2 = c2;
                 let mut best = score_cubic_band(
@@ -554,47 +633,86 @@ pub fn optimize_fitted_edges(
                 );
 
                 for &step in &[0.25f64, 0.10f64] {
-                    for idx in 0..4 {
-                        for &sign in &[-step, step] {
-                            let mut cand_c1 = cur_c1;
-                            let mut cand_c2 = cur_c2;
-                            match idx {
-                                0 => cand_c1.x += sign,
-                                1 => cand_c1.y += sign,
-                                2 => cand_c2.x += sign,
-                                _ => cand_c2.y += sign,
-                            }
-                            if (cand_c1.x - orig_c1.x).hypot(cand_c1.y - orig_c1.y) > 1.25
-                                || (cand_c2.x - orig_c2.x).hypot(cand_c2.y - orig_c2.y) > 1.25
-                            {
+                    // Optimize c1 (along fixed tangent if G1 smooth, else free X/Y)
+                    if start_g1 {
+                        for &ds in &[-step, step] {
+                            let cand_len = (len1 + ds).clamp(min_h, max_h);
+                            let cand_c1 = Point::new(cur.x + t_start.x * cand_len, cur.y + t_start.y * cand_len);
+                            if (cand_c1.x - orig_c1.x).hypot(cand_c1.y - orig_c1.y) > 1.25 {
                                 continue;
                             }
-                            let s = score_cubic_band(
-                                img,
-                                cur,
-                                cand_c1,
-                                cand_c2,
-                                to,
-                                left_rgb,
-                                right_rgb,
-                                &band_pixels,
-                            );
+                            let s = score_cubic_band(img, cur, cand_c1, cur_c2, to, left_rgb, right_rgb, &band_pixels);
                             if s + 1e-4 < best {
                                 best = s;
+                                len1 = cand_len;
                                 cur_c1 = cand_c1;
+                            }
+                        }
+                    } else {
+                        for axis in 0..2 {
+                            for &sign in &[-step, step] {
+                                let mut cand_c1 = cur_c1;
+                                if axis == 0 {
+                                    cand_c1.x += sign;
+                                } else {
+                                    cand_c1.y += sign;
+                                }
+                                if (cand_c1.x - orig_c1.x).hypot(cand_c1.y - orig_c1.y) > 1.25 {
+                                    continue;
+                                }
+                                let s = score_cubic_band(img, cur, cand_c1, cur_c2, to, left_rgb, right_rgb, &band_pixels);
+                                if s + 1e-4 < best {
+                                    best = s;
+                                    cur_c1 = cand_c1;
+                                }
+                            }
+                        }
+                    }
+
+                    // Optimize c2 (along fixed tangent if G1 smooth, else free X/Y)
+                    if end_g1 {
+                        for &ds in &[-step, step] {
+                            let cand_len = (len2 + ds).clamp(min_h, max_h);
+                            let cand_c2 = Point::new(to.x - t_end.x * cand_len, to.y - t_end.y * cand_len);
+                            if (cand_c2.x - orig_c2.x).hypot(cand_c2.y - orig_c2.y) > 1.25 {
+                                continue;
+                            }
+                            let s = score_cubic_band(img, cur, cur_c1, cand_c2, to, left_rgb, right_rgb, &band_pixels);
+                            if s + 1e-4 < best {
+                                best = s;
+                                len2 = cand_len;
                                 cur_c2 = cand_c2;
+                            }
+                        }
+                    } else {
+                        for axis in 0..2 {
+                            for &sign in &[-step, step] {
+                                let mut cand_c2 = cur_c2;
+                                if axis == 0 {
+                                    cand_c2.x += sign;
+                                } else {
+                                    cand_c2.y += sign;
+                                }
+                                if (cand_c2.x - orig_c2.x).hypot(cand_c2.y - orig_c2.y) > 1.25 {
+                                    continue;
+                                }
+                                let s = score_cubic_band(img, cur, cur_c1, cand_c2, to, left_rgb, right_rgb, &band_pixels);
+                                if s + 1e-4 < best {
+                                    best = s;
+                                    cur_c2 = cand_c2;
+                                }
                             }
                         }
                     }
                 }
 
-                *seg = FittedSegment::Cubic {
+                fe.segments[si] = FittedSegment::Cubic {
                     c1: cur_c1,
                     c2: cur_c2,
                     to,
                 };
             }
-            cur = match *seg {
+            cur = match fe.segments[si] {
                 FittedSegment::Line { to } | FittedSegment::Cubic { to, .. } => to,
             };
         }
