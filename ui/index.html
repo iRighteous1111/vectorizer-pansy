@@ -475,8 +475,8 @@
       <summary>Parameters</summary>
       <div class="details-body">
         <div class="field">
-          <div class="field-label"><span>Colors</span><b id="valColors">16</b></div>
-          <input id="rngColors" type="range" min="2" max="64" step="1" value="16" oninput="syncSliders()" onchange="onParamChange()" />
+          <div class="field-label"><span>Colors</span><b id="valColors">Auto</b></div>
+          <input id="rngColors" type="range" min="1" max="64" step="1" value="1" oninput="syncSliders()" onchange="onParamChange()" />
         </div>
         <div class="field">
           <div class="field-label"><span>Detail</span><b id="valDetail">0.60</b></div>
@@ -624,7 +624,9 @@
   };
 
   function syncSliders() {
-    document.getElementById("valColors").textContent = document.getElementById("rngColors").value;
+    const nc = Number(document.getElementById("rngColors").value);
+    // 1 = Auto: the engine picks the palette size from the image content.
+    document.getElementById("valColors").textContent = nc <= 1 ? "Auto" : String(nc);
     document.getElementById("valDetail").textContent = Number(document.getElementById("rngDetail").value).toFixed(2);
     document.getElementById("valSmooth").textContent = Number(document.getElementById("rngSmooth").value).toFixed(2);
     document.getElementById("valTol").textContent = Number(document.getElementById("rngTol").value).toFixed(2);
@@ -634,7 +636,7 @@
   function currentConfig() {
     return {
       profile: document.getElementById("profileSel").value,
-      max_colors: Number(document.getElementById("rngColors").value),
+      max_colors: Number(document.getElementById("rngColors").value) <= 1 ? null : Number(document.getElementById("rngColors").value),
       preserve_primitives: true,
       detail: Number(document.getElementById("rngDetail").value),
       smoothness: Number(document.getElementById("rngSmooth").value),
