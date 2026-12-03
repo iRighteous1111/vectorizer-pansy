@@ -58,7 +58,7 @@ pub fn preprocess_image<'a>(
         );
     }
 
-    let cleaned = VectorCleanNet::global().clean_rgba_image(img);
+    let cleaned = guard_color_shift(img, VectorCleanNet::global().clean_rgba_image(img));
     (
         Cow::Owned(cleaned),
         PreprocessOutcome {
@@ -66,6 +66,140 @@ pub fn preprocess_image<'a>(
             metrics,
         },
     )
+}
+
+/// Keeps the network's denoising and edge sharpening but rejects hue/tone changes: wherever
+/// the 7x7 local mean colour of the cleaned image drifts away from the original (e.g. a thin
+/// magenta glow repainted red, a highlight erased), the original pixels are restored.
+fn guard_color_shift(orig: &RasterImage, mut cleaned: RasterImage) -> RasterImage {
+    let w = orig.width as usize;
+    let h = orig.height as usize;
+    if cleaned.rgba.len() != orig.rgba.len() || w == 0 || h == 0 {
+        return cleaned;
+    }
+    // Integral images of RGB for both rasters.
+    let integral = |img: &RasterImage| -> Vec<[i64; 3]> {
+        let mut ii = vec![[0i64; 3]; (w + 1) * (h + 1)];
+        for y in 0..h {
+            let mut row = [0i64; 3];
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                for c in 0..3 {
+                    row[c] += img.rgba[i + c] as i64;
+                    ii[(y + 1) * (w + 1) + x + 1][c] = ii[y * (w + 1) + x + 1][c] + row[c];
+                }
+            }
+        }
+        ii
+    };
+    let io = integral(orig);
+    let ic = integral(&cleaned);
+    // Local luminance contrast (5x5 std-dev) before/after cleaning: where the original has
+    // real fine structure (strings, hatching, small text) and the network flattened it, the
+    // original is kept. JPEG noise is low-contrast and stays cleaned.
+    let lum_int = |img: &RasterImage| -> (Vec<f64>, Vec<f64>) {
+        let mut s1 = vec![0f64; (w + 1) * (h + 1)];
+        let mut s2 = vec![0f64; (w + 1) * (h + 1)];
+        for y in 0..h {
+            let (mut r1, mut r2) = (0f64, 0f64);
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let l = 0.2126 * img.rgba[i] as f64 + 0.7152 * img.rgba[i + 1] as f64 + 0.0722 * img.rgba[i + 2] as f64;
+                r1 += l;
+                r2 += l * l;
+                s1[(y + 1) * (w + 1) + x + 1] = s1[y * (w + 1) + x + 1] + r1;
+                s2[(y + 1) * (w + 1) + x + 1] = s2[y * (w + 1) + x + 1] + r2;
+            }
+        }
+        (s1, s2)
+    };
+    let (o1, o2) = lum_int(orig);
+    let (c1, c2) = lum_int(&cleaned);
+    let local_std = |s1: &Vec<f64>, s2: &Vec<f64>, x: usize, y: usize| -> f64 {
+        let x0 = x.saturating_sub(2);
+        let y0 = y.saturating_sub(2);
+        let x1 = (x + 3).min(w);
+        let y1 = (y + 3).min(h);
+        let a = ((x1 - x0) * (y1 - y0)) as f64;
+        let box_sum = |s: &Vec<f64>| s[y1 * (w + 1) + x1] - s[y0 * (w + 1) + x1] - s[y1 * (w + 1) + x0] + s[y0 * (w + 1) + x0];
+        let m = box_sum(s1) / a;
+        (box_sum(s2) / a - m * m).max(0.0).sqrt()
+    };
+    let r = 3usize;
+    let mut bad = vec![false; w * h];
+    for y in 0..h {
+        let y0 = y.saturating_sub(r);
+        let y1 = (y + r + 1).min(h);
+        for x in 0..w {
+            let x0 = x.saturating_sub(r);
+            let x1 = (x + r + 1).min(w);
+            let area = ((y1 - y0) * (x1 - x0)) as f64;
+            let mut d2 = 0f64;
+            for c in 0..3 {
+                let sum = |ii: &Vec<[i64; 3]>| {
+                    ii[y1 * (w + 1) + x1][c] - ii[y0 * (w + 1) + x1][c] - ii[y1 * (w + 1) + x0][c]
+                        + ii[y0 * (w + 1) + x0][c]
+                };
+                let d = (sum(&io) - sum(&ic)) as f64 / area;
+                d2 += d * d;
+            }
+            let mut is_bad = d2 > 18.0 * 18.0;
+            if !is_bad {
+                let so = local_std(&o1, &o2, x, y);
+                if so > 18.0 && local_std(&c1, &c2, x, y) < 0.7 * so {
+                    is_bad = true;
+                }
+            }
+            if !is_bad {
+                // A cleaned colour must already exist nearby in the original (edge sharpening
+                // moves inks, it never invents them).
+                let i = (y * w + x) * 4;
+                let c = &cleaned.rgba[i..i + 3];
+                let near = |j: usize| {
+                    let o = &orig.rgba[j..j + 3];
+                    let mut e = 0i32;
+                    for k in 0..3 {
+                        let d = c[k] as i32 - o[k] as i32;
+                        e += d * d;
+                    }
+                    e <= 28 * 28
+                };
+                if !near(i) {
+                    let mut found = false;
+                    'f: for ny in y0.max(y.saturating_sub(2))..(y + 3).min(h) {
+                        for nx in x.saturating_sub(2)..(x + 3).min(w) {
+                            if near((ny * w + nx) * 4) {
+                                found = true;
+                                break 'f;
+                            }
+                        }
+                    }
+                    is_bad = !found;
+                }
+            }
+            bad[y * w + x] = is_bad;
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let mut hit = false;
+            'n: for dy in -2i32..=2 {
+                for dx in -2i32..=2 {
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
+                    if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h && bad[ny as usize * w + nx as usize] {
+                        hit = true;
+                        break 'n;
+                    }
+                }
+            }
+            if hit {
+                let i = (y * w + x) * 4;
+                cleaned.rgba[i..i + 4].copy_from_slice(&orig.rgba[i..i + 4]);
+            }
+        }
+    }
+    cleaned
 }
 
 /// Predict structural sharp-corner and straight-vs-curved boundary maps (`StructureHints`)
