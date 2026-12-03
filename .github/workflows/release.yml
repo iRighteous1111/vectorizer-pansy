@@ -1,0 +1,59 @@
+name: Release Windows Binary
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run workspace tests
+        shell: pwsh
+        run: cargo test --workspace
+
+      - name: Build standalone Windows executable
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release -p vectorizer-app
+
+      - name: Package Windows ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
+          Copy-Item target/release/vectorizer-app.exe dist/stage/Vectorizer.exe
+          Copy-Item LICENSE dist/stage/LICENSE.txt
+          Compress-Archive -Path dist/stage/* -DestinationPath dist/vectorizer-pansy-windows-x64.zip -Force
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $notes = @(
+            '## Windows Download',
+            '1. Download **vectorizer-pansy-windows-x64.zip** below and extract it.',
+            '2. Double-click **Vectorizer.exe** — your browser will open automatically.',
+            '3. Drop a PNG, JPG, or WEBP image (or press `Ctrl+V`) and export to SVG, PDF, or DXF.',
+            '',
+            '*No Rust or extra dependencies required — the Web UI and local AI models are bundled inside `Vectorizer.exe`.*'
+          ) -join "`n"
+          if (gh release view $tag 2>$null) {
+            gh release upload $tag dist/vectorizer-pansy-windows-x64.zip --clobber
+          } else {
+            gh release create $tag dist/vectorizer-pansy-windows-x64.zip --title "Lokal Vectorizer AI $tag" --notes $notes
+          }
