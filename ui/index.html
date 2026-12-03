@@ -244,6 +244,72 @@
   .ok { color: var(--good); }
   .err { color: var(--danger); }
 
+  .vp-wrap { position: relative; min-height: 0; overflow: hidden; display: flex; }
+  .vp-wrap .viewport { width: 100%; height: 100%; }
+  .loading-overlay {
+    position: absolute;
+    inset: 0;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    background: rgba(9, 9, 11, 0.56);
+    backdrop-filter: blur(4px);
+    z-index: 25;
+  }
+  .loading-overlay.visible { display: flex; }
+  .loading-card {
+    width: 340px;
+    max-width: calc(100% - 32px);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px;
+    box-shadow: 0 16px 40px rgba(0,0,0,0.48);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .loading-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .loading-head span:last-child {
+    font-family: ui-monospace, SFMono-Regular, monospace;
+    font-size: 11px;
+    color: var(--muted);
+    font-weight: 400;
+  }
+  .prog-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 99px;
+    background: #27272a;
+    overflow: hidden;
+  }
+  .prog-fill {
+    height: 100%;
+    width: 4%;
+    background: var(--accent);
+    transition: width 120ms ease;
+  }
+  .stage-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--muted);
+    max-height: 180px;
+    overflow: auto;
+  }
+  .stage-item { display: flex; justify-content: space-between; gap: 8px; }
+  .stage-item.active { color: var(--text); font-weight: 500; }
+  .stage-item .s-icon { margin-right: 6px; font-family: ui-monospace, SFMono-Regular, monospace; }
+  .stage-item.done .s-icon { color: var(--good); }
+  .stage-item .s-ms { font-family: ui-monospace, SFMono-Regular, monospace; color: var(--muted); }
+
   @media (max-width: 860px) {
     .layout { grid-template-columns: 1fr; grid-template-rows: 48px auto 1fr auto; height: auto; min-height: 100vh; }
     .viewport { min-height: 380px; }
@@ -365,8 +431,20 @@
       </div>
     </div>
 
-    <div id="viewport" class="viewport bg-checker">
-      <div class="empty-hint">Drop a PNG, JPG, or WEBP image — or press Ctrl+V</div>
+    <div class="vp-wrap">
+      <div id="viewport" class="viewport bg-checker">
+        <div class="empty-hint">Drop a PNG, JPG, or WEBP image — or press Ctrl+V</div>
+      </div>
+      <div id="loadingOverlay" class="loading-overlay" aria-live="polite">
+        <div class="loading-card">
+          <div class="loading-head">
+            <span id="loadStageTitle">Processing...</span>
+            <span id="loadElapsed">0% · 0.0s</span>
+          </div>
+          <div class="prog-track"><div id="loadBar" class="prog-fill"></div></div>
+          <div id="loadStages" class="stage-list"></div>
+        </div>
+      </div>
     </div>
   </main>
 
@@ -403,6 +481,7 @@
     panStartX: 0,
     panStartY: 0,
     debounceTimer: null,
+    jobSeq: 0,
   };
 
   function syncSliders() {
@@ -475,35 +554,85 @@
     }, 150);
   }
 
+  function showLoadingOverlay(stage, percent, elapsedMs, stages) {
+    const ov = document.getElementById("loadingOverlay");
+    ov.classList.add("visible");
+    document.getElementById("loadStageTitle").textContent = stage || "Processing...";
+    document.getElementById("loadElapsed").textContent = `${percent}% · ${(elapsedMs / 1000).toFixed(1)}s`;
+    document.getElementById("loadBar").style.width = `${Math.max(4, Math.min(100, percent))}%`;
+    const list = document.getElementById("loadStages");
+    list.innerHTML = (stages || []).map((s, idx) => {
+      const isLast = idx === stages.length - 1 && percent < 100;
+      const cls = isLast ? "stage-item active" : "stage-item done";
+      const icon = isLast ? "›" : "✓";
+      return `<div class="${cls}"><span><span class="s-icon">${icon}</span>${s.label}</span><span class="s-ms">${Math.round(s.ms)} ms</span></div>`;
+    }).join("");
+  }
+
+  function hideLoadingOverlay() {
+    document.getElementById("loadingOverlay").classList.remove("visible");
+  }
+
   async function runVectorize() {
     if (!state.imageBase64) return;
+    const seq = ++state.jobSeq;
     const engine = document.getElementById("engineSel").value;
     setStatus("Vectorizing...");
+    showLoadingOverlay("Submitting image...", 4, 0, [{ label: "Submitting image", percent: 4, ms: 0 }]);
     try {
-      const resp = await fetch("/api/vectorize", {
+      const startResp = await fetch("/api/jobs/vectorize", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ image_base64: state.imageBase64, engine, config: currentConfig() }),
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "Request failed");
-      state.lastResult = data;
-      updateTelemetry(data);
+      const startData = await startResp.json();
+      if (!startResp.ok) throw new Error(startData.error || "Failed to start job");
+      const jobId = startData.job_id;
+
+      let finalResult = null;
+      while (seq === state.jobSeq) {
+        const pollResp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+        const job = await pollResp.json();
+        if (!pollResp.ok) throw new Error(job.error || "Job status failed");
+        if (seq !== state.jobSeq) return;
+
+        showLoadingOverlay(job.stage, job.percent, job.elapsed_ms, job.stages);
+        if (job.status === "done") {
+          finalResult = job.result;
+          break;
+        }
+        if (job.status === "error") {
+          throw new Error(job.error || "Vectorization failed");
+        }
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      if (seq !== state.jobSeq || !finalResult) return;
+
+      hideLoadingOverlay();
+      state.lastResult = finalResult;
+      updateTelemetry(finalResult);
       document.getElementById("btnCopy").disabled = false;
       document.getElementById("btnDownload").disabled = false;
       document.getElementById("btnPdf").disabled = false;
       document.getElementById("btnDxf").disabled = false;
       if (state.viewMode === "compare") setViewMode("slider");
       else renderViewport();
-      setStatus(`${data.engine} · ${data.runtime_ms.toFixed(1)} ms`);
+      setStatus(`${finalResult.engine} · ${finalResult.runtime_ms.toFixed(1)} ms`);
     } catch (err) {
-      setStatus(err.message, true);
+      if (seq === state.jobSeq) {
+        hideLoadingOverlay();
+        setStatus(err.message, true);
+      }
     }
   }
 
   async function runCompareAll() {
     if (!state.imageBase64) return;
+    const seq = ++state.jobSeq;
     setStatus("Comparing engines...");
+    showLoadingOverlay("Comparing all engines...", 45, 0, [
+      { label: "Running all 5 vectorization engines", percent: 45, ms: 0 },
+    ]);
     try {
       const resp = await fetch("/api/compare", {
         method: "POST",
@@ -512,6 +641,8 @@
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || "Request failed");
+      if (seq !== state.jobSeq) return;
+      hideLoadingOverlay();
       state.compareResults = data;
       if (data.length > 0) {
         state.lastResult = data[0];
@@ -524,7 +655,10 @@
       setViewMode("compare");
       setStatus("Comparison ready");
     } catch (err) {
-      setStatus(err.message, true);
+      if (seq === state.jobSeq) {
+        hideLoadingOverlay();
+        setStatus(err.message, true);
+      }
     }
   }
 

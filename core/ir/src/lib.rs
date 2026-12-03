@@ -299,6 +299,9 @@ pub enum EngineError {
     Processing(String),
 }
 
+/// Callback invoked during vectorization to report `(stage_label, progress_percent_0_100)`.
+pub type ProgressFn<'a> = &'a (dyn Fn(&str, u8) + Send + Sync);
+
 /// Shared interface implemented by our custom geometry engine as well as baseline/fallback engines (VTracer, Open Vectorizer).
 pub trait VectorizerEngine: Send + Sync {
     fn name(&self) -> &'static str;

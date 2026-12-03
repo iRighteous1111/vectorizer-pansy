@@ -5,7 +5,7 @@ pub use geom::VectorGraphEngine;
 pub use open_vectorizer_engine::OpenVectorizerEngine;
 pub use vtracer_engine::VTracerEngine;
 
-use ir::{EngineConfig, EngineError, RasterImage, VectorDocument, VectorizerEngine};
+use ir::{EngineConfig, EngineError, ProgressFn, RasterImage, VectorDocument, VectorizerEngine};
 use preprocess::{predict_structure_hints, preprocess_image};
 
 /// Wrapper around `VectorGraphEngine` that runs Faz 3 AI cleanup (with bypass gate)
@@ -25,6 +25,44 @@ impl VectorizerEngine for VectorGraphAiEngine {
         let (cleaned, _outcome) = preprocess_image(image, config);
         let hints = predict_structure_hints(&cleaned, config);
         VectorGraphEngine.vectorize_with_hints(&cleaned, config, hints.as_ref())
+    }
+}
+
+/// Runs any engine while reporting stage-by-stage progress notifications to `progress`.
+pub fn vectorize_engine_with_progress(
+    engine_name: &str,
+    image: &RasterImage,
+    config: &EngineConfig,
+    progress: ProgressFn<'_>,
+) -> Result<(&'static str, VectorDocument), EngineError> {
+    match engine_name {
+        "vector_graph_ai" => {
+            progress("Analyzing image quality", 12);
+            let (cleaned, outcome) = preprocess_image(image, config);
+            if outcome.ran_model {
+                progress("AI artifact cleanup (VectorCleanNet)", 25);
+            } else {
+                progress("Clean input — bypassing AI cleanup", 28);
+            }
+            progress("Predicting structure hints (StructureHintNet)", 42);
+            let hints = predict_structure_hints(&cleaned, config);
+            let doc =
+                VectorGraphEngine.vectorize_with_progress(&cleaned, config, hints.as_ref(), Some(progress))?;
+            Ok(("vector_graph_ai", doc))
+        }
+        "vector_graph" => {
+            let doc =
+                VectorGraphEngine.vectorize_with_progress(image, config, None, Some(progress))?;
+            Ok(("vector_graph", doc))
+        }
+        other => {
+            let eng = create_engine(other).ok_or_else(|| {
+                EngineError::InvalidInput(format!("unknown engine '{other}'"))
+            })?;
+            progress("Vectorizing image", 45);
+            let doc = eng.vectorize(image, config)?;
+            Ok((eng.name(), doc))
+        }
     }
 }
 

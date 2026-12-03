@@ -2,13 +2,15 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use clap::{Parser, Subcommand};
-use engines::{available_engines, create_engine};
+use engines::{available_engines, create_engine, vectorize_engine_with_progress};
 use ir::{EngineConfig, RasterImage, StructuralStats};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use svg_export::{export_dxf, export_pdf, export_svg};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
@@ -116,7 +118,7 @@ fn default_engine_name() -> String {
     "vector_graph_ai".to_string()
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct VectorizeResponsePayload {
     engine: String,
     width: u32,
@@ -125,6 +127,133 @@ struct VectorizeResponsePayload {
     stats: StructuralStats,
     svg_bytes: usize,
     runtime_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct StageEntry {
+    label: String,
+    percent: u8,
+    ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct JobStatusPayload {
+    job_id: String,
+    status: &'static str,
+    stage: String,
+    percent: u8,
+    elapsed_ms: f64,
+    stages: Vec<StageEntry>,
+    result: Option<VectorizeResponsePayload>,
+    error: Option<String>,
+}
+
+struct JobEntry {
+    started_at: Instant,
+    payload: JobStatusPayload,
+}
+
+#[derive(Default)]
+struct JobStore {
+    next_id: u64,
+    order: VecDeque<String>,
+    jobs: HashMap<String, JobEntry>,
+}
+
+impl JobStore {
+    fn create_job(&mut self) -> String {
+        self.next_id += 1;
+        let id = format!("job_{}", self.next_id);
+        let payload = JobStatusPayload {
+            job_id: id.clone(),
+            status: "running",
+            stage: "Decoding image".to_string(),
+            percent: 4,
+            elapsed_ms: 0.0,
+            stages: vec![StageEntry {
+                label: "Decoding image".to_string(),
+                percent: 4,
+                ms: 0.0,
+            }],
+            result: None,
+            error: None,
+        };
+        self.jobs.insert(
+            id.clone(),
+            JobEntry {
+                started_at: Instant::now(),
+                payload,
+            },
+        );
+        self.order.push_back(id.clone());
+        while self.order.len() > 16 {
+            if let Some(old_id) = self.order.pop_front() {
+                self.jobs.remove(&old_id);
+            }
+        }
+        id
+    }
+
+    fn update_stage(&mut self, id: &str, label: &str, percent: u8) {
+        if let Some(entry) = self.jobs.get_mut(id) {
+            let ms = entry.started_at.elapsed().as_secs_f64() * 1000.0;
+            entry.payload.stage = label.to_string();
+            entry.payload.percent = percent.max(entry.payload.percent);
+            entry.payload.elapsed_ms = ms;
+            if entry
+                .payload
+                .stages
+                .last()
+                .map(|s| s.label != label)
+                .unwrap_or(true)
+            {
+                entry.payload.stages.push(StageEntry {
+                    label: label.to_string(),
+                    percent,
+                    ms,
+                });
+            }
+        }
+    }
+
+    fn finish_ok(&mut self, id: &str, res: VectorizeResponsePayload) {
+        if let Some(entry) = self.jobs.get_mut(id) {
+            let ms = entry.started_at.elapsed().as_secs_f64() * 1000.0;
+            entry.payload.status = "done";
+            entry.payload.stage = "Complete".to_string();
+            entry.payload.percent = 100;
+            entry.payload.elapsed_ms = ms;
+            entry.payload.stages.push(StageEntry {
+                label: "Complete".to_string(),
+                percent: 100,
+                ms,
+            });
+            entry.payload.result = Some(res);
+        }
+    }
+
+    fn finish_err(&mut self, id: &str, err: String) {
+        if let Some(entry) = self.jobs.get_mut(id) {
+            entry.payload.status = "error";
+            entry.payload.elapsed_ms = entry.started_at.elapsed().as_secs_f64() * 1000.0;
+            entry.payload.error = Some(err);
+        }
+    }
+
+    fn snapshot(&self, id: &str) -> Option<JobStatusPayload> {
+        self.jobs.get(id).map(|e| {
+            let mut p = e.payload.clone();
+            if p.status == "running" {
+                p.elapsed_ms = e.started_at.elapsed().as_secs_f64() * 1000.0;
+            }
+            p
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct JobStartPayload {
+    job_id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -242,9 +371,25 @@ fn read_body_string(req: &mut Request, max_bytes: usize) -> Result<String> {
     Ok(String::from_utf8(buf).context("request body must be UTF-8 JSON")?)
 }
 
-fn handle_request(mut req: Request) {
+fn handle_request(mut req: Request, store: &Arc<Mutex<JobStore>>) {
     let method = req.method().clone();
     let url = req.url().split('?').next().unwrap_or("/").to_string();
+
+    if method == Method::Get && url.starts_with("/api/jobs/") {
+        let id = &url["/api/jobs/".len()..];
+        let snap = store.lock().unwrap().snapshot(id);
+        let res = match snap {
+            Some(p) => json_response(200, &p),
+            None => json_response(
+                404,
+                &ErrorPayload {
+                    error: format!("job not found: {id}"),
+                },
+            ),
+        };
+        let _ = req.respond(res);
+        return;
+    }
 
     let res = match (method, url.as_str()) {
         (Method::Get, "/") | (Method::Get, "/index.html") => {
@@ -259,6 +404,48 @@ fn handle_request(mut req: Request) {
                 engines: available_engines(),
             };
             json_response(200, &payload)
+        }
+        (Method::Post, "/api/jobs/vectorize") => {
+            match read_body_string(&mut req, 32 * 1024 * 1024)
+                .and_then(|s| serde_json::from_str::<VectorizeRequestPayload>(&s).map_err(Into::into))
+            {
+                Ok(p) => {
+                    let job_id = store.lock().unwrap().create_job();
+                    let worker_id = job_id.clone();
+                    let store_bg = Arc::clone(store);
+                    std::thread::spawn(move || {
+                        let res = decode_base64_image(&p.image_base64).and_then(|raster| {
+                            let t0 = Instant::now();
+                            let cb = |label: &str, pct: u8| {
+                                store_bg.lock().unwrap().update_stage(&worker_id, label, pct);
+                            };
+                            let (eng_name, doc) =
+                                vectorize_engine_with_progress(&p.engine, &raster, &p.config, &cb)
+                                    .map_err(|e| anyhow!("{e}"))?;
+                            store_bg.lock().unwrap().update_stage(&worker_id, "Generating SVG output", 97);
+                            let svg = export_svg(&doc);
+                            let stats = doc.structural_stats();
+                            let svg_bytes = svg.len();
+                            let runtime_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            Ok(VectorizeResponsePayload {
+                                engine: eng_name.to_string(),
+                                width: raster.width,
+                                height: raster.height,
+                                svg,
+                                stats,
+                                svg_bytes,
+                                runtime_ms,
+                            })
+                        });
+                        match res {
+                            Ok(payload) => store_bg.lock().unwrap().finish_ok(&worker_id, payload),
+                            Err(err) => store_bg.lock().unwrap().finish_err(&worker_id, err.to_string()),
+                        }
+                    });
+                    json_response(200, &JobStartPayload { job_id })
+                }
+                Err(err) => json_response(400, &ErrorPayload { error: err.to_string() }),
+            }
         }
         (Method::Post, "/api/vectorize") => {
             match read_body_string(&mut req, 32 * 1024 * 1024)
@@ -329,13 +516,14 @@ fn serve_ui(host: &str, port: u16, no_open: bool) -> Result<()> {
     let url = format!("http://{addr}");
     let server = tiny_http::Server::http(&addr)
         .map_err(|e| anyhow!("failed to bind HTTP server at {addr}: {e}"))?;
+    let store = Arc::new(Mutex::new(JobStore::default()));
     println!("Local Vectorizer Web UI running at {url}");
     println!("Press Ctrl+C to stop");
     if !no_open {
         open_browser(&url);
     }
     for req in server.incoming_requests() {
-        handle_request(req);
+        handle_request(req, &store);
     }
     Ok(())
 }
