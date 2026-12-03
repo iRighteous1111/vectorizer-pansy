@@ -549,6 +549,31 @@ fn try_fit_polygon(pts: &[Point], tol: f64) -> Option<Primitive> {
         }
     }
 
+    // A real polygon turns sharply at every vertex. A chain of shallow turns is a sampled
+    // curve (e.g. an eye or leaf shape) and must stay a smooth Bézier path, never facets.
+    let mut shallow = 0usize;
+    for i in 0..poly.len() {
+        let a = poly[(i + poly.len() - 1) % poly.len()];
+        let b = poly[i];
+        let c = poly[(i + 1) % poly.len()];
+        let (v1x, v1y) = (b.x - a.x, b.y - a.y);
+        let (v2x, v2y) = (c.x - b.x, c.y - b.y);
+        let l = v1x.hypot(v1y) * v2x.hypot(v2y);
+        if l <= 1e-9 {
+            return None;
+        }
+        let turn = ((v1x * v2x + v1y * v2y) / l).clamp(-1.0, 1.0).acos().to_degrees();
+        if turn < 24.0 {
+            return None;
+        }
+        if turn < 40.0 {
+            shallow += 1;
+        }
+    }
+    if shallow >= 2 && shallow * 3 >= poly.len() {
+        return None;
+    }
+
     let rms_allowed = if has_subpixel {
         (tol * 0.38).max(0.38)
     } else {

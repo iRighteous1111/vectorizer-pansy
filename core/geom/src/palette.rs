@@ -44,6 +44,51 @@ fn srgb_linf(a: Rgba8, b: Rgba8) -> u8 {
     a.r.abs_diff(b.r).max(a.g.abs_diff(b.g)).max(a.b.abs_diff(b.b))
 }
 
+/// Robust noise floor: 90th percentile of Oklab distances between 4-adjacent opaque pixels
+/// inside flat areas (pairs closer than 0.08, i.e. not straddling a real colour edge).
+fn estimate_noise_oklab(flat: &[Rgba8], trans: &[bool], w: usize, h: usize) -> f32 {
+    if w < 2 || h < 2 {
+        return 0.0;
+    }
+    let labs: Vec<Oklab> = flat.iter().map(|&c| srgb_to_oklab(c)).collect();
+    let mut hist = [0u32; 81];
+    let mut total = 0u32;
+    let mut add = |a: usize, b: usize| {
+        if trans[a] || trans[b] {
+            return;
+        }
+        let d = oklab_distance(labs[a], labs[b]);
+        if d < 0.08 {
+            let bin = ((d * 1000.0) as usize).min(80);
+            hist[bin] += 1;
+            total += 1;
+        }
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            if x + 1 < w {
+                add(i, i + 1);
+            }
+            if y + 1 < h {
+                add(i, i + w);
+            }
+        }
+    }
+    if total == 0 {
+        return 0.0;
+    }
+    let target = (total as f64 * 0.9) as u32;
+    let mut acc = 0u32;
+    for (bin, &c) in hist.iter().enumerate() {
+        acc += c;
+        if acc >= target {
+            return bin as f32 / 1000.0;
+        }
+    }
+    0.08
+}
+
 /// Extracts a clean color palette strictly from opaque interior pixels using Oklab clustering.
 /// Transparent pixels (`a < 24`) are tracked separately so opaque white shapes inside transparent
 /// PNGs are never mistaken for a solid white canvas background.
@@ -172,6 +217,7 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
     }
 
     let interior_ratio = smooth_total as f32 / opaque_total.max(1) as f32;
+    let noise_level = estimate_noise_oklab(&flat_rgb, &is_transparent, w, h);
 
     // Fallback to all opaque pixels if image has very thin 1px strokes with few interior pixels.
     if interior_total * 100 < opaque_total.max(1) {
@@ -220,7 +266,15 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
         .max_colors
         .unwrap_or(if is_noisy_jpeg { 12 } else { 24 })
         .clamp(2, 64);
-    let min_oklab_dist = if cfg.profile == "pixel" {
+    // Compression/scan noise splits flat fills into near-identical clusters (e.g. two reds
+    // 0.014 apart), which fragments regions and produces bumpy, wobbly boundaries. Colours
+    // closer than the measured noise floor are treated as the same ink.
+    let noise_merge = if cfg.profile == "pixel" || cfg.profile == "photo" {
+        0.0
+    } else {
+        (noise_level * 1.05).min(0.06)
+    };
+    let base_min_dist: f32 = if cfg.profile == "pixel" {
         0.012
     } else if is_noisy_jpeg {
         0.048
@@ -229,6 +283,15 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
     } else {
         0.025
     };
+    let min_oklab_dist = base_min_dist.max(noise_merge);
+    let final_merge_dist = if cfg.profile == "pixel" || cfg.profile == "photo" {
+        0.014f32
+    } else {
+        // ~1.5 JND in Oklab: two flat inks this close are the same ink split by
+        // compression / AI-cleanup patches, never an intended design distinction.
+        0.03f32.max(noise_merge)
+    };
+    let dark_merge_linf: u8 = if cfg.profile == "pixel" || cfg.profile == "photo" { 10 } else { 26 };
 
     let mut centroids_lab: Vec<Oklab> = Vec::new();
     for b in &bins {
@@ -411,12 +474,12 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
             .iter()
             .zip(final_labs.iter())
             .all(|(&existing_col, &existing_lab)| {
-                let dark_both = col.r.max(col.g).max(col.b) <= 32
-                    && existing_col.r.max(existing_col.g).max(existing_col.b) <= 32;
-                if dark_both && srgb_linf(*col, existing_col) <= 10 {
+                let dark_both = col.r.max(col.g).max(col.b) <= 48
+                    && existing_col.r.max(existing_col.g).max(existing_col.b) <= 48;
+                if dark_both && srgb_linf(*col, existing_col) <= dark_merge_linf {
                     return false;
                 }
-                oklab_distance(existing_lab, *lab) >= 0.014
+                oklab_distance(existing_lab, *lab) >= final_merge_dist
             });
         if is_distinct {
             final_colors.push(*col);

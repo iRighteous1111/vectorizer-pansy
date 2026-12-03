@@ -383,68 +383,188 @@ fn detect_corners(
     corners
 }
 
-/// Extrapolate sharp geometric apexes from flanking tangent legs so AA/blur corner fillets
-/// become crisp razor vertices.
-fn sharpen_corner_vertices(
-    pts: &[Point],
-    corners: &[usize],
-    is_closed: bool,
-    touches_border: bool,
-) -> Vec<Point> {
-    let mut out = pts.to_vec();
+/// Indices reached walking from `c` in `dir` along the contour, with cumulative arc length,
+/// up to `max_arc` (exclusive of `c` itself).
+fn arc_walk(pts: &[Point], c: usize, dir: isize, max_arc: f64, is_closed: bool) -> Vec<(usize, f64)> {
     let n = pts.len();
-    if touches_border || n < 10 || (is_closed && corners.len() < 2) {
-        return out;
-    }
-
-    for &c in corners {
-        if !is_closed && (c == 0 || c == n - 1) {
-            continue;
-        }
-        let (Some(p_in_a), Some(p_in_b), Some(p_out_b), Some(p_out_a)) = (
-            walk_arc(pts, c, -1, 5.5, is_closed),
-            walk_arc(pts, c, -1, 2.2, is_closed),
-            walk_arc(pts, c, 1, 2.2, is_closed),
-            walk_arc(pts, c, 1, 5.5, is_closed),
-        ) else {
-            continue;
-        };
-
-        let d_in = normalize(sub(p_in_b, p_in_a));
-        let d_out = normalize(sub(p_out_b, p_out_a));
-        let turn_deg = dot(d_in, scale(d_out, -1.0)).clamp(-1.0, 1.0).acos().to_degrees();
-        let denom = d_in.x * d_out.y - d_in.y * d_out.x;
-        if turn_deg < 35.0 || denom.abs() <= 0.15 {
-            continue;
-        }
-
-        let rx = p_out_b.x - p_in_b.x;
-        let ry = p_out_b.y - p_in_b.y;
-        let s = (rx * d_out.y - ry * d_out.x) / denom;
-        let u = (rx * d_in.y - ry * d_in.x) / denom;
-        let max_ext = if turn_deg >= 100.0 { 3.0 } else { 1.8 };
-        if s > 0.0 && u > 0.0 && s <= max_ext + 2.4 && u <= max_ext + 2.4 {
-            let apex = add(p_in_b, scale(d_in, s));
-            if dist(apex, pts[c]) <= max_ext {
-                out[c] = apex;
-                if is_closed {
-                    let prev_i = (c + n - 1) % n;
-                    let next_i = (c + 1) % n;
-                    out[prev_i] = scale(add(p_in_b, apex), 0.5);
-                    out[next_i] = scale(add(apex, p_out_b), 0.5);
-                } else {
-                    if c >= 1 {
-                        out[c - 1] = scale(add(p_in_b, apex), 0.5);
-                    }
-                    if c + 1 < n {
-                        out[c + 1] = scale(add(apex, p_out_b), 0.5);
-                    }
-                }
+    let mut out = Vec::new();
+    let mut acc = 0.0;
+    let mut cur = c;
+    for _ in 0..n {
+        let nxt = if dir > 0 {
+            if cur + 1 < n {
+                cur + 1
+            } else if is_closed {
+                0
+            } else {
+                break;
             }
+        } else if cur > 0 {
+            cur - 1
+        } else if is_closed {
+            n - 1
+        } else {
+            break;
+        };
+        if nxt == c {
+            break;
+        }
+        acc += dist(pts[cur], pts[nxt]);
+        if acc > max_arc {
+            break;
+        }
+        out.push((nxt, acc));
+        cur = nxt;
+    }
+    out
+}
+
+/// Least-squares (PCA) line through `ps`, oriented from `ps[0]` toward `ps[last]`.
+fn fit_leg(ps: &[Point]) -> Option<(Point, Point)> {
+    if ps.len() < 2 {
+        return None;
+    }
+    let n = ps.len() as f64;
+    let cx = ps.iter().map(|p| p.x).sum::<f64>() / n;
+    let cy = ps.iter().map(|p| p.y).sum::<f64>() / n;
+    let (mut sxx, mut sxy, mut syy) = (0.0, 0.0, 0.0);
+    for p in ps {
+        let dx = p.x - cx;
+        let dy = p.y - cy;
+        sxx += dx * dx;
+        sxy += dx * dy;
+        syy += dy * dy;
+    }
+    let theta = 0.5 * (2.0 * sxy).atan2(sxx - syy);
+    let mut d = Point::new(theta.cos(), theta.sin());
+    let span = sub(ps[ps.len() - 1], ps[0]);
+    if dot(d, span) < 0.0 {
+        d = scale(d, -1.0);
+    }
+    if span.x.hypot(span.y) < 0.8 {
+        return None;
+    }
+    Some((Point::new(cx, cy), d))
+}
+
+/// Robust tangent at a span end: least-squares line over the first few px of arc.
+fn leg_tangent(span: &[Point], from_end: bool) -> Point {
+    let n = span.len();
+    let mut ps = Vec::with_capacity(12);
+    let mut acc = 0.0;
+    if from_end {
+        ps.push(span[n - 1]);
+        for i in (0..n - 1).rev() {
+            acc += dist(span[i + 1], span[i]);
+            if acc > 4.5 && ps.len() >= 3 {
+                break;
+            }
+            ps.push(span[i]);
+        }
+    } else {
+        ps.push(span[0]);
+        for i in 1..n {
+            acc += dist(span[i - 1], span[i]);
+            if acc > 4.5 && ps.len() >= 3 {
+                break;
+            }
+            ps.push(span[i]);
         }
     }
+    let fallback = if from_end {
+        estimate_end_tangent(span)
+    } else {
+        estimate_start_tangent(span)
+    };
+    match fit_leg(&ps) {
+        // Keep the robust LSQ direction unless it disagrees wildly with the local chord.
+        Some((_, d)) if dot(d, fallback) > 0.5 => d,
+        _ => fallback,
+    }
+}
 
-    out
+#[derive(Clone, Copy)]
+struct CornerInfo {
+    apex: Point,
+    /// Unit direction leaving the corner backwards along the incoming leg.
+    back: Point,
+    /// Unit direction leaving the corner forwards along the outgoing leg.
+    fwd: Point,
+    /// Number of contour points to skip on each side (the anti-aliased fillet).
+    trim_back: usize,
+    trim_fwd: usize,
+}
+
+/// Reconstructs a crisp corner from its two flanking legs: each leg is fitted by least squares
+/// beyond the AA fillet, the apex is their intersection, and fillet samples are discarded so
+/// the Bézier fit never sees the rounded blob.
+fn corner_info(
+    pts: &[Point],
+    c: usize,
+    is_closed: bool,
+    max_leg_back: f64,
+    max_leg_fwd: f64,
+    fillet: f64,
+) -> Option<CornerInfo> {
+    let extra_reach = (fillet - 1.3).max(0.0);
+    let fillet_r = fillet;
+    let leg_b = (max_leg_back * 0.45).clamp(1.6, 6.0);
+    let leg_f = (max_leg_fwd * 0.45).clamp(1.6, 6.0);
+    let wb = arc_walk(pts, c, -1, fillet_r + leg_b, is_closed);
+    let wf = arc_walk(pts, c, 1, fillet_r + leg_f, is_closed);
+    let leg_pts = |w: &[(usize, f64)]| -> Vec<Point> {
+        let mut v: Vec<Point> = w.iter().filter(|(_, a)| *a >= fillet_r * 0.75).map(|(i, _)| pts[*i]).collect();
+        if v.len() < 2 {
+            v = w.iter().map(|(i, _)| pts[*i]).collect();
+        }
+        v
+    };
+    let pb = leg_pts(&wb);
+    let pf = leg_pts(&wf);
+    let (cb, back) = fit_leg(&pb)?;
+    let (cf, fwd) = fit_leg(&pf)?;
+    let turn = dot(back, fwd).clamp(-1.0, 1.0).acos().to_degrees();
+    // turn here is the interior angle between legs; 180 = straight, small = spike.
+    let interior = turn;
+    if interior > 150.0 {
+        return None;
+    }
+    let denom = back.x * fwd.y - back.y * fwd.x;
+    if denom.abs() < 0.12 {
+        return None;
+    }
+    let rx = cf.x - cb.x;
+    let ry = cf.y - cb.y;
+    let s = (rx * fwd.y - ry * fwd.x) / denom;
+    let mut apex = add(cb, scale(back, s));
+    // Spikes lose more of their tip to AA than right angles; allow proportionally more reach.
+    let max_ext = 1.6 + extra_reach + 2.6 * ((150.0 - interior) / 150.0).powi(2);
+    let reach = dist(apex, pts[c]);
+    if reach > max_ext {
+        // Thin curved spikes (horns, claws): leg extrapolation overshoots, but the needle tip
+        // still lies in that direction. Extend only up to the AA-loss budget.
+        if interior < 45.0 && reach < max_ext * 3.0 {
+            apex = add(pts[c], scale(sub(apex, pts[c]), max_ext / reach));
+        } else {
+            return None;
+        }
+    }
+    // The apex must lie "behind" both leg centroids (otherwise the legs cross the wrong way).
+    if dot(sub(cb, apex), back) <= 0.0 || dot(sub(cf, apex), fwd) <= 0.0 {
+        return None;
+    }
+    // Samples inside the AA fillet describe the blur, not the shape: drop them so the span
+    // fit is anchored only by the apex, its leg tangent and the clean leg samples.
+    let keep = if extra_reach > 0.0 || interior < 45.0 { fillet_r * 0.9 + 0.6 } else { fillet_r };
+    let trim_back = wb.iter().take_while(|(_, a)| *a < keep).count();
+    let trim_fwd = wf.iter().take_while(|(_, a)| *a < keep).count();
+    Some(CornerInfo {
+        apex,
+        back,
+        fwd,
+        trim_back,
+        trim_fwd,
+    })
 }
 
 fn generate_cubic(pts: &[Point], u: &[f64], t_hat1: Point, t_hat2: Point) -> (Point, Point, Point, Point) {
@@ -610,7 +730,14 @@ fn fit_cubic_span(
         Some(p) if p < 0.30 => 0.30,
         _ => 0.42,
     };
-    if max_line_err <= (tol * line_factor).min(0.22) && span_turn < 14.0 {
+    // Straight runs must come out as true lines: a sub-0.2px threshold lets compression
+    // noise turn every straight stroke into a chain of slightly bent cubics (visible wobble).
+    let line_thresh = if depth == 0 {
+        (tol * line_factor * 1.6).clamp(0.22, 0.42)
+    } else {
+        (tol * line_factor).min(0.22)
+    };
+    if max_line_err <= line_thresh && span_turn < 16.0 {
         out.push(FittedSegment::Line { to: pts[n - 1] });
         return;
     }
@@ -960,56 +1087,20 @@ pub fn fit_graph_edge(
     let (fair_iters, max_fair_disp) = if is_noisy { (3usize, 0.45) } else { (2usize, 0.22) };
 
     let corners = detect_corners(pts, edge.is_closed, cfg.smoothness, hints);
-    let sharp = sharpen_corner_vertices(pts, &corners, edge.is_closed, edge.touches_border);
-    let mut segments = Vec::new();
+    let n = pts.len();
 
-    if edge.is_closed {
-        let n = sharp.len();
-        let c_len = corners.len();
-        if c_len == 1 && !edge.touches_border && n >= 10 {
-            let faired = taubin_fair_span(&sharp, true, max_fair_disp, fair_iters);
-            let mut loop_pts = Vec::with_capacity(n + 1);
-            loop_pts.extend_from_slice(&faired[corners[0]..]);
-            loop_pts.extend_from_slice(&faired[..corners[0]]);
-            loop_pts.push(faired[corners[0]]);
-            let t1 = estimate_start_tangent(&loop_pts);
-            let t2 = estimate_end_tangent(&loop_pts);
-            fit_cubic_span(&loop_pts, t1, t2, tol, 0, hints, &mut segments);
-            let start = loop_pts[0];
-            let simplified = simplify_segments(start, segments, tol);
-            return FittedEdge {
-                start,
-                segments: simplified,
-            };
-        }
-
-        for ci in 0..c_len {
-            let i0 = corners[ci];
-            let i1 = corners[(ci + 1) % c_len];
-            let mut span = Vec::new();
-            let mut k = i0;
-            loop {
-                span.push(sharp[k]);
-                if k == i1 && span.len() > 1 {
-                    break;
-                }
-                k = (k + 1) % n;
-                if span.len() > n + 1 {
-                    break;
-                }
-            }
-            if span.len() >= 2 {
-                let faired = if !edge.touches_border && span.len() >= 6 {
-                    taubin_fair_span(&span, false, max_fair_disp, fair_iters)
-                } else {
-                    span
-                };
-                let t1 = estimate_start_tangent(&faired);
-                let t2 = estimate_end_tangent(&faired);
-                fit_cubic_span(&faired, t1, t2, tol, 0, hints, &mut segments);
-            }
-        }
-        let start = sharp[corners[0]];
+    if edge.is_closed && corners.len() == 1 && !edge.touches_border && n >= 10 {
+        let sharp = pts.to_vec();
+        let mut segments = Vec::new();
+        let faired = taubin_fair_span(&sharp, true, max_fair_disp, fair_iters);
+        let mut loop_pts = Vec::with_capacity(n + 1);
+        loop_pts.extend_from_slice(&faired[corners[0]..]);
+        loop_pts.extend_from_slice(&faired[..corners[0]]);
+        loop_pts.push(faired[corners[0]]);
+        let t1 = leg_tangent(&loop_pts, false);
+        let t2 = leg_tangent(&loop_pts, true);
+        fit_cubic_span(&loop_pts, t1, t2, tol, 0, hints, &mut segments);
+        let start = loop_pts[0];
         let simplified = simplify_segments(start, segments, tol);
         return FittedEdge {
             start,
@@ -1017,23 +1108,151 @@ pub fn fit_graph_edge(
         };
     }
 
-    for w in corners.windows(2) {
-        let i0 = w[0];
-        let i1 = w[1];
-        let span = &sharp[i0..=i1];
-        if span.len() >= 2 {
-            let faired = if !edge.touches_border && span.len() >= 6 {
-                taubin_fair_span(span, false, max_fair_disp, fair_iters)
-            } else {
-                span.to_vec()
-            };
-            let t1 = estimate_start_tangent(&faired);
-            let t2 = estimate_end_tangent(&faired);
-            fit_cubic_span(&faired, t1, t2, tol, 0, hints, &mut segments);
+    // Arc-length bookkeeping so each corner knows how much room its legs have.
+    let mut cum = vec![0.0f64; n];
+    for i in 1..n {
+        cum[i] = cum[i - 1] + dist(pts[i - 1], pts[i]);
+    }
+    let total = if edge.is_closed {
+        cum[n - 1] + dist(pts[n - 1], pts[0])
+    } else {
+        cum[n - 1]
+    };
+    let arc_between = |a: usize, b: usize| -> f64 {
+        if b >= a {
+            cum[b] - cum[a]
+        } else {
+            total - cum[a] + cum[b]
+        }
+    };
+
+    // A thin spike whose needle tip was lost to anti-aliasing shows up as two corners a
+    // couple of px apart with a stubby cap between them. Collapse such pairs into one corner
+    // (centred on the cap) whose fillet spans the cap, so the legs extrapolate to a needle.
+    let mut corners = corners;
+    let mut fillets: Vec<f64> = vec![1.3; corners.len()];
+    if n >= 12 {
+        let mut k = 0usize;
+        while corners.len() >= 3 && k < corners.len() {
+            let len = corners.len();
+            let k1 = k + 1;
+            let wraps = k1 == len;
+            if wraps && !edge.is_closed {
+                break;
+            }
+            let k1 = k1 % len;
+            let is_end = |kk: usize| !edge.is_closed && (kk == 0 || kk + 1 == len);
+            let a = corners[k];
+            let b = corners[k1];
+            let gap = arc_between(a, b);
+            if !is_end(k) && !is_end(k1) && gap > 0.5 && gap <= 3.2 {
+                // middle sample of the cap
+                let mut mid = a;
+                let mut acc = 0.0;
+                let mut j = a;
+                while j != b {
+                    let nj = (j + 1) % n;
+                    acc += dist(pts[j], pts[nj]);
+                    j = nj;
+                    if acc >= gap * 0.5 {
+                        mid = j;
+                        break;
+                    }
+                }
+                let f = gap * 0.5 + 1.1;
+                let prev = corners[(k + len - 1) % len];
+                let next = corners[(k1 + 1) % len];
+                if let Some(ci) = corner_info(pts, mid, edge.is_closed, arc_between(prev, mid), arc_between(mid, next), f) {
+                    // Only a genuine spike (legs converge sharply) qualifies.
+                    let interior = dot(ci.back, ci.fwd).clamp(-1.0, 1.0).acos().to_degrees();
+                    if interior < 75.0 {
+                        if wraps {
+                            // Pair (last, first) wraps around the loop start.
+                            corners.remove(k);
+                            fillets.remove(k);
+                            corners[0] = mid;
+                            fillets[0] = f;
+                            let mut order: Vec<usize> = (0..corners.len()).collect();
+                            order.sort_unstable_by_key(|&i| corners[i]);
+                            corners = order.iter().map(|&i| corners[i]).collect();
+                            fillets = order.iter().map(|&i| fillets[i]).collect();
+                        } else {
+                            corners[k] = mid;
+                            fillets[k] = f;
+                            corners.remove(k1);
+                            fillets.remove(k1);
+                        }
+                        continue;
+                    }
+                }
+            }
+            k += 1;
         }
     }
 
-    let start = sharp[0];
+    let c_len = corners.len();
+    let infos: Vec<Option<CornerInfo>> = (0..c_len)
+        .map(|k| {
+            let c = corners[k];
+            let is_endpoint = !edge.is_closed && (k == 0 || k + 1 == c_len);
+            if is_endpoint || n < 8 || (edge.is_closed && c_len < 2) {
+                return None;
+            }
+            let prev = corners[(k + c_len - 1) % c_len];
+            let next = corners[(k + 1) % c_len];
+            corner_info(pts, c, edge.is_closed, arc_between(prev, c), arc_between(c, next), fillets[k])
+        })
+        .collect();
+
+    let n_spans = if edge.is_closed { c_len } else { c_len.saturating_sub(1) };
+    let mut segments = Vec::new();
+    let corner_pt = |k: usize| -> Point { infos[k].map(|ci| ci.apex).unwrap_or(pts[corners[k]]) };
+
+    for k in 0..n_spans {
+        let k1 = (k + 1) % c_len;
+        let i0 = corners[k];
+        let i1 = corners[k1];
+        let mut idxs = Vec::new();
+        let mut j = i0;
+        loop {
+            idxs.push(j);
+            if j == i1 && idxs.len() > 1 {
+                break;
+            }
+            j = (j + 1) % n;
+            if idxs.len() > n + 1 {
+                break;
+            }
+        }
+        if idxs.len() < 2 {
+            continue;
+        }
+        let trim_a = infos[k].map(|ci| ci.trim_fwd).unwrap_or(0);
+        let trim_b = infos[k1].map(|ci| ci.trim_back).unwrap_or(0);
+        let inner_len = idxs.len() - 2;
+        let (trim_a, trim_b) = if trim_a + trim_b > inner_len.saturating_sub(1) {
+            (0, 0)
+        } else {
+            (trim_a, trim_b)
+        };
+        let mut span = Vec::with_capacity(idxs.len());
+        span.push(corner_pt(k));
+        for &ix in &idxs[1 + trim_a..idxs.len() - 1 - trim_b] {
+            span.push(pts[ix]);
+        }
+        span.push(corner_pt(k1));
+
+        let faired = if span.len() >= 6 {
+            taubin_fair_span(&span, false, max_fair_disp, fair_iters)
+        } else {
+            span
+        };
+        let t1 = infos[k].map(|ci| ci.fwd).unwrap_or_else(|| leg_tangent(&faired, false));
+        let t2 = infos[k1].map(|ci| ci.back).unwrap_or_else(|| leg_tangent(&faired, true));
+        fit_cubic_span(&faired, t1, t2, tol, 0, hints, &mut segments);
+    }
+
+    let start = corner_pt(0);
     let simplified = simplify_segments(start, segments, tol);
     FittedEdge {
         start,
