@@ -121,7 +121,42 @@ pub fn segment_image(img: &RasterImage, palette: &Palette, cfg: &EngineConfig) -
                             let err = srgb_dist_sq(px, blended);
                             if err + 48 < best_pair_err && err <= 22 * 22 * 3 {
                                 best_pair_err = err;
-                                best_snap = if t >= 0.5 { a } else { b };
+                                // Thin features (strings, outlines, dots) are the minority ink
+                                // in their neighbourhood; give them the benefit of the doubt on
+                                // partially covered pixels so they stay connected.
+                                let (mut na, mut nb) = (0u32, 0u32);
+                                for dy in -2isize..=2 {
+                                    let ny = y as isize + dy;
+                                    if ny < 0 || ny >= h as isize {
+                                        continue;
+                                    }
+                                    for dx in -2isize..=2 {
+                                        let nx = x as isize + dx;
+                                        if nx < 0 || nx >= w as isize {
+                                            continue;
+                                        }
+                                        let nl = labels[ny as usize * w + nx as usize];
+                                        if nl == a {
+                                            na += 1;
+                                        } else if nl == b {
+                                            nb += 1;
+                                        }
+                                    }
+                                }
+                                let high_contrast = oklab_distance(
+                                    palette.oklab[a as usize],
+                                    palette.oklab[b as usize],
+                                ) > 0.25;
+                                let cut = if !high_contrast {
+                                    0.5
+                                } else if na * 2 < nb {
+                                    0.36
+                                } else if nb * 2 < na {
+                                    0.64
+                                } else {
+                                    0.5
+                                };
+                                best_snap = if t >= cut { a } else { b };
                             }
                         }
                     }
@@ -184,7 +219,33 @@ pub fn segment_image(img: &RasterImage, palette: &Palette, cfg: &EngineConfig) -
                 }
             }
 
-            if comp.len() < min_area {
+            // Tiny but high-contrast blobs (pupil glints, pickup screws, dots) are detail, not
+            // noise: only drop single pixels of those.
+            let contrast_keep = comp.len() >= 2 && min_area > 2 && target != TRANSPARENT_LABEL && {
+                let mut max_n = (0usize, 0usize);
+                let mut second = (0usize, 0usize);
+                for (ci, &cnt) in neighbor_counts.iter().enumerate() {
+                    if cnt > max_n.1 {
+                        second = max_n;
+                        max_n = (ci, cnt);
+                    } else if cnt > second.1 {
+                        second = (ci, cnt);
+                    }
+                }
+                // A blob whose colour is a mix of the two inks around it is an AA remnant
+                // (e.g. the tip of a diagonal corner), not a dot.
+                let is_blend = second.1 > 0 && {
+                    let ca = palette.colors[max_n.0];
+                    let cb = palette.colors[second.0];
+                    let ct = palette.colors[target as usize];
+                    let t = solve_srgb_coverage(ct, ca, cb);
+                    srgb_dist_sq(ct, srgb_linear_blend(ca, cb, t)) <= 24 * 24 * 3
+                };
+                max_n.1 > 0
+                    && !is_blend
+                    && oklab_distance(palette.oklab[target as usize], palette.oklab[max_n.0]) > 0.3
+            };
+            if comp.len() < min_area && !contrast_keep {
                 let mut best_label = None;
                 let mut best_cnt = trans_nbr_cnt;
                 if trans_nbr_cnt > 0 {
@@ -294,10 +355,418 @@ pub fn segment_image(img: &RasterImage, palette: &Palette, cfg: &EngineConfig) -
         }
     }
 
+    if cfg.profile != "pixel" && !palette.exact && palette.colors.len() > 2 {
+        unify_ink_lines(&mut labels, &flat_rgb, w, h, palette);
+        bridge_line_ridges(&mut labels, &flat_rgb, w, h, palette);
+        merge_minor_regions(&mut labels, &flat_rgb, w, h, palette);
+    }
+
     LabelMap {
         width: w,
         height: h,
         labels,
+    }
+}
+
+/// Perceptual distance used for region merging: hue/chroma changes count double, so a red
+/// glow is never folded into black hair while two near-identical shades of a coat are.
+fn merge_dist(palette: &Palette, a: u16, b: u16) -> f32 {
+    crate::palette::perceptual_dist(palette.oklab[a as usize], palette.oklab[b as usize])
+}
+
+/// Thin strokes (outlines, glows, strings) are mostly anti-aliased edge pixels, so the plain
+/// cluster mean drifts toward the colours around them (a magenta outline turns dull plum).
+/// For labels that live mostly in thin strokes, take the ink from the stroke centre instead:
+/// the pixels that differ most from the neighbouring inks.
+pub fn refine_stroke_colours(img: &RasterImage, lm: &LabelMap, palette: &mut Palette) {
+    let w = lm.width;
+    let h = lm.height;
+    let k = palette.colors.len();
+    let mut samples: Vec<Vec<(f32, Rgba8)>> = vec![Vec::new(); k];
+    let mut interior = vec![0usize; k];
+    let mut total = vec![0usize; k];
+    for y in 1..h.saturating_sub(1) {
+        for x in 1..w.saturating_sub(1) {
+            let i = y * w + x;
+            let l = lm.labels[i];
+            if l == TRANSPARENT_LABEL {
+                continue;
+            }
+            total[l as usize] += 1;
+            let mut others: [u16; 8] = [u16::MAX; 8];
+            let mut no = 0usize;
+            for dy in 0..3 {
+                for dx in 0..3 {
+                    let nl = lm.labels[(y + dy - 1) * w + x + dx - 1];
+                    if nl != l && nl != TRANSPARENT_LABEL && !others[..no].contains(&nl) && no < 8 {
+                        others[no] = nl;
+                        no += 1;
+                    }
+                }
+            }
+            if no == 0 {
+                interior[l as usize] += 1;
+                continue;
+            }
+            let raw = pixel_rgba(img, x, y);
+            if raw.a < 250 {
+                continue;
+            }
+            let lab = srgb_to_oklab(raw);
+            let d = others[..no]
+                .iter()
+                .map(|&o| crate::palette::perceptual_dist(lab, palette.oklab[o as usize]))
+                .fold(f32::MAX, f32::min);
+            samples[l as usize].push((d, raw));
+        }
+    }
+    for l in 0..k {
+        if total[l] < 30 || interior[l] * 10 > total[l] * 4 || Some(l) == palette.background_idx {
+            continue;
+        }
+        let s = &mut samples[l];
+        if s.len() < 20 {
+            continue;
+        }
+        s.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        let take = (s.len() * 18 / 100).max(8);
+        let (mut r, mut g, mut b) = (0u64, 0u64, 0u64);
+        for &(_, c) in &s[..take] {
+            r += c.r as u64;
+            g += c.g as u64;
+            b += c.b as u64;
+        }
+        let t = take as u64;
+        let c = Rgba8::rgb((r / t) as u8, (g / t) as u8, (b / t) as u8);
+        let o = palette.oklab[l];
+        let nl = srgb_to_oklab(c);
+        // Only sharpen the same ink: same hue, at least as saturated, modest shift. Anything
+        // else (a highlight drifting to grey, white drifting pink) keeps its cluster colour.
+        let co = (o.a * o.a + o.b * o.b).sqrt();
+        let cn = (nl.a * nl.a + nl.b * nl.b).sqrt();
+        let hue_ok = co < 0.03 && cn < 0.03 && nl.l < o.l && o.l < 0.5
+            || (co >= 0.03 && cn >= co && (o.a * nl.a + o.b * nl.b) / (co * cn) > 0.94);
+        if !hue_ok || crate::palette::perceptual_dist(o, nl) > 0.16 {
+            continue;
+        }
+        palette.colors[l] = c;
+        palette.oklab[l] = nl;
+    }
+}
+
+/// Content-aware cleanup of the label map. Flat areas end up split into small islands of
+/// near-identical shades (compression blotches, film grain, gradient dithering) which read as
+/// stains and "watercolour" mottling. Small, low-contrast islands are absorbed into their most
+/// similar neighbour; small islands that contrast strongly with everything around them (pupils,
+/// highlights, dots, rivets) are real detail and stay.
+fn merge_minor_regions(labels: &mut [u16], flat_rgb: &[Rgba8], w: usize, h: usize, palette: &Palette) {
+    let n = w * h;
+    let mut comp = vec![u32::MAX; n];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    for _pass in 0..3 {
+        comp.fill(u32::MAX);
+        let mut areas: Vec<u32> = Vec::new();
+        let mut interior: Vec<u32> = Vec::new();
+        let mut comp_label: Vec<u16> = Vec::new();
+        for start in 0..n {
+            if comp[start] != u32::MAX || labels[start] == TRANSPARENT_LABEL {
+                continue;
+            }
+            let id = areas.len() as u32;
+            let lab = labels[start];
+            let (mut area, mut inner) = (0u32, 0u32);
+            comp[start] = id;
+            queue.push_back(start);
+            while let Some(pos) = queue.pop_front() {
+                area += 1;
+                let x = pos % w;
+                let y = pos / w;
+                let mut all_same = true;
+                for nopt in [
+                    (x > 0).then(|| pos - 1),
+                    (x + 1 < w).then(|| pos + 1),
+                    (y > 0).then(|| pos - w),
+                    (y + 1 < h).then(|| pos + w),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if labels[nopt] == lab {
+                        if comp[nopt] == u32::MAX {
+                            comp[nopt] = id;
+                            queue.push_back(nopt);
+                        }
+                    } else {
+                        all_same = false;
+                    }
+                }
+                if all_same {
+                    inner += 1;
+                }
+            }
+            areas.push(area);
+            interior.push(inner);
+            comp_label.push(lab);
+        }
+        // "Deep" pixels: the whole 7x7 window carries the same label. Components with almost no
+        // deep pixels are bands at most ~6px wide (soft glows, gradient transitions).
+        let mut hrun = vec![false; n];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                if x < 3 || x + 3 >= w {
+                    continue;
+                }
+                let l = labels[i];
+                hrun[i] = (1..=3).all(|d| labels[i - d] == l && labels[i + d] == l);
+            }
+        }
+        let mut deep_cnt = vec![0u32; areas.len()];
+        for y in 3..h.saturating_sub(3) {
+            for x in 0..w {
+                let i = y * w + x;
+                if !hrun[i] || comp[i] == u32::MAX {
+                    continue;
+                }
+                let l = labels[i];
+                if (1..=3).all(|d| hrun[i - d * w] && hrun[i + d * w] && labels[i - d * w] == l && labels[i + d * w] == l) {
+                    deep_cnt[comp[i] as usize] += 1;
+                }
+            }
+        }
+        let band = |c: usize| deep_cnt[c] * 12 < areas[c];
+        // Border lengths between components (only for small ones, which are the candidates).
+        let small_max = 3000u32;
+        let mut borders: std::collections::HashMap<(u32, u32), u32> = std::collections::HashMap::new();
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let ci = comp[i];
+                if ci == u32::MAX {
+                    continue;
+                }
+                for j in [(x + 1 < w).then(|| i + 1), (y + 1 < h).then(|| i + w)].into_iter().flatten() {
+                    let cj = comp[j];
+                    if cj == u32::MAX || cj == ci {
+                        continue;
+                    }
+                    let cand = |c: u32| areas[c as usize] <= small_max || band(c as usize);
+                    if cand(ci) {
+                        *borders.entry((ci, cj)).or_default() += 1;
+                    }
+                    if cand(cj) {
+                        *borders.entry((cj, ci)).or_default() += 1;
+                    }
+                }
+            }
+        }
+        let mut nbrs: Vec<Vec<(u32, u32)>> = vec![Vec::new(); areas.len()];
+        for (&(a, b), &len) in &borders {
+            nbrs[a as usize].push((b, len));
+        }
+        let mut target: Vec<Option<u16>> = vec![None; areas.len()];
+        let mut dissolve: Vec<(u32, u16, u16)> = Vec::new();
+        let mut changed = false;
+        for c in 0..areas.len() {
+            let area = areas[c];
+            let thin = interior[c] * 5 < area;
+            let is_band = band(c);
+            if (area > small_max && !is_band) || nbrs[c].is_empty() {
+                continue;
+            }
+            let lab = comp_label[c];
+            let mut best: Option<(u16, f32, u32)> = None;
+            let mut min_d = f32::MAX;
+            for &(nb, len) in &nbrs[c] {
+                let nl = comp_label[nb as usize];
+                let d = merge_dist(palette, lab, nl);
+                min_d = min_d.min(d);
+                let better = match best {
+                    None => true,
+                    Some((_, bd, bl)) => d < bd - 0.01 || (d <= bd + 0.01 && len > bl),
+                };
+                if better {
+                    best = Some((nl, d, len));
+                }
+            }
+            let Some((nl, d, _)) = best else { continue };
+            // Thin ribbon whose ink is just a mix of the two inks on either side: an
+            // anti-aliasing / JPEG fringe (jagged lettering, dull halo along strokes). Dissolve
+            // it pixel by pixel into the two sides.
+            if (thin || is_band) && nbrs[c].len() >= 2 {
+                let mut bl: Vec<(u16, u32)> = Vec::new();
+                for &(nb, len) in &nbrs[c] {
+                    let l = comp_label[nb as usize];
+                    match bl.iter_mut().find(|e| e.0 == l) {
+                        Some(e) => e.1 += len,
+                        None => bl.push((l, len)),
+                    }
+                }
+                bl.sort_by(|a, b| b.1.cmp(&a.1));
+                let total: u32 = bl.iter().map(|e| e.1).sum();
+                // A fringe separates two different inks (border split between them); a line
+                // drawn on one background (guitar string, crease) has nearly all its border on
+                // that background and must stay.
+                if bl.len() >= 2 && (bl[0].1 + bl[1].1) * 10 >= total * 7 && bl[1].1 * 4 >= total {
+                    let ca = palette.colors[bl[0].0 as usize];
+                    let cb = palette.colors[bl[1].0 as usize];
+                    let ct = palette.colors[lab as usize];
+                    let lin_t = solve_srgb_coverage(ct, ca, cb);
+                    let t = gamma_blend_t(ct, ca, cb).or_else(|| {
+                        ((0.06..=0.94).contains(&lin_t)
+                            && srgb_dist_sq(ct, srgb_linear_blend(ca, cb, lin_t)) <= 28 * 28 * 3)
+                            .then_some(lin_t)
+                    });
+                    // Wide bands are only halos when they sit near one side of the transition;
+                    // a band halfway between (a coloured outline) is a stroke of its own.
+                    let near_side = merge_dist(palette, lab, bl[0].0).min(merge_dist(palette, lab, bl[1].0));
+                    // Wide bands must hug both sides (a halo runs along the edge between them);
+                    // a shading patch leaning on one outline is artwork.
+                    let hugs_both = bl[1].1 * 3 >= total;
+                    let ok = t.is_some() && (thin || (near_side < 0.12 && hugs_both));
+                    if ok {
+                        dissolve.push((c as u32, bl[0].0, bl[1].0));
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            // Thin stroke of a pure ink seen at partial coverage over its background (a 1px
+            // yellow line read as dull olive): give it back its real ink.
+            let chroma = {
+                let o = palette.oklab[lab as usize];
+                (o.a * o.a + o.b * o.b).sqrt()
+            };
+            let crumb = area < 20 && interior[c] * 6 < area;
+            if thin && area <= 1500 && chroma > 0.06 && !crumb && area <= small_max {
+                let mut bl: Vec<(u16, u32)> = Vec::new();
+                for &(nb, len) in &nbrs[c] {
+                    let l = comp_label[nb as usize];
+                    match bl.iter_mut().find(|e| e.0 == l) {
+                        Some(e) => e.1 += len,
+                        None => bl.push((l, len)),
+                    }
+                }
+                bl.sort_by(|a, b| b.1.cmp(&a.1));
+                let bg = bl[0].0;
+                let cbg = palette.colors[bg as usize];
+                let ct = palette.colors[lab as usize];
+                let mut ink: Option<(u16, f32)> = None;
+                for (pi, &cp) in palette.colors.iter().enumerate() {
+                    let pi = pi as u16;
+                    if pi == bg || pi == lab {
+                        continue;
+                    }
+                    let op = palette.oklab[pi as usize];
+                    let cp_chroma = (op.a * op.a + op.b * op.b).sqrt();
+                    if cp_chroma < chroma + 0.03 {
+                        continue; // recovering an ink must make the stroke more vivid
+                    }
+                    let ot = palette.oklab[lab as usize];
+                    if (ot.a * op.a + ot.b * op.b) / (chroma * cp_chroma) < 0.95 {
+                        continue; // ...of the same hue
+                    }
+                    if let Some(t) = gamma_blend_t_tol(ct, cp, cbg, 45.0) {
+                        if t >= 0.4 && merge_dist(palette, pi, bg) > merge_dist(palette, lab, bg) + 0.1 {
+                            if ink.map_or(true, |(_, bt)| t > bt) {
+                                ink = Some((pi, t));
+                            }
+                        }
+                    }
+                }
+                if let Some((pi, _)) = ink {
+                    target[c] = Some(pi);
+                    changed = true;
+                    continue;
+                }
+            }
+            if area > 400 {
+                continue;
+            }
+            let mut tol = if area < 12 {
+                0.16
+            } else if area < 40 {
+                0.11
+            } else if area < 120 {
+                0.08
+            } else {
+                0.055
+            };
+            if thin {
+                tol += 0.04;
+            }
+            // Small, coreless crumbs (ringing / grain beside strong edges): only a genuinely
+            // bright-on-dark or dark-on-bright dot survives.
+            if area < 20 && interior[c] * 6 < area {
+                if min_d > 0.6 {
+                    continue;
+                }
+                target[c] = Some(nl);
+                changed = true;
+                continue;
+            }
+            // Strong contrast to every neighbour: deliberate detail, keep it (tiny specks need
+            // more contrast: grey JPEG ringing beside dark ink is not a highlight).
+            if area >= 3 && min_d > if area < 12 { 0.45 } else { 0.3 } {
+                continue;
+            }
+            if d <= tol {
+                target[c] = Some(nl);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+        let mut dis_map: std::collections::HashMap<u32, (u16, u16)> = std::collections::HashMap::new();
+        for (c, a, b) in dissolve {
+            dis_map.insert(c, (a, b));
+        }
+        for i in 0..n {
+            let c = comp[i];
+            if c != u32::MAX {
+                if let Some(nl) = target[c as usize] {
+                    labels[i] = nl;
+                } else if let Some(&(a, b)) = dis_map.get(&c) {
+                    let ca = palette.colors[a as usize];
+                    let cb = palette.colors[b as usize];
+                    let t = gamma_project(flat_rgb[i], ca, cb);
+                    labels[i] = if t >= 0.5 { a } else { b };
+                }
+            }
+        }
+    }
+}
+
+/// Coverage of `a` when `px` is read as a gamma-space mix of `a` and `b` (0..1).
+fn gamma_project(px: Rgba8, a: Rgba8, b: Rgba8) -> f32 {
+    let v = [b.r as f32 - a.r as f32, b.g as f32 - a.g as f32, b.b as f32 - a.b as f32];
+    let p = [px.r as f32 - a.r as f32, px.g as f32 - a.g as f32, px.b as f32 - a.b as f32];
+    let vv = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if vv < 1.0 {
+        return 1.0;
+    }
+    let s = ((p[0] * v[0] + p[1] * v[1] + p[2] * v[2]) / vv).clamp(0.0, 1.0);
+    1.0 - s
+}
+
+/// `Some(coverage)` when `px` lies (within tolerance) on the gamma-space segment a..b.
+fn gamma_blend_t(px: Rgba8, a: Rgba8, b: Rgba8) -> Option<f32> {
+    gamma_blend_t_tol(px, a, b, 28.0)
+}
+
+fn gamma_blend_t_tol(px: Rgba8, a: Rgba8, b: Rgba8, tol: f32) -> Option<f32> {
+    let t = gamma_project(px, a, b);
+    let s = 1.0 - t;
+    let e = [
+        a.r as f32 + s * (b.r as f32 - a.r as f32) - px.r as f32,
+        a.g as f32 + s * (b.g as f32 - a.g as f32) - px.g as f32,
+        a.b as f32 + s * (b.b as f32 - a.b as f32) - px.b as f32,
+    ];
+    if (0.03..=0.97).contains(&t) && e[0] * e[0] + e[1] * e[1] + e[2] * e[2] <= tol * tol * 3.0 {
+        Some(t)
+    } else {
+        None
     }
 }
 
@@ -459,4 +928,281 @@ fn pair_coverages(
 
     let ok = srgb_dist_sq(p1, b1) <= 45 * 45 * 3 && srgb_dist_sq(p2, b2) <= 45 * 45 * 3;
     (f1 as f64, f2 as f64, ok)
+}
+
+/// Majority (mode) filter for photographic / grainy inputs: smooths ragged, mottled borders
+/// between neighbouring tones of the same surface (skin, cloth) so they read as clean
+/// posterised shapes instead of watercolour stains. Only relabels toward similar tones, so
+/// ink lines, eyes and other high-contrast edges are untouched.
+pub fn smooth_tone_boundaries(lm: &mut LabelMap, palette: &Palette, iterations: usize) {
+    let w = lm.width;
+    let h = lm.height;
+    let k = palette.colors.len();
+    let mut counts = vec![0u16; k];
+    for _ in 0..iterations {
+        let src = lm.labels.clone();
+        let mut changed = 0usize;
+        for y in 2..h.saturating_sub(2) {
+            for x in 2..w.saturating_sub(2) {
+                let i = y * w + x;
+                let cur = src[i];
+                if cur == TRANSPARENT_LABEL {
+                    continue;
+                }
+                // Skip interior pixels quickly.
+                if src[i - 1] == cur && src[i + 1] == cur && src[i - w] == cur && src[i + w] == cur
+                    && src[i - 2] == cur && src[i + 2] == cur && src[i - 2 * w] == cur && src[i + 2 * w] == cur
+                {
+                    continue;
+                }
+                counts.fill(0);
+                let mut trans = false;
+                for dy in 0..5 {
+                    let row = (y + dy - 2) * w;
+                    for dx in 0..5 {
+                        let l = src[row + x + dx - 2];
+                        if l == TRANSPARENT_LABEL {
+                            trans = true;
+                        } else {
+                            counts[l as usize] += 1;
+                        }
+                    }
+                }
+                if trans {
+                    continue;
+                }
+                let (best, bc) = counts
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, &c)| c)
+                    .map(|(i, &c)| (i as u16, c))
+                    .unwrap();
+                if best != cur && bc >= 15 && merge_dist(palette, cur, best) < 0.13 {
+                    lm.labels[i] = best;
+                    changed += 1;
+                }
+            }
+        }
+        if changed == 0 {
+            break;
+        }
+    }
+}
+
+fn is_ink_colour(palette: &Palette, l: u16) -> bool {
+    let o = palette.oklab[l as usize];
+    o.l < 0.34 && (o.a * o.a + o.b * o.b).sqrt() < 0.045
+}
+
+/// Line-art pass. Drawn outlines are one ink, but anti-aliasing and compression split a
+/// stroke into several near-black shades and break it wherever it thins out, which renders
+/// as dashed, multi-coloured, spiky outlines. Here every thin dark stroke is repainted with a
+/// single ink colour and small gaps along a stroke are bridged with pixels that are visibly
+/// darkened by the ink, so outlines come out continuous and uniform.
+fn unify_ink_lines(labels: &mut [u16], flat_rgb: &[Rgba8], w: usize, h: usize, palette: &Palette) {
+    let n = w * h;
+    if w < 5 || h < 5 {
+        return;
+    }
+    // Stroke pixels: dark-ink labelled pixels within 2px of another label.
+    let near_boundary = |labels: &[u16], i: usize| -> bool {
+        let x = i % w;
+        let y = i / w;
+        let l = labels[i];
+        for ny in y.saturating_sub(2)..(y + 3).min(h) {
+            for nx in x.saturating_sub(2)..(x + 3).min(w) {
+                if labels[ny * w + nx] != l {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    // Components of ink-coloured labels, classified thin (stroke) or thick (fill).
+    let mut comp = vec![u32::MAX; n];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut members: Vec<usize> = Vec::new();
+    let mut thin_comps: Vec<Vec<usize>> = Vec::new();
+    let mut stroke_weight = vec![0u64; palette.colors.len()];
+    for start in 0..n {
+        let l = labels[start];
+        if comp[start] != u32::MAX || l == TRANSPARENT_LABEL || !is_ink_colour(palette, l) {
+            continue;
+        }
+        members.clear();
+        comp[start] = 0;
+        queue.push_back(start);
+        while let Some(pos) = queue.pop_front() {
+            members.push(pos);
+            let x = pos % w;
+            let y = pos / w;
+            for nopt in [
+                (x > 0).then(|| pos - 1),
+                (x + 1 < w).then(|| pos + 1),
+                (y > 0).then(|| pos - w),
+                (y + 1 < h).then(|| pos + w),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if comp[nopt] == u32::MAX && labels[nopt] == l {
+                    comp[nopt] = 0;
+                    queue.push_back(nopt);
+                }
+            }
+        }
+        let edge = members.iter().filter(|&&i| near_boundary(labels, i)).count();
+        if edge * 4 >= members.len() * 3 {
+            stroke_weight[l as usize] += members.len() as u64;
+            thin_comps.push(members.clone());
+        }
+    }
+    let Some(ink) = (0..palette.colors.len()).max_by_key(|&i| stroke_weight[i]) else { return };
+    if stroke_weight[ink] == 0 {
+        return;
+    }
+    let ink = ink as u16;
+    for c in &thin_comps {
+        // Only strokes whose shade is visually the same ink (photos keep their dark greys).
+        if crate::palette::perceptual_dist(palette.oklab[labels[c[0]] as usize], palette.oklab[ink as usize]) > 0.12 {
+            continue;
+        }
+        for &i in c {
+            labels[i] = ink;
+        }
+    }
+
+    // Bridge gaps along strokes: a pixel flanked by ink on opposite sides that is itself
+    // darkened toward the ink becomes ink.
+    let ci = palette.colors[ink as usize];
+    let offs: [(isize, isize); 6] = [(1, 0), (0, 1), (1, 1), (1, -1), (2, 0), (0, 2)];
+    for _ in 0..2 {
+        let src = labels.to_vec();
+        for y in 2..h - 2 {
+            for x in 2..w - 2 {
+                let i = y * w + x;
+                let l = src[i];
+                if l == ink || l == TRANSPARENT_LABEL {
+                    continue;
+                }
+                let at = |dx: isize, dy: isize| src[(y as isize + dy) as usize * w + (x as isize + dx) as usize];
+                let flanked = offs.iter().any(|&(dx, dy)| at(dx, dy) == ink && at(-dx, -dy) == ink);
+                if !flanked {
+                    continue;
+                }
+                let cl = palette.colors[l as usize];
+                let cov = gamma_project(flat_rgb[i], ci, cl);
+                if cov >= 0.3 {
+                    labels[i] = ink;
+                }
+            }
+        }
+    }
+}
+
+/// Structure analysis for drawn lines. A dark line (outline, string, crease, hatch) is a
+/// valley in the luminance surface: across the line the intensity curves up strongly, along
+/// it barely at all. The Hessian of a lightly blurred luminance finds those valleys and
+/// their direction even where anti-aliasing or compression made the line too faint to win
+/// its pixels in plain colour clustering. Valley pixels are then given the line's own ink
+/// (the darker label continuing along the valley), so strokes come out unbroken.
+fn bridge_line_ridges(labels: &mut [u16], flat_rgb: &[Rgba8], w: usize, h: usize, palette: &Palette) {
+    if w < 7 || h < 7 {
+        return;
+    }
+    let n = w * h;
+    let mut lum: Vec<f32> = flat_rgb
+        .iter()
+        .map(|c| 0.2126 * c.r as f32 + 0.7152 * c.g as f32 + 0.0722 * c.b as f32)
+        .collect();
+    // Separable [1 4 6 4 1]/16 blur (sigma ~1).
+    let k = [1.0f32, 4.0, 6.0, 4.0, 1.0];
+    let mut tmp = vec![0f32; n];
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = 0.0;
+            for (j, &kv) in k.iter().enumerate() {
+                let xx = (x as isize + j as isize - 2).clamp(0, w as isize - 1) as usize;
+                acc += kv * lum[y * w + xx];
+            }
+            tmp[y * w + x] = acc / 16.0;
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = 0.0;
+            for (j, &kv) in k.iter().enumerate() {
+                let yy = (y as isize + j as isize - 2).clamp(0, h as isize - 1) as usize;
+                acc += kv * tmp[yy * w + x];
+            }
+            lum[y * w + x] = acc / 16.0;
+        }
+    }
+    let src = labels.to_vec();
+    let lab_l = |l: u16| palette.oklab[l as usize].l;
+    for y in 3..h - 3 {
+        for x in 3..w - 3 {
+            let i = y * w + x;
+            let cur = src[i];
+            if cur == TRANSPARENT_LABEL {
+                continue;
+            }
+            let ixx = lum[i - 1] - 2.0 * lum[i] + lum[i + 1];
+            let iyy = lum[i - w] - 2.0 * lum[i] + lum[i + w];
+            let ixy = 0.25 * (lum[i + w + 1] - lum[i + w - 1] - lum[i - w + 1] + lum[i - w - 1]);
+            let tr = 0.5 * (ixx + iyy);
+            let disc = (0.25 * (ixx - iyy) * (ixx - iyy) + ixy * ixy).sqrt();
+            let lmax = tr + disc;
+            let lmin = tr - disc;
+            // Dark valley: strong positive curvature across, weak along.
+            if lmax < 7.0 || lmin.abs() > 0.5 * lmax {
+                continue;
+            }
+            // Direction along the valley = eigenvector of lmin.
+            let (mut dx, mut dy) = if ixy.abs() > 1e-4 {
+                (lmin - iyy, ixy)
+            } else if ixx < iyy {
+                (1.0, 0.0)
+            } else {
+                (0.0, 1.0)
+            };
+            let norm = (dx * dx + dy * dy).sqrt().max(1e-6);
+            dx /= norm;
+            dy /= norm;
+            // Find the darkest label present ahead and behind along the valley (2..3 px).
+            let sample = |t: f32| -> u16 {
+                let sx = (x as f32 + dx * t).round() as isize;
+                let sy = (y as f32 + dy * t).round() as isize;
+                src[sy.clamp(0, h as isize - 1) as usize * w + sx.clamp(0, w as isize - 1) as usize]
+            };
+            let mut ahead: Option<u16> = None;
+            let mut behind: Option<u16> = None;
+            for t in [1.5f32, 2.5, 3.0] {
+                let a = sample(t);
+                let b = sample(-t);
+                if a != TRANSPARENT_LABEL && lab_l(a) + 0.04 < lab_l(cur) {
+                    ahead = Some(ahead.map_or(a, |p| if lab_l(a) < lab_l(p) { a } else { p }));
+                }
+                if b != TRANSPARENT_LABEL && lab_l(b) + 0.04 < lab_l(cur) {
+                    behind = Some(behind.map_or(b, |p| if lab_l(b) < lab_l(p) { b } else { p }));
+                }
+            }
+            let line = match (ahead, behind) {
+                (Some(a), Some(b)) if a == b => a,
+                (Some(a), Some(b)) => {
+                    if merge_dist(palette, a, b) < 0.1 {
+                        if lab_l(a) < lab_l(b) { a } else { b }
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+            // The pixel must actually be darkened toward that ink.
+            let cov = gamma_project(flat_rgb[i], palette.colors[line as usize], palette.colors[cur as usize]);
+            if cov >= 0.25 {
+                labels[i] = line;
+            }
+        }
+    }
 }

@@ -536,6 +536,45 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
         final_colors.push(candidates[0].1);
         final_labs.push(candidates[0].2);
     }
+    if cfg.profile != "pixel" {
+        let cap = cfg.max_colors.map(|m| m.clamp(2, 64)).unwrap_or(40);
+        augment_palette(&flat_rgb, &is_transparent, w, h, &mut final_colors, &mut final_labs, cap);
+        // Perceptual dedupe: two entries a viewer cannot tell apart (typically two near-blacks)
+        // only create a bumpy border inside what is one flat area.
+        // Visit colours by how many pixels they would win, so the dominant shade survives.
+        let mut usage = vec![0u32; final_labs.len()];
+        for (idx, c) in flat_rgb.iter().enumerate().step_by(3) {
+            if is_transparent[idx] {
+                continue;
+            }
+            let lab = srgb_to_oklab(*c);
+            let mut best = (f32::MAX, 0usize);
+            for (ci, &cl) in final_labs.iter().enumerate() {
+                let d = oklab_distance(lab, cl);
+                if d < best.0 {
+                    best = (d, ci);
+                }
+            }
+            usage[best.1] += 1;
+        }
+        let mut order: Vec<usize> = (0..final_labs.len()).collect();
+        order.sort_by(|&a, &b| usage[b].cmp(&usage[a]));
+        let mut keep_c: Vec<Rgba8> = Vec::new();
+        let mut keep_l: Vec<Oklab> = Vec::new();
+        for (c, l) in order.iter().map(|&i| (&final_colors[i], &final_labs[i])) {
+            // Near-blacks only: light flat designs use tiny steps (#f4f4f4 on #fff) on purpose.
+            let same = |k: Oklab| {
+                let thr = if k.l + l.l < 0.5 { 0.055 } else { 0.035 };
+                perceptual_dist(k, *l) < thr && k.l + l.l <= 0.7
+            };
+            if !keep_l.iter().any(|&k| same(k)) {
+                keep_c.push(*c);
+                keep_l.push(*l);
+            }
+        }
+        final_colors = keep_c;
+        final_labs = keep_l;
+    }
 
     let background_idx =
         detect_background(&flat_rgb, &is_transparent, w, h, &final_labs, &mut has_transparency);
@@ -547,6 +586,221 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
         has_transparency,
         interior_ratio,
         exact: false,
+    }
+}
+
+/// Oklab distance tuned for flat artwork: hue/chroma shifts count double on mid and light
+/// tones (a grey outline repainted beige is glaring), but fade out on near-blacks, where a
+/// slight tint between two inks is invisible.
+pub fn perceptual_dist(x: Oklab, y: Oklab) -> f32 {
+    // Oklab's cube root stretches the deepest shadows: #000 vs #0c0c0c is 0.14 apart yet
+    // indistinguishable on screen. Compress lightness steps among near-blacks.
+    let lavg = 0.5 * (x.l + y.l);
+    let dl = (x.l - y.l) * (lavg / 0.3).clamp(0.35, 1.0);
+    let da = x.a - y.a;
+    let db = x.b - y.b;
+    let lm = 0.5 * (x.l + y.l);
+    let k = 4.0 * ((lm / 0.45) * (lm / 0.45)).clamp(0.15, 1.0);
+    (dl * dl + k * (da * da + db * db)).sqrt()
+}
+
+/// Residual-driven palette completion. Clustering only trusts perfectly flat pixels and drops
+/// small clusters, so smooth shading (mid-tones of a face), thin coloured glows and small
+/// highlights end up painted with a wrong neighbouring ink. Any sizeable group of pixels that
+/// is neither close to a palette colour nor explainable as an anti-aliased blend of two palette
+/// colours gets its own colour.
+fn augment_palette(
+    flat_rgb: &[Rgba8],
+    is_transparent: &[bool],
+    w: usize,
+    h: usize,
+    colors: &mut Vec<Rgba8>,
+    labs: &mut Vec<Oklab>,
+    cap: usize,
+) {
+    const TAU_FLAT: f32 = 0.06;
+    const TAU_EDGE: f32 = 0.085;
+    // Hue shifts are far more visible than lightness steps (a grey outline repainted beige,
+    // a teal highlight turned grey), so chroma differences count double here.
+    let dist = perceptual_dist;
+    let n = w * h;
+    let pix_lab: Vec<Oklab> = flat_rgb.iter().map(|&c| srgb_to_oklab(c)).collect();
+    let opaque = is_transparent.iter().filter(|t| !**t).count();
+    let min_px = ((opaque as f64 * 0.0003) as usize).max(24);
+
+    // Unexplained candidates: (index, is_flat).
+    let mut pending: Vec<(usize, bool)> = Vec::new();
+    for idx in 0..n {
+        if is_transparent[idx] {
+            continue;
+        }
+        let x = idx % w;
+        let y = idx / w;
+        let l = pix_lab[idx];
+        let mut flat = true;
+        for (nx, ny) in [
+            (x.wrapping_sub(1), y),
+            (x + 1, y),
+            (x, y.wrapping_sub(1)),
+            (x, y + 1),
+        ] {
+            if nx < w && ny < h {
+                let j = ny * w + nx;
+                if !is_transparent[j] && oklab_distance(l, pix_lab[j]) > 0.035 {
+                    flat = false;
+                }
+            }
+        }
+        pending.push((idx, flat));
+    }
+
+    // Nearest palette entry per pixel, updated incrementally as colours are added.
+    let mut nearest: Vec<(u16, f32)> = vec![(u16::MAX, f32::MAX); n];
+    let mut known = 0usize;
+    let explained = |idx: usize, flat: bool, colors: &[Rgba8], nearest: &[(u16, f32)]| -> bool {
+        let best_d = nearest[idx].1;
+        if best_d <= TAU_FLAT {
+            return true;
+        }
+        if flat {
+            return false;
+        }
+        if best_d <= TAU_EDGE {
+            return true;
+        }
+        // An anti-aliased pixel mixes inks that are actually present around it.
+        let x = idx % w;
+        let y = idx / w;
+        let mut cand: [u16; 25] = [u16::MAX; 25];
+        let mut nc = 0usize;
+        for ny in y.saturating_sub(2)..(y + 3).min(h) {
+            for nx in x.saturating_sub(2)..(x + 3).min(w) {
+                let j = ny * w + nx;
+                if is_transparent[j] || nearest[j].1 > TAU_FLAT {
+                    continue;
+                }
+                let l = nearest[j].0;
+                if !cand[..nc].contains(&l) {
+                    cand[nc] = l;
+                    nc += 1;
+                }
+            }
+        }
+        let px = flat_rgb[idx];
+        for i in 0..nc {
+            for j in (i + 1)..nc {
+                let ca = colors[cand[i] as usize];
+                let cb = colors[cand[j] as usize];
+                let t = solve_srgb_coverage(px, ca, cb);
+                let bl = srgb_linear_blend(ca, cb, t);
+                let dr = px.r as i32 - bl.r as i32;
+                let dg = px.g as i32 - bl.g as i32;
+                let db = px.b as i32 - bl.b as i32;
+                if dr * dr + dg * dg + db * db <= 16 * 16 * 3 {
+                    return true;
+                }
+                // Gamma-space blend (resampled / JPEG edges are mixed in sRGB, not linear light).
+                let (ax, ay, az) = (ca.r as f32, ca.g as f32, ca.b as f32);
+                let (vx, vy, vz) = (cb.r as f32 - ax, cb.g as f32 - ay, cb.b as f32 - az);
+                let vv = vx * vx + vy * vy + vz * vz;
+                if vv > 1.0 {
+                    let (px_, py_, pz_) = (px.r as f32 - ax, px.g as f32 - ay, px.b as f32 - az);
+                    let t = ((px_ * vx + py_ * vy + pz_ * vz) / vv).clamp(0.0, 1.0);
+                    let (ex, ey, ez) = (px_ - t * vx, py_ - t * vy, pz_ - t * vz);
+                    if ex * ex + ey * ey + ez * ez <= 16.0 * 16.0 * 3.0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    while colors.len() < cap {
+        for ci in known..labs.len() {
+            let cl = labs[ci];
+            for idx in 0..n {
+                if !is_transparent[idx] {
+                    let d = dist(pix_lab[idx], cl);
+                    if d < nearest[idx].1 {
+                        nearest[idx] = (ci as u16, d);
+                    }
+                }
+            }
+        }
+        known = labs.len();
+        pending.retain(|&(idx, flat)| !explained(idx, flat, colors, &nearest));
+        if pending.len() < (min_px / 6).max(16) {
+            break;
+        }
+        // Mode of the unexplained pixels on a 5-bit RGB histogram (flat pixels weigh more:
+        // they are true fills, edge pixels may still be partial blends).
+        let mut hist = vec![0u32; 1 << 15];
+        let key = |c: Rgba8| ((c.r as usize >> 3) << 10) | ((c.g as usize >> 3) << 5) | (c.b as usize >> 3);
+        for &(idx, flat) in &pending {
+            hist[key(flat_rgb[idx])] += if flat { 3 } else { 1 };
+        }
+        let mut attempts = 0;
+        let mut found: Option<(Rgba8, Oklab)> = None;
+        while attempts < 24 && found.is_none() {
+            attempts += 1;
+            let mode = (0..hist.len()).max_by_key(|&k| hist[k]).unwrap();
+            if hist[mode] == 0 {
+                break;
+            }
+            let mode_c = Rgba8::rgb(
+                (((mode >> 10) & 31) << 3 | 4) as u8,
+                (((mode >> 5) & 31) << 3 | 4) as u8,
+                ((mode & 31) << 3 | 4) as u8,
+            );
+            // Mean-shift the seed twice over the unexplained pixels within TAU_FLAT.
+            let mut seed = srgb_to_oklab(mode_c);
+            let mut members = 0usize;
+            let mut mean = mode_c;
+            for _ in 0..3 {
+                let (mut r, mut g, mut b, mut cnt) = (0u64, 0u64, 0u64, 0u64);
+                for &(idx, _) in &pending {
+                    if dist(pix_lab[idx], seed) <= TAU_FLAT * 0.75 {
+                        let c = flat_rgb[idx];
+                        r += c.r as u64;
+                        g += c.g as u64;
+                        b += c.b as u64;
+                        cnt += 1;
+                    }
+                }
+                if cnt == 0 {
+                    break;
+                }
+                mean = Rgba8::rgb((r / cnt) as u8, (g / cnt) as u8, (b / cnt) as u8);
+                seed = srgb_to_oklab(mean);
+                members = cnt as usize;
+            }
+            // Clearly new colours (indicator lights, buttons, small accessories) qualify with
+            // fewer pixels; near-duplicates of existing inks need a real area.
+            let novelty = labs.iter().map(|&l| dist(l, seed)).fold(f32::MAX, f32::min);
+            let need = if novelty > 0.2 { (min_px / 6).max(16) } else if novelty > 0.15 { (min_px / 3).max(24) } else { min_px };
+            if members < need {
+                // Too small a group: suppress this histogram neighbourhood and try the next mode.
+                for k in 0..hist.len() {
+                    if hist[k] > 0 {
+                        let c = Rgba8::rgb(
+                            (((k >> 10) & 31) << 3 | 4) as u8,
+                            (((k >> 5) & 31) << 3 | 4) as u8,
+                            ((k & 31) << 3 | 4) as u8,
+                        );
+                        if dist(srgb_to_oklab(c), seed) <= TAU_FLAT * 1.2 {
+                            hist[k] = 0;
+                        }
+                    }
+                }
+                hist[mode] = 0;
+                continue;
+            }
+            found = Some((mean, seed));
+        }
+        let Some((mean, seed)) = found else { break };
+        colors.push(mean);
+        labs.push(seed);
     }
 }
 

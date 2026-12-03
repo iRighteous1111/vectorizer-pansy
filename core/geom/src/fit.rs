@@ -525,6 +525,72 @@ fn corner_is_round_bend(pts: &[Point], c: usize, is_closed: bool, room_back: f64
     rb.max(rf) > 11.0 && rb.min(rf) > 5.0
 }
 
+/// Model selection between "two straight legs meeting at a corner" and "one circular arc".
+/// A circle that explains the neighbourhood much better than two lines means the candidate is
+/// a tight smooth bend (nostril, rounded hair lock, small dot) and must not become a kink.
+/// Scale-free, so it also works on tiny shapes where leg-rotation tests have no room.
+fn corner_is_arc(pts: &[Point], c: usize, is_closed: bool, room_back: f64, room_fwd: f64) -> bool {
+    let rb = (room_back * 0.8).min(6.0);
+    let rf = (room_fwd * 0.8).min(6.0);
+    if rb < 2.0 || rf < 2.0 {
+        return false;
+    }
+    let wb = arc_walk(pts, c, -1, rb, is_closed);
+    let wf = arc_walk(pts, c, 1, rf, is_closed);
+    if wb.len() < 3 || wf.len() < 3 {
+        return false;
+    }
+    let mut back: Vec<Point> = wb.iter().map(|(i, _)| pts[*i]).collect();
+    back.push(pts[c]);
+    let mut fwd: Vec<Point> = vec![pts[c]];
+    fwd.extend(wf.iter().map(|(i, _)| pts[*i]));
+    let all: Vec<Point> = back.iter().chain(fwd.iter().skip(1)).copied().collect();
+
+    // Kasa algebraic circle fit (centred for conditioning).
+    let m = all.len() as f64;
+    let (mx, my) = (all.iter().map(|p| p.x).sum::<f64>() / m, all.iter().map(|p| p.y).sum::<f64>() / m);
+    let (mut suu, mut svv, mut suv, mut suuu, mut svvv, mut suvv, mut svuu) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for p in &all {
+        let (u, v) = (p.x - mx, p.y - my);
+        suu += u * u;
+        svv += v * v;
+        suv += u * v;
+        suuu += u * u * u;
+        svvv += v * v * v;
+        suvv += u * v * v;
+        svuu += v * u * u;
+    }
+    let det = suu * svv - suv * suv;
+    if det.abs() < 1e-9 {
+        return false; // collinear: a straight run, not a bend
+    }
+    let bu = 0.5 * (suuu + suvv);
+    let bv = 0.5 * (svvv + svuu);
+    let uc = (bu * svv - bv * suv) / det;
+    let vc = (suu * bv - suv * bu) / det;
+    let r = (uc * uc + vc * vc + (suu + svv) / m).sqrt();
+    let circ_ss: f64 = all
+        .iter()
+        .map(|p| {
+            let d = ((p.x - mx - uc).powi(2) + (p.y - my - vc).powi(2)).sqrt() - r;
+            d * d
+        })
+        .sum();
+    let circ_rms = (circ_ss / m).sqrt();
+
+    let line_ss = |ps: &[Point]| -> f64 {
+        let Some((ctr, dir)) = fit_leg(ps) else { return 0.0 };
+        ps.iter()
+            .map(|p| {
+                let d = (p.x - ctr.x) * dir.y - (p.y - ctr.y) * dir.x;
+                d * d
+            })
+            .sum()
+    };
+    let lines_rms = ((line_ss(&back) + line_ss(&fwd)) / (back.len() + fwd.len()) as f64).sqrt();
+    circ_rms < 0.8 * lines_rms && lines_rms > 0.08
+}
+
 /// Reconstructs a crisp corner from its two flanking legs: each leg is fitted by least squares
 /// beyond the AA fillet, the apex is their intersection, and fillet samples are discarded so
 /// the Bézier fit never sees the rounded blob.
@@ -1344,7 +1410,11 @@ pub fn fit_graph_edge(
             // Legs converging to a nearby apex at a sharp angle is a spike tip, even if the legs
             // themselves curve (claws, horns, flame tips) - never round those off.
             let is_spike = interior.map_or(false, |a| a < 70.0);
-            if weak_unconfirmed || (!is_spike && corner_is_round_bend(pts, c, edge.is_closed, rb, rf)) {
+            if weak_unconfirmed
+                || (!is_spike
+                    && (corner_is_round_bend(pts, c, edge.is_closed, rb, rf)
+                        || corner_is_arc(pts, c, edge.is_closed, rb, rf)))
+            {
                 corners.remove(k);
                 fillets.remove(k);
             } else {

@@ -4,12 +4,13 @@ pub mod optimize;
 pub mod palette;
 pub mod primitives;
 pub mod segment;
+pub mod smooth;
 
 use fit::{fit_graph_edge, FittedEdge};
 use graph::{build_vector_graph, RegionLoop, OUTSIDE_LABEL};
 use ir::{
     EngineConfig, EngineError, FillRule, FillStyle, PathSegment, Primitive, ProgressFn,
-    RasterImage, Rgba8, Shape, StructureHints, VectorDocument, VectorizerEngine,
+    RasterImage, Rgba8, Shape, StrokeStyle, StructureHints, VectorDocument, VectorizerEngine,
 };
 use optimize::{optimize_fitted_edges, refine_primitive};
 use palette::extract_palette;
@@ -40,73 +41,6 @@ fn assemble_loop_segments(
     out.push(PathSegment::Close);
 }
 
-/// Emits the boundary of the union of several graph faces as closed path loops. Edges shared
-/// by two faces of the set appear once in each direction and cancel; what remains is chained
-/// end-to-start into loops (fill with even-odd).
-fn assemble_union_segments(
-    loops: &[&RegionLoop],
-    fitted_edges: &[FittedEdge],
-    out: &mut Vec<PathSegment>,
-) -> bool {
-    use std::collections::HashMap;
-    let mut count: HashMap<usize, (u32, u32)> = HashMap::new();
-    for l in loops {
-        for se in &l.edges {
-            let c = count.entry(se.edge_id).or_default();
-            if se.forward {
-                c.0 += 1;
-            } else {
-                c.1 += 1;
-            }
-        }
-    }
-    let mut pieces: Vec<FittedEdge> = Vec::new();
-    for l in loops {
-        for se in &l.edges {
-            let c = count[&se.edge_id];
-            if c.0 > 0 && c.1 > 0 {
-                continue; // interior edge of the union
-            }
-            let e = &fitted_edges[se.edge_id];
-            pieces.push(if se.forward { e.clone() } else { e.reversed() });
-        }
-    }
-    if pieces.is_empty() {
-        return false;
-    }
-    let key = |p: ir::Point| ((p.x * 1e4).round() as i64, (p.y * 1e4).round() as i64);
-    let mut by_start: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
-    for (i, pc) in pieces.iter().enumerate() {
-        by_start.entry(key(pc.start)).or_default().push(i);
-    }
-    let mut used = vec![false; pieces.len()];
-    for first in 0..pieces.len() {
-        if used[first] {
-            continue;
-        }
-        let loop_start = key(pieces[first].start);
-        let mut cur = first;
-        let mut emit_move = true;
-        loop {
-            used[cur] = true;
-            pieces[cur].append_to_path(out, emit_move);
-            emit_move = false;
-            let end = key(pieces[cur].end_point());
-            if end == loop_start {
-                break;
-            }
-            let next = by_start
-                .get(&end)
-                .and_then(|c| c.iter().copied().find(|&i| !used[i]));
-            match next {
-                Some(n) => cur = n,
-                None => break,
-            }
-        }
-        out.push(PathSegment::Close);
-    }
-    true
-}
 
 impl VectorGraphEngine {
     pub fn vectorize_with_hints(
@@ -135,10 +69,23 @@ impl VectorGraphEngine {
         };
 
         let is_pixel_mode = config.profile == "pixel";
+        let denoised = if is_pixel_mode || image.exact_palette_size(64).is_some() {
+            None
+        } else {
+            smooth::denoise_for_vectorization(image)
+        };
+        let image: &RasterImage = denoised.as_ref().unwrap_or(image);
         report("Extracting palette & removing fringes", 60);
         let palette = extract_palette(image, config);
         report("Segmenting regions & anti-halo pass", 70);
-        let label_map = segment_image(image, &palette, config);
+        let mut palette = palette;
+        let mut label_map = segment_image(image, &palette, config);
+        if denoised.is_some() && !palette.exact {
+            segment::smooth_tone_boundaries(&mut label_map, &palette, 3);
+        }
+        if !is_pixel_mode && !palette.exact {
+            segment::refine_stroke_colours(image, &label_map, &mut palette);
+        }
         report("Building shared-edge Vector Graph", 78);
         let vg = build_vector_graph(image, &label_map, &palette, config);
 
@@ -233,34 +180,10 @@ impl VectorGraphEngine {
 
             // General case (shared edges with neighbors or shapes with holes):
             // assemble strictly from canonical FittedEdge + reversed() for zero-gap seams.
-            let mut later: Vec<usize> = Vec::new();
-            if !is_pixel_mode {
-                for se in &region.outer.edges {
-                    for &ri in &edge_regions[se.edge_id] {
-                        if ri > r_idx && !later.contains(&ri) {
-                            later.push(ri);
-                        }
-                    }
-                }
-            }
-
             let mut segments = Vec::new();
-            let mut stacked = false;
-            if !later.is_empty() {
-                let mut loops: Vec<&RegionLoop> = vec![&region.outer];
-                loops.extend(region.holes.iter());
-                for &ri in &later {
-                    loops.push(&vg.regions[ri].outer);
-                    loops.extend(vg.regions[ri].holes.iter());
-                }
-                stacked = assemble_union_segments(&loops, &fitted_edges, &mut segments);
-            }
-            if !stacked {
-                segments.clear();
-                assemble_loop_segments(&region.outer, &fitted_edges, &mut segments);
-                for hole in &region.holes {
-                    assemble_loop_segments(hole, &fitted_edges, &mut segments);
-                }
+            assemble_loop_segments(&region.outer, &fitted_edges, &mut segments);
+            for hole in &region.holes {
+                assemble_loop_segments(hole, &fitted_edges, &mut segments);
             }
 
             if !segments.is_empty() {
@@ -268,13 +191,38 @@ impl VectorGraphEngine {
                     id: Some(format!("vg_{r_idx}")),
                     primitive: Primitive::Path { segments },
                     fill: Some(FillStyle::Solid(fg_color)),
-                    fill_rule: if region.holes.is_empty() && !stacked {
+                    fill_rule: if region.holes.is_empty() {
                         FillRule::NonZero
                     } else {
                         FillRule::EvenOdd
                     },
                     stroke: None,
                 });
+            }
+
+            // Seam underlay: along every edge this region shares with a region painted after
+            // it, lay a thin stroke of this region's colour. The later region covers half of
+            // it, so its anti-aliased edge blends with the true neighbour colour instead of the
+            // background (no hairline seams). Edges toward the background or earlier regions
+            // get nothing, so no colour ever leaks out as a dark rim.
+            if !is_pixel_mode {
+                let mut seam = Vec::new();
+                for l in std::iter::once(&region.outer).chain(region.holes.iter()) {
+                    for se in &l.edges {
+                        if edge_regions[se.edge_id].iter().any(|&ri| ri > r_idx) {
+                            fitted_edges[se.edge_id].append_to_path(&mut seam, true);
+                        }
+                    }
+                }
+                if !seam.is_empty() {
+                    doc.shapes.push(Shape {
+                        id: Some(format!("vg_{r_idx}_seam")),
+                        primitive: Primitive::Path { segments: seam },
+                        fill: None,
+                        fill_rule: FillRule::NonZero,
+                        stroke: Some(StrokeStyle { color: fg_color, width: 0.9 }),
+                    });
+                }
             }
         }
 
