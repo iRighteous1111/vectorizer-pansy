@@ -2,6 +2,7 @@ pub mod contour;
 pub mod fit;
 pub mod flat;
 pub mod graph;
+pub mod near;
 pub mod optimize;
 pub mod palette;
 pub mod primitives;

@@ -8,6 +8,7 @@
 
 use crate::contour::{contour_noise, fit_closed, fit_open_dirs, resample, ContourFit, CornerMark, FitOptions};
 use crate::fit::{FittedEdge, FittedSegment};
+use crate::near::SegmentGrid;
 use crate::primitives::fit_whole_primitive;
 use ir::{Point, Primitive};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -34,7 +35,7 @@ pub struct Solved {
 
 /// Runs `f` for `0..n` on all cores, keeping the order of the results.
 pub fn parallel<T: Send, F: Fn(usize) -> T + Sync>(n: usize, f: F) -> Vec<T> {
-    let threads = std::thread::available_parallelism().map_or(4, |c| c.get()).min(12).min(n.max(1));
+    let threads = std::thread::available_parallelism().map_or(4, |c| c.get()).min(n.max(1));
     let next = AtomicUsize::new(0);
     let settings = crate::style::settings();
     let mut parts: Vec<Vec<(usize, T)>> = std::thread::scope(|s| {
@@ -86,6 +87,7 @@ impl Motion {
 struct Shape {
     /// Closed polyline (first point repeated).
     s: Vec<Point>,
+    grid: SegmentGrid,
     c: Point,
     area: f64,
     per: f64,
@@ -115,27 +117,31 @@ fn describe(pts: &[Point], unit: f64) -> Shape {
     } else {
         o
     };
-    Shape { s, c, area: 0.5 * a.abs(), per, w: x1 - x0, h: y1 - y0 }
+    let grid = SegmentGrid::new(&s);
+    Shape { s, grid, c, area: 0.5 * a.abs(), per, w: x1 - x0, h: y1 - y0 }
 }
 
 /// Closest point on a polyline and the normal of the hit segment.
-fn closest(p: Point, poly: &[Point]) -> (f64, Point, Point) {
-    let mut best = (f64::INFINITY, p, Point::new(1.0, 0.0));
-    for w in poly.windows(2) {
-        let (dx, dy) = (w[1].x - w[0].x, w[1].y - w[0].y);
+fn closest(p: Point, poly: &[Point], grid: &SegmentGrid) -> (f64, Point, Point) {
+    let hit = |k: usize| {
+        let (a, b) = (poly[k], poly[k + 1]);
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
         let l2 = dx * dx + dy * dy;
         if l2 < 1e-12 {
-            continue;
+            return (f64::INFINITY, p, Point::new(1.0, 0.0));
         }
-        let t = (((p.x - w[0].x) * dx + (p.y - w[0].y) * dy) / l2).clamp(0.0, 1.0);
-        let q = Point::new(w[0].x + dx * t, w[0].y + dy * t);
-        let d2 = (p.x - q.x).powi(2) + (p.y - q.y).powi(2);
-        if d2 < best.0 {
-            let l = l2.sqrt();
-            best = (d2, q, Point::new(-dy / l, dx / l));
+        let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / l2).clamp(0.0, 1.0);
+        let q = Point::new(a.x + dx * t, a.y + dy * t);
+        let l = l2.sqrt();
+        ((p.x - q.x).powi(2) + (p.y - q.y).powi(2), q, Point::new(-dy / l, dx / l))
+    };
+    match grid.nearest(p, poly.len() - 1, |k| hit(k).0) {
+        Some(k) => {
+            let h = hit(k);
+            (h.0.sqrt(), h.1, h.2)
         }
+        None => (f64::INFINITY, p, Point::new(1.0, 0.0)),
     }
-    (best.0.sqrt(), best.1, best.2)
 }
 
 /// Aligns `src` (moved by the linear part `m`) onto `dst`; returns the motion when the two
@@ -153,7 +159,7 @@ fn align(src: &Shape, dst: &Shape, m: [f64; 4], unit: f64) -> Option<Motion> {
         let mut worst: f64 = 0.0;
         for k in (0..n).step_by(stride) {
             let p = mo.apply(src.s[k]);
-            let (d, q, nn) = closest(p, &dst.s);
+            let (d, q, nn) = closest(p, &dst.s, &dst.grid);
             worst = worst.max(d);
             let r = (q.x - p.x) * nn.x + (q.y - p.y) * nn.y;
             a += nn.x * nn.x;
@@ -172,10 +178,10 @@ fn align(src: &Shape, dst: &Shape, m: [f64; 4], unit: f64) -> Option<Motion> {
         }
     }
     // Both ways, so a missing spike on either side is noticed.
-    let mut errs: Vec<f64> = (0..n).step_by(stride).map(|k| closest(mo.apply(src.s[k]), &dst.s).0).collect();
+    let mut errs: Vec<f64> = (0..n).step_by(stride).map(|k| closest(mo.apply(src.s[k]), &dst.s, &dst.grid).0).collect();
     let inv = mo.inverse();
     let nd = dst.s.len() - 1;
-    errs.extend((0..nd).step_by((nd / 160).max(1)).map(|k| closest(inv.apply(dst.s[k]), &src.s).0));
+    errs.extend((0..nd).step_by((nd / 160).max(1)).map(|k| closest(inv.apply(dst.s[k]), &src.s, &src.grid).0));
     errs.sort_by(f64::total_cmp);
     let p95 = errs[errs.len() * 95 / 100];
     let rms = (errs.iter().map(|e| e * e).sum::<f64>() / errs.len() as f64).sqrt();
@@ -184,13 +190,20 @@ fn align(src: &Shape, dst: &Shape, m: [f64; 4], unit: f64) -> Option<Motion> {
 
 /// Mean outline of `base` and the aligned copies.
 fn average(base: &[Point], others: &[(&Shape, Motion)]) -> Vec<Point> {
-    let moved: Vec<Vec<Point>> = others.iter().map(|(s, m)| s.s.iter().map(|&p| m.apply(p)).collect()).collect();
+    let moved: Vec<(Vec<Point>, SegmentGrid)> = others
+        .iter()
+        .map(|(s, m)| {
+            let pts: Vec<Point> = s.s.iter().map(|&p| m.apply(p)).collect();
+            let grid = SegmentGrid::new(&pts);
+            (pts, grid)
+        })
+        .collect();
     let k = 1.0 / (moved.len() + 1) as f64;
     base.iter()
         .map(|&p| {
             let (mut x, mut y) = (0.0, 0.0);
-            for m in &moved {
-                let q = closest(p, m).1;
+            for (m, grid) in &moved {
+                let q = closest(p, m, grid).1;
                 x += q.x - p.x;
                 y += q.y - p.y;
             }

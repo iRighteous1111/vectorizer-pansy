@@ -11,6 +11,7 @@
 //! 4. runs of arcs between two corners are replaced by the fewest smooth cubic curves.
 
 use crate::fit::{eval_cubic, generate_cubic, reparameterize, FittedEdge, FittedSegment};
+use crate::near::SegmentGrid;
 use ir::Point;
 
 #[derive(Debug, Clone, Copy)]
@@ -1023,8 +1024,9 @@ fn excess(fit: &ContourFit, s: &[Point], closed: bool, o: &FitOptions, lim: f64)
         fit.corners.iter().filter(at).map(|c| if edited(c) { 40.0 } else { 2.2 }).fold(1.0, f64::max)
     };
     let mut worst = 0.0f64;
+    let to_fit = Measure::new(&poly);
     for &p in s {
-        let d = dist_to_polyline(p, &poly).0 / lim;
+        let d = to_fit.dist(p) / lim;
         if d > 1.0 {
             worst = worst.max(d / slack(p));
         }
@@ -1034,9 +1036,10 @@ fn excess(fit: &ContourFit, s: &[Point], closed: bool, o: &FitOptions, lim: f64)
     if closed {
         loop_pts.push(s[0]);
     }
+    let to_samples = Measure::new(&loop_pts);
     for w in poly.windows(2) {
         let m = mul(add(w[0], w[1]), 0.5);
-        let d = dist_to_polyline(m, &loop_pts).0 / lim;
+        let d = to_samples.dist(m) / lim;
         if d > 1.0 {
             worst = worst.max(d / slack(m));
         }
@@ -1137,13 +1140,34 @@ pub fn flatten(edge: &FittedEdge, per_seg: usize) -> Vec<Point> {
     out
 }
 
+fn foot(p: Point, a: Point, b: Point) -> Point {
+    let d = sub(b, a);
+    let l2 = dot(d, d);
+    let t = if l2 > 1e-12 { (dot(sub(p, a), d) / l2).clamp(0.0, 1.0) } else { 0.0 };
+    add(a, mul(d, t))
+}
+
+/// Distance of many points to one polyline.
+struct Measure<'a>(&'a [Point], SegmentGrid);
+
+impl<'a> Measure<'a> {
+    fn new(poly: &'a [Point]) -> Self {
+        Measure(poly, SegmentGrid::new(poly))
+    }
+    fn dist(&self, p: Point) -> f64 {
+        let at = |k: usize| foot(p, self.0[k], self.0[k + 1]);
+        let k = self.1.nearest(p, self.0.len() - 1, |k| {
+            let q = sub(p, at(k));
+            dot(q, q)
+        });
+        k.map_or(f64::INFINITY, |k| dist(p, at(k)))
+    }
+}
+
 pub fn dist_to_polyline(p: Point, poly: &[Point]) -> (f64, Point) {
     let mut best = (f64::INFINITY, p);
     for w in poly.windows(2) {
-        let d = sub(w[1], w[0]);
-        let l2 = dot(d, d);
-        let t = if l2 > 1e-12 { (dot(sub(p, w[0]), d) / l2).clamp(0.0, 1.0) } else { 0.0 };
-        let q = add(w[0], mul(d, t));
+        let q = foot(p, w[0], w[1]);
         let e = dist(p, q);
         if e < best.0 {
             best = (e, q);
