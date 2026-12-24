@@ -1275,4 +1275,41 @@ mod tests {
             }
         }
     }
+
+    /// Compression turns one black into patches of nearly the same black. That is still one ink on
+    /// paper, while a real gradient is no flat artwork.
+    #[test]
+    fn patches_of_nearly_the_same_ink_are_one_ink_but_a_gradient_is_not() {
+        let ripple = |x: u32, y: u32| ((x * 7 + y * 13) % 3) as u8;
+        let paint = |f: &dyn Fn(f64, f64, u8) -> Rgba8| {
+            let mut img = render_cutout(120, 120, |x, y| Some(f(x, y, 0)));
+            for y in 0..120 {
+                for x in 0..120 {
+                    let c = f(x as f64 + 0.5, y as f64 + 0.5, ripple(x, y));
+                    let i = ((y * 120 + x) * 4) as usize;
+                    // Only even areas ripple; the smooth edges stay.
+                    if (0..3).all(|k| img.rgba[i + k].abs_diff([c.r, c.g, c.b][k]) <= 2) {
+                        img.rgba[i..i + 3].copy_from_slice(&[c.r, c.g, c.b]);
+                    }
+                }
+            }
+            img
+        };
+        let disc = paint(&|x, y, r| {
+            if (x - 60.0).hypot(y - 60.0) > 40.0 {
+                let v = 255 - r;
+                return Rgba8::rgb(v, v, v);
+            }
+            let v = [2, 5, 9][((x / 8.0) as usize + (y / 8.0) as usize) % 3] + r;
+            Rgba8::rgb(v, v, v)
+        });
+        let doc = VectorGraphEngine
+            .prepare_flat(&disc, &EngineConfig::default(), None)
+            .expect("one black disc on paper")
+            .draw(&EngineConfig::default());
+        assert_eq!(doc.shapes.len(), 1, "{:?}", fills(&doc));
+
+        let sky = paint(&|_, y, r| Rgba8::rgb(40 + y as u8 + r, 90 + (y * 0.8) as u8 + r, 200 + r));
+        assert!(VectorGraphEngine.prepare_flat(&sky, &EngineConfig::default(), None).is_none());
+    }
 }

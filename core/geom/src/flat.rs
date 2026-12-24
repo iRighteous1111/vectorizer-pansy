@@ -265,6 +265,48 @@ fn matte_for(img: &RasterImage) -> Option<C3> {
     candidates.map(|c| (room(c), c)).max_by(|a, b| a.0.total_cmp(&b.0)).map(|c| c.1)
 }
 
+/// Compression surrounds edges with patches slightly off the true ink ("almost white" on white).
+/// They pass for inks of their own, although they run into the real one without any edge. Such an
+/// echo joins the ink it leans on. A gradient is different: its steps run into two neighbours.
+/// Blacks a few levels apart always belong together; Oklab sees them far apart, eyes do not.
+fn merge_echoes(seed: &mut [u16], col: &[C3], labs: &[Oklab], core: &[bool], w: usize, h: usize) {
+    let n = labs.len();
+    let black = |a: C3, b: C3| (0..3).all(|c| a[c].max(b[c]) <= 24.0 && (a[c] - b[c]).abs() <= 10.0);
+    for _ in 0..n {
+        let mut area = vec![0usize; n];
+        let mut contact = vec![0usize; n * n];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                if seed[i] == NONE {
+                    continue;
+                }
+                area[seed[i] as usize] += 1;
+                for j in [(x + 1 < w).then(|| i + 1), (y + 1 < h).then(|| i + w)].into_iter().flatten() {
+                    if core[i] && core[j] && seed[j] != NONE && seed[j] != seed[i] {
+                        contact[seed[i] as usize * n + seed[j] as usize] += 1;
+                        contact[seed[j] as usize * n + seed[i] as usize] += 1;
+                    }
+                }
+            }
+        }
+        // Smallest first, so patches of patches end up in the real ink as well.
+        let echo = (0..n)
+            .filter(|&k| area[k] > 0)
+            .filter_map(|k| {
+                let row = &contact[k * n..(k + 1) * n];
+                let all: usize = row.iter().sum();
+                let into = (0..n).max_by_key(|&j| (row[j], std::cmp::Reverse(j)))?;
+                let leans = row[into] * 10 >= all * 9 && row[into] * 8 > area[k] && oklab_distance(labs[k], labs[into]) < 0.08;
+                let same = leans || (row[into] > 0 && black(col[k], col[into]));
+                (same && area[into] > area[k]).then_some((k, into))
+            })
+            .min_by_key(|&(k, _)| (area[k], k));
+        let Some((k, into)) = echo else { return };
+        seed.iter_mut().filter(|s| **s == k as u16).for_each(|s| *s = into as u16);
+    }
+}
+
 /// Finds the inks and the exact layout of flat artwork. Transparent areas are filled with a
 /// colour of their own first, which turns soft cut-out edges into ordinary edges between inks.
 pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, LabelMap)> {
@@ -329,7 +371,10 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, Lab
     let mut hist = [0usize; 256];
     range.iter().filter(|&&r| r < 40).for_each(|&r| hist[r as usize] += 1);
     let calm: usize = hist.iter().sum();
-    if calm * 10 < total * 5 {
+    // Edges take up a larger share of a small picture: half the size, twice the share. The limits
+    // below are meant for pictures of about 400x400 pixels and up.
+    let small = (400.0 / (total as f64).sqrt()).clamp(1.0, 4.0);
+    if (calm as f64) < 0.5 / small.sqrt() * total as f64 {
         return None;
     }
     let mut acc = 0;
@@ -340,7 +385,7 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, Lab
     let t_core = (2.0 * med + 6.0).clamp(8.0, 28.0);
     let core: Vec<bool> = range.iter().map(|&r| r as f32 <= t_core).collect();
     let n_core = core.iter().filter(|&&c| c).count();
-    if n_core * 100 < total * 55 {
+    if (n_core as f64) < 0.55 / small.sqrt() * total as f64 {
         return None;
     }
 
@@ -473,6 +518,11 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, Lab
         });
         labs = col.iter().map(|&c| lab(c)).collect();
         assign(&mut seed, &labs);
+    }
+
+    // Clean artwork is perfectly even; compression leaves a faint ripple.
+    if hist[1..=8].iter().sum::<usize>() * 20 > calm {
+        merge_echoes(&mut seed, &col, &labs, &core, w, h);
     }
 
     // Gradients: calm neighbours that belong to different inks without an edge in between.
@@ -757,8 +807,8 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, Lab
     // Isolated plateaus of low-contrast steps are fine; pictures full of them are paintings.
     // Print is mostly thin strokes on perfectly even paper; shaded drawings have outlines too,
     // but their fills drift.
-    let thin_limit = if slide < 0.001 { 0.16 } else { 0.06 };
-    let flat = slide < 0.008 && left_share < 0.006 && thin_share < thin_limit && col.len() <= 48;
+    let thin_limit = small * if slide < 0.001 { 0.16 } else { 0.06 };
+    let flat = slide < 0.008 && left_share < 0.006 * small && thin_share < thin_limit && col.len() <= 48;
     if debug {
         eprintln!(
             "flat={flat} core={:.3} t_core={t_core:.1} inks={} slide={slide:.4} thin={thin_share:.4} left={left_share:.4}",
