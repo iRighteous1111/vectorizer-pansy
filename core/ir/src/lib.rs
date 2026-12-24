@@ -169,8 +169,14 @@ pub struct ContourCorner {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Edit {
-    /// Make the corner at this position sharp or round.
-    Corner { x: f64, y: f64, sharp: bool },
+    /// Make the corner at this position sharp or round, on one outline or on all that pass there.
+    Corner {
+        x: f64,
+        y: f64,
+        sharp: bool,
+        #[serde(default)]
+        contour: Option<usize>,
+    },
     /// Switch a recognised relation of one contour off.
     Unlink { contour: usize, relation: Relation },
     /// Recolour (`Some`) or remove (`None`) an output shape.

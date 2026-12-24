@@ -374,11 +374,11 @@ function toggleUnlink(id, relation) {
   });
 }
 
-function toggleCorner(k) {
+function toggleCorner(c, k) {
   change(() => {
-    const at = cfg.edits.findIndex(e => e.kind === "corner" && Math.hypot(e.x - k.x, e.y - k.y) < 2);
+    const at = cfg.edits.findIndex(e => e.kind === "corner" && e.contour === c.id && Math.hypot(e.x - k.x, e.y - k.y) < 2);
     if (at >= 0) cfg.edits.splice(at, 1);
-    cfg.edits.push({ kind: "corner", x: k.x, y: k.y, sharp: !k.sharp });
+    cfg.edits.push({ kind: "corner", contour: c.id, x: k.x, y: k.y, sharp: !k.sharp });
   });
 }
 
@@ -732,7 +732,7 @@ view.addEventListener("pointerup", e => {
   const hit = pick(at(e));
   if (tab === "inspect") { held = !held; cursor = at(e); }
   else if (tab === "regions") { picked = hit && hit.region; syncPanel(); }
-  else if (hit && tab === "corners") { if (hit.corner) toggleCorner(hit.corner); }
+  else if (hit && tab === "corners") { if (hit.corner) toggleCorner(hit.contour, hit.corner); }
   else if (hit) toggleUnlink(hit.contour.id, RELATION[tab]);
   paint();
 });
@@ -766,7 +766,7 @@ for (const el of $$("[data-cfg]")) {
     cfg[el.dataset.cfg] = el.type === "checkbox" ? el.checked : el.type === "range" ? Number(el.value) : el.value;
     if (el.dataset.cfg === "profile" || el.dataset.cfg === "strip_background") {
       // A new analysis numbers its regions and outlines anew.
-      cfg.edits = cfg.edits.filter(e => e.kind === "corner");
+      cfg.edits = [];
       picked = null;
     }
   });

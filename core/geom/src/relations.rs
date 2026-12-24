@@ -12,11 +12,13 @@ use crate::primitives::fit_whole_primitive;
 use ir::{Point, Primitive};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Default)]
 pub struct Switches {
     pub repeats: bool,
     pub symmetry: bool,
     pub primitives: bool,
+    /// Corners the user made sharp or round.
+    pub corners: Vec<(Point, bool)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -382,7 +384,7 @@ fn seg_dirs(e: &FittedEdge, k: usize) -> (Point, Point) {
     }
 }
 
-fn solve_one(sh: &Shape, o: &FitOptions, sw: Switches, tol_prim: f64) -> Solved {
+fn solve_one(sh: &Shape, o: &FitOptions, sw: &Switches, tol_prim: f64) -> Solved {
     let unit = o.unit;
     let mut s = sh.s.clone();
     let mut c = sh.c;
@@ -420,10 +422,18 @@ fn solve_one(sh: &Shape, o: &FitOptions, sw: Switches, tol_prim: f64) -> Solved 
         }
     }
 
+    // A corner edit counts for the mirrored corners as well.
+    let mut opts = o.clone();
+    for m in axes.iter().map(|a| a.1).chain(turn) {
+        let more: Vec<_> = opts.overrides.iter().map(|(p, v)| (m.apply(*p), *v)).collect();
+        opts.overrides.extend(more);
+    }
+    let o = &opts;
+
     let loop_pts = &s[..s.len() - 1];
     let traced = fit_closed(loop_pts, o);
     let mut primitive = None;
-    if sw.primitives && matches!(o.mode, crate::contour::CornerMode::Auto) && o.overrides.iter().all(|(p, _)| closest(*p, &s).0 > 3.0 * unit) {
+    if sw.primitives && matches!(o.mode, crate::contour::CornerMode::Auto) && o.overrides.is_empty() {
         // Four axis-parallel strokes meeting in sharp corners are a rectangle.
         if let Some(f) = &traced {
             primitive = as_rect(f);
@@ -447,7 +457,13 @@ fn solve_one(sh: &Shape, o: &FitOptions, sw: Switches, tol_prim: f64) -> Solved 
 
     let mut fit = traced;
     if primitive.is_none() {
-        if let Some(&(ax, m)) = axes.first() {
+        // Halves meet in a fixed way on the axis, so an edited corner there needs the whole outline.
+        let free = |(ax, m): &&(Point, Motion)| {
+            let r = m.apply(c);
+            let mid = Point::new(0.5 * (c.x + r.x), 0.5 * (c.y + r.y));
+            o.overrides.iter().all(|(p, _)| ((p.x - mid.x) * ax.y - (p.y - mid.y) * ax.x).abs() > 2.5 * unit)
+        };
+        if let Some(&(ax, m)) = axes.iter().find(free) {
             // Axis position after alignment: a reflection maps the centroid across it.
             let r = m.apply(c);
             c = Point::new(0.5 * (c.x + r.x), 0.5 * (c.y + r.y));
@@ -542,7 +558,9 @@ pub fn solve_closed(contours: &[&[Point]], o: &FitOptions, switches: &[Switches]
             'find: for g in open_from..groups.len() {
                 let rep = groups[g].0;
                 let r = &shapes[rep];
-                if !switches[rep].repeats || (r.per - s.per).abs() > 0.06 * r.per + unit {
+                // A shape with its own symmetry or shape setting gets its own outline.
+                let same = switches[rep].symmetry == switches[k].symmetry && switches[rep].primitives == switches[k].primitives;
+                if !same || !switches[rep].repeats || (r.per - s.per).abs() > 0.06 * r.per + unit {
                     continue;
                 }
                 for (q, rot) in ROTATIONS.iter().enumerate() {
@@ -565,22 +583,17 @@ pub fn solve_closed(contours: &[&[Point]], o: &FitOptions, switches: &[Switches]
 
     let solved = parallel(groups.len(), |g| {
         let (rep, members) = &groups[g];
-        let mut opts = o.clone();
+        let mut opts = FitOptions { overrides: switches[*rep].corners.clone(), ..o.clone() };
         // Corner edits on any copy apply to the shared outline.
         for (k, m) in members {
-            let s = &shapes[*k];
-            for (p, v) in &o.overrides {
-                if closest(*p, &s.s).0 < 4.0 * unit {
-                    opts.overrides.push((m.apply(*p), *v));
-                }
-            }
+            opts.overrides.extend(switches[*k].corners.iter().map(|(p, v)| (m.apply(*p), *v)));
         }
         if members.is_empty() {
-            return solve_one(&shapes[*rep], &opts, switches[*rep], 0.45 * unit);
+            return solve_one(&shapes[*rep], &opts, &switches[*rep], 0.45 * unit);
         }
         let others: Vec<(&Shape, Motion)> = members.iter().map(|(k, m)| (&shapes[*k], *m)).collect();
         let mean = average(&shapes[*rep].s, &others);
-        solve_one(&describe(&mean[..mean.len() - 1], unit), &opts, switches[*rep], 0.45 * unit)
+        solve_one(&describe(&mean[..mean.len() - 1], unit), &opts, &switches[*rep], 0.45 * unit)
     });
 
     let mut out: Vec<Solved> = vec![Solved::default(); n];
@@ -617,7 +630,7 @@ mod tests {
     }
 
     fn all_on() -> Switches {
-        Switches { repeats: true, symmetry: true, primitives: true }
+        Switches { repeats: true, symmetry: true, primitives: true, corners: Vec::new() }
     }
 
     /// Outline samples of a polygon whose corners were rounded by blur (radius `r`).
@@ -699,7 +712,7 @@ mod tests {
         let b = blurred_polygon(&moved, 1.0, 0.1, 2);
         let c = blurred_polygon(&turned, 1.0, 0.1, 3);
         let other = blurred_polygon(&[(0.0, 0.0), (28.0, 0.0), (28.0, 38.0), (0.0, 38.0)], 1.0, 0.1, 4);
-        let s = solve_closed(&[&a, &b, &c, &other], &opts(), &[all_on(); 4]);
+        let s = solve_closed(&[&a, &b, &c, &other], &opts(), &vec![all_on(); 4]);
         assert!(s[0].group.is_some() && s[0].group == s[1].group && s[1].group == s[2].group);
         assert!(s[3].group.is_none());
         let n: Vec<usize> = s[..3].iter().map(|s| s.fit.as_ref().unwrap().edge.segments.len()).collect();
@@ -709,11 +722,39 @@ mod tests {
     #[test]
     fn corner_overrides_round_and_sharpen() {
         let sq = blurred_polygon(&[(0.0, 0.0), (40.0, 0.0), (30.0, 25.0), (0.0, 25.0)], 1.0, 0.03, 9);
-        let mut o = opts();
-        o.overrides.push((Point::new(40.0, 0.0), false));
-        let s = solve_closed(&[&sq], &o, &[all_on()]);
+        let round = Switches { corners: vec![(Point::new(40.0, 0.0), false)], ..all_on() };
+        let s = solve_closed(&[&sq], &opts(), &[round]);
         let f = s[0].fit.as_ref().unwrap();
         assert_eq!(f.corners.iter().filter(|c| !c.sharp).count(), 1);
         assert_eq!(f.edge.segments.iter().filter(|s| matches!(s, FittedSegment::Cubic { .. })).count(), 1);
+    }
+
+    #[test]
+    fn edits_change_only_the_edited_shape() {
+        let square = |x: f64, seed| blurred_polygon(&[(x, 0.0), (x + 30.0, 0.0), (x + 30.0, 30.0), (x, 30.0)], 1.0, 0.03, seed);
+        let mut k = K.to_vec();
+        k.push((0.0, 38.0));
+        let letter: Vec<(f64, f64)> = k.iter().map(|p| (p.0, p.1 + 100.0)).collect();
+        let (a, b, c) = (square(0.0, 1), square(60.0, 2), blurred_polygon(&letter, 1.0, 0.08, 7));
+        let before = solve_closed(&[&a, &b, &c], &opts(), &vec![all_on(); 3]);
+        assert!(before[0].group.is_some() && before[1].axes.len() >= 2);
+
+        let round = Switches { corners: vec![(Point::new(7.0, 100.0), false)], ..all_on() };
+        let after = solve_closed(&[&a, &b, &c], &opts(), &[all_on(), all_on(), round]);
+        assert_eq!(after[2].fit.as_ref().unwrap().corners.iter().filter(|c| !c.sharp).count(), 1);
+        for q in 0..2 {
+            assert_eq!(format!("{:?}", before[q].fit), format!("{:?}", after[q].fit));
+        }
+
+        // Both ends of a kite's axis can be rounded too.
+        let kite = blurred_polygon(&[(0.0, 20.0), (15.0, 0.0), (30.0, 20.0), (15.0, 60.0)], 1.0, 0.03, 5);
+        let tip = Switches { corners: vec![(Point::new(15.0, 0.0), false)], ..all_on() };
+        let s = solve_closed(&[&kite], &opts(), &[tip]);
+        assert!(!s[0].axes.is_empty());
+        assert_eq!(s[0].fit.as_ref().unwrap().corners.iter().filter(|c| !c.sharp).count(), 1);
+
+        let no_symmetry = Switches { symmetry: false, ..all_on() };
+        let s = solve_closed(&[&a, &b, &c], &opts(), &[all_on(), no_symmetry, all_on()]);
+        assert!(s[1].axes.is_empty() && !s[0].axes.is_empty());
     }
 }

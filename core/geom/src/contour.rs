@@ -972,16 +972,17 @@ fn excess(fit: &ContourFit, s: &[Point], closed: bool, o: &FitOptions, lim: f64)
     }
     let poly = flatten(&fit.edge, 10);
     // Tips are cut short by blur, and fillets chosen by the user leave the samples on purpose.
-    let auto = o.overrides.is_empty() && matches!(o.mode, CornerMode::Auto) && (o.radius - 1.0).abs() < 0.01;
-    let near = |p: Point| {
-        fit.corners.iter().any(|c| dist(c.p, p) < 1.4 * o.px + o.blur + c.radius + if auto { 0.0 } else { 6.0 * o.px })
+    let all = !matches!(o.mode, CornerMode::Auto) || (o.radius - 1.0).abs() > 0.01;
+    let edited = |c: &CornerMark| all || override_at(o, c.p, 4.0 * o.px).is_some();
+    let slack = |p: Point| {
+        let at = |c: &&CornerMark| dist(c.p, p) < 1.4 * o.px + o.blur + c.radius + if edited(c) { 6.0 * o.px } else { 0.0 };
+        fit.corners.iter().filter(at).map(|c| if edited(c) { 40.0 } else { 2.2 }).fold(1.0, f64::max)
     };
-    let slack = if auto { 2.2 } else { 40.0 };
     let mut worst = 0.0f64;
     for &p in s {
         let d = dist_to_polyline(p, &poly).0 / lim;
         if d > 1.0 {
-            worst = worst.max(if near(p) { d / slack } else { d });
+            worst = worst.max(d / slack(p));
         }
     }
     // The other way round: the fit must not wander off between the samples.
@@ -993,7 +994,7 @@ fn excess(fit: &ContourFit, s: &[Point], closed: bool, o: &FitOptions, lim: f64)
         let m = mul(add(w[0], w[1]), 0.5);
         let d = dist_to_polyline(m, &loop_pts).0 / lim;
         if d > 1.0 {
-            worst = worst.max(if near(m) { d / slack } else { d });
+            worst = worst.max(d / slack(m));
         }
     }
     worst

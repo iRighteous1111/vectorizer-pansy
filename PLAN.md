@@ -49,7 +49,7 @@ Bunları yalnızca A değiştirir; değişiklik ayrı commit olur ve başlığı
 - `symmetry`, `repeats`, `preserve_primitives`, `strip_background`: açık/kapalı
 - `corner_mode`: `auto | sharp | round`, `corner_sharpness`: 0..1, `corner_radius`: çarpan
 - `edits[]`:
-  - `{kind: "corner", x, y, sharp}`
+  - `{kind: "corner", contour, x, y, sharp}`: tekrar eden ve simetrik köşeler birlikte değişir
   - `{kind: "unlink", contour, relation: "symmetry" | "repeat" | "shape"}`
   - `{kind: "region", id, color}`: `color: null` bölgeyi siler, `id` SVG'deki şekil kimliğidir (`vg_12`, `background`)
 
@@ -60,12 +60,10 @@ tekrar bulma, düzenleme API'si ve bellekte saklama, yeni arayüz (Result, Split
 Shapes, Symmetry, Repeats, Regions).
 
 ### A: Motor işleri
-1. Hata: bir köşeye tıklamak birden çok köşeyi değiştiriyor.
-2. Hata: tekrar grubundaki bir şeklin simetrisi tek başına kapatılamıyor.
-3. Çizgi filmlerde soluk kontur ve ince çizgilerin kopması, çizgi kenarında beyaz/renkli kırıntılar.
-4. Harflerde iç köşelerin yuvarlanması (ör. "k"), genel yolda fazla düğüm.
-5. Eski çizim kodunun ve `VZ_*` deneme anahtarlarının temizlenmesi.
-6. Referans görsellerle ölçüm ve benchmark.
+1. Çizgi filmlerde soluk kontur ve ince çizgilerin kopması, çizgi kenarında beyaz/renkli kırıntılar.
+2. Harflerde iç köşelerin yuvarlanması (ör. "k"), genel yolda fazla düğüm.
+3. Eski çizim kodunun ve `VZ_*` deneme anahtarlarının temizlenmesi.
+4. Referans görsellerle ölçüm ve benchmark.
 
 ### B: Uygulama işleri (bu sırayla)
 1. **Arayüzü gerçek görsellerle sına:** logo, yazılı etiket, çizgi film, fotoğraf, saydam PNG, piksel art,

@@ -256,9 +256,12 @@ impl Prepared {
     }
 }
 
+/// Corner edits for an outline, by contour id and points.
+type CornerEdits<'a> = dyn Fn(usize, &[Point]) -> Vec<(Point, bool)> + Sync + 'a;
+
 /// Drawn hairlines as centre-line strokes on top: one smooth, single-colour, constant-width curve
 /// per traced stroke, so thin outlines never pinch into dashes the way 1px-wide regions do.
-fn draw_strokes(doc: &mut VectorDocument, runs: &[segment::LineRun], palette: &Palette, opts: &contour::FitOptions) {
+fn draw_strokes(doc: &mut VectorDocument, runs: &[segment::LineRun], palette: &Palette, opts: &contour::FitOptions, first_id: usize, corners: &CornerEdits) {
     let fits = relations::parallel(runs.len(), |k| {
         let mut pts: Vec<Point> = runs[k].points.clone();
         for _ in 0..2 {
@@ -270,13 +273,13 @@ fn draw_strokes(doc: &mut VectorDocument, runs: &[segment::LineRun], palette: &P
                 );
             }
         }
-        contour::fit_open(&pts, opts)
+        contour::fit_open(&pts, &contour::FitOptions { overrides: corners(first_id + k, &pts), ..opts.clone() })
     });
     for (k, (run, fit)) in runs.iter().zip(fits).enumerate() {
         let Some(fit) = fit.filter(|f| !f.edge.segments.is_empty()) else { continue };
         let segments = edge_path(&fit.edge, false);
         doc.contours.push(ContourInfo {
-            id: usize::MAX,
+            id: first_id + k,
             segments: segments.clone(),
             fitted: false,
             axes: Vec::new(),
@@ -309,7 +312,7 @@ fn solve_contours(
     // Reconstruction removes most of the blur; what is left still rounds corners a little.
     let blur = 0.12 + 0.25 * o.blur;
     let sigma = relations::image_noise(vg.edges.iter().map(|e| (&e.points[..], e.is_closed)), unit);
-    let mut opts = contour::FitOptions {
+    let opts = contour::FitOptions {
         px: unit,
         unit,
         sigma,
@@ -323,11 +326,20 @@ fn solve_contours(
         radius: config.corner_radius.clamp(0.0, 6.0) as f64,
         overrides: Vec::new(),
     };
-    for e in &config.edits {
-        if let Edit::Corner { x, y, sharp } = e {
-            opts.overrides.push((Point::new(x * o.reduce, y * o.reduce), *sharp));
-        }
-    }
+    let reduce = o.reduce;
+    // Corner edits of one outline. Edits without a contour id go to whatever lies there.
+    let corners = |id: usize, outline: &[Point]| -> Vec<(Point, bool)> {
+        let edits = config.edits.iter().filter_map(|e| match e {
+            Edit::Corner { x, y, sharp, contour } if contour.is_none_or(|c| c == id) => {
+                Some((Point::new(x * reduce, y * reduce), *sharp, contour.is_some()))
+            }
+            _ => None,
+        });
+        edits
+            .filter(|(p, _, known)| *known || contour::dist_to_polyline(*p, outline).0 < 4.0 * unit)
+            .map(|(p, sharp, _)| (p, sharp))
+            .collect()
+    };
     let unlinked = |id: usize, r: Relation| {
         config.edits.iter().any(|e| matches!(e, Edit::Unlink { contour, relation } if *contour == id && *relation == r))
     };
@@ -340,6 +352,7 @@ fn solve_contours(
             repeats: config.repeats && !unlinked(k, Relation::Repeat),
             symmetry: config.symmetry && !unlinked(k, Relation::Symmetry),
             primitives: config.preserve_primitives && !unlinked(k, Relation::Shape),
+            corners: corners(k, &vg.edges[k].points),
         })
         .collect();
     let solved = relations::solve_closed(&pts, &opts, &switches);
@@ -353,7 +366,7 @@ fn solve_contours(
         } else if e.touches_border {
             None
         } else {
-            contour::fit_open(&e.points, &opts)
+            contour::fit_open(&e.points, &contour::FitOptions { overrides: corners(k, &e.points), ..opts.clone() })
         };
         match fit {
             Some(f) => (f.edge, f.corners),
@@ -388,10 +401,7 @@ fn solve_contours(
             }
         })
         .collect();
-    draw_strokes(&mut doc, &o.lines, palette, &opts);
-    for (k, c) in doc.contours.iter_mut().enumerate().filter(|(_, c)| c.id == usize::MAX) {
-        c.id = vg.edges.len() + k;
-    }
+    draw_strokes(&mut doc, &o.lines, palette, &opts, vg.edges.len(), &corners);
     doc
 }
 
