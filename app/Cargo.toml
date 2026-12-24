@@ -9,6 +9,7 @@ ir = { path = "../core/ir" }
 svg-export = { path = "../core/svg-export" }
 engines = { path = "../core/engines" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+resvg = { version = "0.45", default-features = false }
 tiny_http = "0.12"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 serde = { version = "1", features = ["derive"] }

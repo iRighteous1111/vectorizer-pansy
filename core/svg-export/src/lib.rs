@@ -1,7 +1,9 @@
 pub mod dxf;
+pub mod eps;
 pub mod pdf;
 
 pub use dxf::export_dxf;
+pub use eps::export_eps;
 pub use pdf::export_pdf;
 
 use ir::{FillRule, FillStyle, PathSegment, Primitive, Rgba8, Shape, StrokeStyle, VectorDocument};

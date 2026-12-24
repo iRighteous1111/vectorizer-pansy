@@ -175,8 +175,8 @@ fn write_pdf_shape(out: &mut String, shape: &Shape) {
     out.push_str("Q\n");
 }
 
-/// Export a `VectorDocument` as a self-contained PDF 1.4 byte vector using exact cubic Béziers.
-pub fn export_pdf(doc: &VectorDocument) -> Vec<u8> {
+/// The drawing as PDF operators; EPS uses the same ones.
+pub(crate) fn page_content(doc: &VectorDocument) -> String {
     let w = doc.width.max(1.0);
     let h = doc.height.max(1.0);
 
@@ -190,6 +190,14 @@ pub fn export_pdf(doc: &VectorDocument) -> Vec<u8> {
         write_pdf_shape(&mut stream, shape);
     }
     stream.push_str("Q\n");
+    stream
+}
+
+/// Export a `VectorDocument` as a self-contained PDF 1.4 byte vector using exact cubic Béziers.
+pub fn export_pdf(doc: &VectorDocument) -> Vec<u8> {
+    let w = doc.width.max(1.0);
+    let h = doc.height.max(1.0);
+    let stream = page_content(doc);
 
     let mut pdf = Vec::new();
     pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
