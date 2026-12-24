@@ -82,7 +82,9 @@ impl SegmentGrid {
                 *best = (d, k);
             }
         };
-        if self.start.is_empty() {
+        // Cell numbers of points absurdly far away would not fit an integer.
+        let reach = ((p.x - self.x0) / self.cell).abs().max(((p.y - self.y0) / self.cell).abs());
+        if self.start.is_empty() || reach.is_nan() || reach > 1e9 {
             (0..segments).for_each(|k| look(k, &mut best));
             return best.0.is_finite().then_some(best.1);
         }
@@ -140,8 +142,8 @@ mod tests {
         polys.push(vec![Point::new(3.0, 4.0); 80]);
         for poly in &polys {
             let grid = SegmentGrid::new(poly);
-            for _ in 0..400 {
-                let p = Point::new(rnd(900.0) - 300.0, rnd(600.0) - 300.0);
+            for k in 0..400 {
+                let p = if k == 0 { Point::new(-1e20, 0.0) } else { Point::new(rnd(900.0) - 300.0, rnd(600.0) - 300.0) };
                 let d = |k: usize| squared(p, poly[k], poly[k + 1]);
                 let all = (0..poly.len() - 1).fold((f64::INFINITY, 0), |b, k| if d(k) < b.0 { (d(k), k) } else { b }).1;
                 assert_eq!(grid.nearest(p, poly.len() - 1, d), Some(all));

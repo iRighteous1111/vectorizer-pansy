@@ -246,6 +246,10 @@ fn matte_for(img: &RasterImage) -> Option<C3> {
         .take(32)
         .map(|&(k, _)| work([(k >> 8 & 15) as f32 * 17.0, (k >> 4 & 15) as f32 * 17.0, (k & 15) as f32 * 17.0], 1.0))
         .collect();
+    // Without a single solid pixel any colour could be the one that is drawn.
+    if inks.is_empty() {
+        return None;
+    }
     let steps = [0.0f32, 128.0, 255.0];
     let candidates = (0..27).map(|k| [steps[k / 9], steps[k / 3 % 3], steps[k % 3]]);
     let room = |c: C3| {
@@ -268,7 +272,7 @@ fn matte_for(img: &RasterImage) -> Option<C3> {
 /// Compression surrounds edges with patches slightly off the true ink ("almost white" on white).
 /// They pass for inks of their own, although they run into the real one without any edge. Such an
 /// echo joins the ink it leans on. A gradient is different: its steps run into two neighbours.
-/// Blacks a few levels apart always belong together; Oklab sees them far apart, eyes do not.
+/// Blacks a few levels apart are held to less: Oklab sees them far apart, eyes do not.
 fn merge_echoes(seed: &mut [u16], col: &[C3], labs: &[Oklab], core: &[bool], w: usize, h: usize) {
     let n = labs.len();
     let black = |a: C3, b: C3| (0..3).all(|c| a[c].max(b[c]) <= 24.0 && (a[c] - b[c]).abs() <= 10.0);
@@ -297,9 +301,10 @@ fn merge_echoes(seed: &mut [u16], col: &[C3], labs: &[Oklab], core: &[bool], w: 
                 let row = &contact[k * n..(k + 1) * n];
                 let all: usize = row.iter().sum();
                 let into = (0..n).max_by_key(|&j| (row[j], std::cmp::Reverse(j)))?;
-                let leans = row[into] * 10 >= all * 9 && row[into] * 8 > area[k] && oklab_distance(labs[k], labs[into]) < 0.08;
-                let same = leans || (row[into] > 0 && black(col[k], col[into]));
-                (same && area[into] > area[k]).then_some((k, into))
+                // An echo is a narrow fringe. A panel with a body of its own is meant to be there.
+                let fringe = row[into] * 8 > area[k] && area[into] > area[k];
+                let close = row[into] * 10 >= all * 9 && oklab_distance(labs[k], labs[into]) < 0.08;
+                (fringe && (close || black(col[k], col[into]))).then_some((k, into))
             })
             .min_by_key(|&(k, _)| (area[k], k));
         let Some((k, into)) = echo else { return };

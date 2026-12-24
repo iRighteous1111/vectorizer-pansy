@@ -243,8 +243,10 @@ impl Prepared {
     pub fn draw(&self, config: &EngineConfig) -> VectorDocument {
         let mut doc = match self {
             Prepared::Outlines(o) => {
+                let before = style::settings();
                 style::apply(o.style);
                 let mut doc = solve_contours(&o.vg, &o.palette, config, o);
+                style::apply(before);
                 doc.scale(1.0 / o.reduce);
                 doc
             }
@@ -1256,12 +1258,52 @@ mod tests {
             .expect("a transparent logo is flat artwork")
             .draw(&EngineConfig::default());
         assert!(doc.background.is_none());
+        // Nothing covers the open centre: a ray from it crosses every outline an even number of times.
+        let crossings: usize = doc
+            .shapes
+            .iter()
+            .filter(|s| s.fill.is_some())
+            .filter_map(|s| match &s.primitive {
+                Primitive::Path { segments } => Some(segments.iter().filter(|s| matches!(s, PathSegment::MoveTo { .. })).count()),
+                Primitive::Circle { cx, cy, .. } if (cx - 50.0).hypot(cy - 60.0) < 5.0 => Some(1),
+                _ => None,
+            })
+            .sum();
+        assert!(crossings >= 4 && crossings % 2 == 0, "both rings need a hole: {crossings}");
         let mut colors = fills(&doc);
         assert_eq!(colors.iter().filter(|c| **c == "#ffffff").count(), 1, "{colors:?}");
         assert_eq!(colors.iter().filter(|c| **c != "#ffffff").count(), 9, "ring and eight bars: {colors:?}");
         colors.sort();
         colors.dedup();
         assert_eq!(colors.len(), 2, "no colour of the empty area may show up: {colors:?}");
+    }
+
+    /// Nearly solid everywhere: no pixel shows a pure ink, so nothing may be taken for empty.
+    #[test]
+    fn faintly_transparent_picture_is_not_lost() {
+        let mut img = render_cutout(32, 32, |x, y| ((8.0..24.0).contains(&x) && (8.0..24.0).contains(&y)).then_some(Rgba8::rgb(255, 255, 255)));
+        img.rgba.chunks_exact_mut(4).for_each(|p| p[3] = p[3].min(249));
+        let config = EngineConfig::default();
+        let flat = VectorGraphEngine.prepare_flat(&img, &config, None).map(|p| p.draw(&config));
+        let doc = flat.unwrap_or_else(|| VectorGraphEngine.vectorize(&img, &config).unwrap());
+        assert_eq!(fills(&doc), ["#ffffff"]);
+    }
+
+    /// Drawing must not leave its settings behind for the next picture on the same thread.
+    #[test]
+    fn drawing_restores_the_settings_of_the_thread() {
+        let img = render_cutout(64, 64, |x, y| Some(if (x - 32.0).hypot(y - 32.0) < 20.0 { Rgba8::rgb(200, 30, 40) } else { Rgba8::rgb(255, 255, 255) }));
+        let config = EngineConfig::default();
+        let mut p = VectorGraphEngine.prepare(&img, &config, None).unwrap();
+        style::set(style::Style::Cartoon);
+        style::set_scale(2);
+        if let Prepared::Outlines(o) = &mut p {
+            o.style = style::settings();
+        }
+        style::set(style::Style::Generic);
+        style::set_scale(1);
+        p.draw(&config);
+        assert_eq!((style::get(), style::raw_scale()), (style::Style::Generic, 1));
     }
 
     /// A card that fills the picture except for its cut corners is no background to leave out.
