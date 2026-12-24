@@ -81,7 +81,10 @@
   main.pan { cursor: grabbing; }
   .sheet { position: absolute; left: 0; top: 0; background: repeating-conic-gradient(#8f8f8f 0 25%, #a3a3a3 0 50%) 0 0 / 16px 16px; }
   .sheet svg { display: block; width: 100%; height: 100%; }
-  canvas { position: absolute; left: 0; top: 0; pointer-events: none; }
+  canvas, #wires { position: absolute; left: 0; top: 0; pointer-events: none; }
+  #sheet, #art, #ink { transform-origin: 0 0; }
+  #sheet.drawn svg { display: none; }
+  #wires { right: 0; bottom: 0; overflow: hidden; }
   #bar { position: absolute; top: 0; bottom: 0; width: 17px; margin-left: -8px; cursor: ew-resize; display: none; }
   #bar::before { content: ""; position: absolute; inset: 0 8px; background: #000; box-shadow: 0 0 0 1px #fff; }
   #bar::after { content: ""; position: absolute; left: 4px; top: calc(50% - 14px); width: 9px; height: 28px; background: #fff; box-shadow: 0 0 0 1px #000; }
@@ -183,13 +186,14 @@
   </section>
   <section data-panel="regions">
     <h2>Regions</h2>
-    <p id="regionHint">Click a region to select it.</p>
+    <p id="regionHint"></p>
     <div id="regionEdit" hidden style="display:grid;gap:10px">
       <div class="row">
         <input type="color" id="regionColor" style="flex:none" aria-label="Region colour" />
         <input type="text" id="regionHex" spellcheck="false" aria-label="Region colour code" />
       </div>
-      <button id="regionRemove">Remove region</button>
+      <button id="regionSame">Select same colour</button>
+      <button id="regionRemove">Remove</button>
     </div>
     <button data-reset="region">Reset regions</button>
   </section>
@@ -197,10 +201,12 @@
 
 <main id="view">
   <div class="sheet" id="sheet" hidden></div>
-  <canvas id="ink"></canvas>
+  <canvas id="art"></canvas>
+  <div id="wires"><canvas id="ink"></canvas></div>
+  <canvas id="mark"></canvas>
   <div id="bar"></div>
   <div id="lens"><div class="sheet"></div><canvas></canvas></div>
-  <div id="empty">Drop a PNG, JPG or WEBP image, or press Ctrl+V</div>
+  <div id="empty" role="alert">Drop a PNG, JPG or WEBP image, or press Ctrl+V</div>
   <div id="busy" role="status">
     <div>
       <div class="row"><span id="stage"></span><span id="clock"></span></div>
@@ -223,20 +229,55 @@ const DEFAULTS = {
   profile: "auto", strip_background: false, preserve_primitives: true, symmetry: true, repeats: true,
   corner_mode: "auto", corner_sharpness: 0.5, corner_radius: 1, edits: [],
 };
-const view = $("#view"), sheet = $("#sheet"), ink = $("#ink"), bar = $("#bar"), lens = $("#lens");
+const view = $("#view"), sheet = $("#sheet"), art = $("#art"), ink = $("#ink"), mark = $("#mark"), bar = $("#bar"), lens = $("#lens");
 const lensSheet = $(".sheet", lens), lensInk = $("canvas", lens);
 
 let cfg = structuredClone(DEFAULTS);
-let history = [];
-let image = null, name = "image";
+let history = [], future = [];
+let image = null, imageId = null, name = "image";   // the file, and its id once the server has it
 let doc = null;            // last answer of the server, contours extended with Path2D and nodes
 let tab = "result";
 let cam = { x: 0, y: 0, z: 1 };
-let split = 0.5, cursor = null, held = false, hover = null, picked = null;
+let split = 0.5, cursor = null, held = false, hover = null;
+let picked = new Set();    // selected regions
 
 // ---------------------------------------------------------------- server
 
 let run = 0, working = false, again = false;
+
+async function answer(path, options) {
+  let reply;
+  try {
+    reply = await fetch(path, options);
+  } catch {
+    throw new Error("The Vectorizer program does not answer. Start it again, your settings stay here.");
+  }
+  if (reply.ok) return reply;
+  const body = await reply.json().catch(() => ({}));
+  throw Object.assign(new Error(body.error || "Request failed (" + reply.status + ")"), { code: reply.status });
+}
+
+/** Sends a request about the open image. The file itself is only sent when the server does not have it. */
+async function ask(path, extra) {
+  const file = image;
+  for (let retry = true; ; retry = false) {
+    let id = imageId;
+    if (!id) {
+      id = (await (await answer("/api/images", { method: "POST", body: file })).json()).image_id;
+      if (image === file) imageId = id;
+    }
+    try {
+      return await answer(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ image_id: id, config: cfg, ...extra }),
+      });
+    } catch (e) {
+      if (e.code !== 404 || !retry) throw e;
+      if (image === file) imageId = null;
+    }
+  }
+}
 
 async function redraw() {
   if (!image) return;
@@ -246,18 +287,11 @@ async function redraw() {
   const started = performance.now();
   $("#status").textContent = "Working";
   try {
-    const post = await fetch("/api/jobs/vectorize", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ image_base64: image, config: cfg }),
-    });
-    const job = await post.json();
-    if (!post.ok) throw new Error(job.error || "The image could not be sent");
-    for (;;) {
-      const answer = await fetch("/api/jobs/" + job.job_id);
-      const state = await answer.json();
+    const job = await (await ask("/api/jobs/vectorize")).json();
+    while (mine === run) {
+      const state = await (await answer("/api/jobs/" + job.job_id)).json();
       if (mine !== run) break;
-      if (!answer.ok || state.status === "error") throw new Error(state.error || "Vectorizing failed");
+      if (state.status === "error") throw new Error(state.error || "Vectorizing failed");
       if (state.status === "done") { show(state.result); break; }
       const ms = performance.now() - started;
       if (ms > 1200) {
@@ -270,29 +304,42 @@ async function redraw() {
     }
     if (mine === run) $("#status").textContent = "Ready";
   } catch (e) {
-    if (mine === run) $("#status").textContent = e.message;
+    if (mine === run) fail(e.message);
   }
   working = false;
   if (again || mine !== run) { again = false; redraw(); }
   else $("#busy").style.display = "none";
 }
 
+/** Shows what went wrong: large when there is no picture to look at, else in the status line. */
+function fail(message) {
+  $("#status").textContent = doc ? message : "";
+  if (doc) return;
+  $("#empty").textContent = message;
+  $("#empty").hidden = false;
+}
+
 function open(file) {
-  if (!file || !file.type.startsWith("image/")) return;
-  const reader = new FileReader();
-  reader.onload = () => {
-    image = reader.result;
-    name = (file.name || "image").replace(/\.[^.]+$/, "");
-    run++;
-    doc = null; picked = hover = null; held = false; history = [];
-    cfg.edits = [];
-    sheet.hidden = true;
-    $("#empty").hidden = true;
-    syncPanel();
-    paint();
-    redraw();
-  };
-  reader.readAsDataURL(file);
+  if (!file) return;
+  if (!/^image\/(png|jpeg|webp)$/.test(file.type)) {
+    const message = "Only PNG, JPG and WEBP images can be opened, not " + (file.name || "this file");
+    return image ? void ($("#status").textContent = message) : fail(message);
+  }
+  image = file;
+  imageId = null;
+  name = (file.name || "image").replace(/\.[^.]+$/, "");
+  run++;
+  doc = null; hover = null; held = false; history = []; future = [];
+  picked.clear();
+  cfg.edits = [];
+  sheet.hidden = true;
+  $("#empty").hidden = true;
+  $("#info").textContent = "";
+  $("#fill").style.width = 0;
+  $$(".actions button").forEach(b => (b.disabled = true));
+  syncPanel();
+  paint();
+  redraw();
 }
 
 function show(result) {
@@ -303,20 +350,28 @@ function show(result) {
     c.closed = c.d.endsWith("Z");
     c.nodes = [];
     c.handles = [];
-    let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+    let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9, length = 0;
     for (const m of c.d.matchAll(/([MLC]) ([^MLCZ]*)/g)) {
       const v = m[2].trim().split(/\s+/).map(Number);
       const p = [v[v.length - 2], v[v.length - 1]];
       if (m[1] === "C") c.handles.push([c.nodes[c.nodes.length - 1], [v[0], v[1]]], [p, [v[2], v[3]]]);
+      const q = c.nodes[c.nodes.length - 1];
+      if (q) length += Math.hypot(p[0] - q[0], p[1] - q[1]);
       c.nodes.push(p);
       x0 = Math.min(x0, p[0]); x1 = Math.max(x1, p[0]);
       y0 = Math.min(y0, p[1]); y1 = Math.max(y1, p[1]);
     }
     c.box = [x0, y0, x1, y1];
     c.area = (x1 - x0) * (y1 - y0);
+    c.gap = length / Math.max(1, c.nodes.length - 1);
   }
-  sheet.innerHTML = lensSheet.innerHTML = doc.svg;
+  doc.heavy = doc.stats.node_count > 6000 || doc.stats.shape_count > 1500;
+  sheet.classList.remove("drawn");
+  sheet.innerHTML = doc.svg;
   sheet.hidden = false;
+  doc.shapes = shapesOf(sheet.firstElementChild);
+  // The browser needs up to half a second to redraw a large SVG; a canvas takes hundredths.
+  sheet.classList.toggle("drawn", doc.heavy);
   hover = null;
   if (first) fit();
   counts();
@@ -330,14 +385,9 @@ function show(result) {
 async function save(format) {
   $("#status").textContent = "Exporting " + format.toUpperCase();
   try {
-    const answer = await fetch("/api/export", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ image_base64: image, config: cfg, format }),
-    });
-    if (!answer.ok) throw new Error((await answer.json()).error);
+    const file = await (await ask("/api/export", { format })).blob();
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(await answer.blob());
+    a.href = URL.createObjectURL(file);
     a.download = name + "." + format;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 10000);
@@ -352,17 +402,21 @@ async function save(format) {
 function change(update) {
   history.push(JSON.stringify(cfg));
   if (history.length > 200) history.shift();
+  future = [];
   update();
   syncPanel();
   redraw();
 }
 
-function undo() {
-  if (!history.length) return;
-  cfg = JSON.parse(history.pop());
+function step(from, to) {
+  if (!from.length) return;
+  to.push(JSON.stringify(cfg));
+  cfg = JSON.parse(from.pop());
   syncPanel();
   redraw();
 }
+const undo = () => step(history, future);
+const redo = () => step(future, history);
 
 const unlinkOf = (id, relation) => cfg.edits.findIndex(e => e.kind === "unlink" && e.contour === id && e.relation === relation);
 
@@ -383,12 +437,11 @@ function toggleCorner(c, k) {
 }
 
 function editRegion(color) {
-  if (!picked) return;
-  const id = picked;
+  if (!picked.size) return;
   change(() => {
-    cfg.edits = cfg.edits.filter(e => !(e.kind === "region" && e.id === id));
-    cfg.edits.push({ kind: "region", id, color });
-    if (color === null) picked = null;
+    cfg.edits = cfg.edits.filter(e => !(e.kind === "region" && picked.has(e.id)));
+    for (const id of picked) cfg.edits.push({ kind: "region", id, color });
+    if (color === null) picked.clear();
   });
 }
 
@@ -419,10 +472,13 @@ function syncPanel() {
     else el.value = v;
   }
   for (const el of $$("input[type=range]")) label(el);
-  const el = picked && regionElement(picked);
-  $("#regionEdit").hidden = !el;
-  $("#regionHint").textContent = el ? (picked === "background" ? "Background selected." : "Region selected.") : "Click a region to select it.";
-  if (el) $("#regionColor").value = $("#regionHex").value = regionColour(el);
+  const els = [...picked].map(regionElement).filter(Boolean);
+  $("#regionEdit").hidden = !els.length;
+  $("#regionHint").textContent =
+    !els.length ? "Click a region to select it. Hold Shift to select more."
+    : els.length > 1 ? els.length + " regions selected."
+    : picked.has("background") ? "Background selected." : "Region selected.";
+  if (els.length) $("#regionColor").value = $("#regionHex").value = regionColour(els[0]);
 }
 
 function label(el) {
@@ -454,10 +510,23 @@ function fit() {
   cam = { z, x: (view.clientWidth - doc.width * z) / 2, y: (view.clientHeight - doc.height * z) / 2 };
 }
 
-let queued = false;
-function paint() {
+let queued = false, stale = true;
+/** Redraws in the next frame. Pointer moves only touch the marks on top, `all` the outlines too. */
+function paint(all = true) {
+  stale ||= all;
   if (!queued) requestAnimationFrame(() => { queued = false; draw(); });
   queued = true;
+}
+
+// Thousands of shapes take longer to draw than a frame lasts. While such a picture moves, the
+// finished layers are only shifted and scaled; they are drawn sharp again once it rests.
+let base = { ...cam }, moving = 0;
+function moved() {
+  if (doc.heavy) {
+    clearTimeout(moving);
+    moving = setTimeout(() => { moving = 0; paint(); }, 140);
+  }
+  paint();
 }
 
 function place(el, c) {
@@ -474,7 +543,9 @@ function prepare(canvas, w, h) {
     canvas.style.width = w + "px";
     canvas.style.height = h + "px";
   }
-  const g = canvas.getContext("2d");
+  // Asks for a canvas in main memory: outlines with ten thousands of nodes take the graphics card
+  // one to two seconds, the processor a few hundredths.
+  const g = canvas.getContext("2d", { willReadFrequently: true });
   g.setTransform(r, 0, 0, r, 0, 0);
   g.clearRect(0, 0, w, h);
   return g;
@@ -523,14 +594,15 @@ function nodesOf(g, c, list, size, handles) {
   g.stroke();
 }
 
-/** Lines and nodes; nodes shrink when they would cover the lines. */
+/** Lines and nodes. Outlines whose nodes would cover them, like small print, show none until enlarged. */
 function wires(g, c, w, h, handles) {
   const list = visible(c, w, h);
-  const total = list.reduce((n, k) => n + k.nodes.length, 0);
+  const sparse = k => k.gap * c.z;
   strokeAll(g, c, list, "rgba(255,255,255,.85)", 3);
   strokeAll(g, c, list, "#0066ff", 1.2);
-  const room = Math.sqrt((w * h) / Math.max(1, total));
-  if (room > 9) nodesOf(g, c, list, Math.min(6, Math.max(3, room / 6)), handles && room > 40);
+  for (const [from, to, size] of [[10, 18, 3], [18, 34, 4], [34, Infinity, 6]]) {
+    nodesOf(g, c, list.filter(k => sparse(k) >= from && sparse(k) < to), size, handles && from > 10);
+  }
 }
 
 function dot(g, c, k, r) {
@@ -548,22 +620,15 @@ const groupColour = (n, a) => `hsl(${(n * 137.5) % 360} 80% 60% / ${a})`;
 
 const LAYERS = {
   split(g, w, h) {
-    g.save();
-    g.beginPath();
-    g.rect(0, 0, split * w, h);
-    g.clip();
     wires(g, cam, w, h, false);
-    g.restore();
   },
   corners(g, w, h) {
     const list = visible(cam, w, h);
     strokeAll(g, cam, list, "rgba(255,255,255,.7)", 2.4);
     strokeAll(g, cam, list, "#000", 1);
-    if (hover) nodesOf(g, cam, [hover.contour], 5, true);
     const all = list.flatMap(c => c.corners);
     const r = Math.max(2, Math.min(4.5, Math.sqrt((w * h) / Math.max(1, all.length)) / 9));
     for (const k of all) dot(g, cam, k, r);
-    if (hover && hover.corner) dot(g, cam, hover.corner, 7);
   },
   shapes(g, w, h) {
     overlay(g, w, h, c => (c.fitted ? ["rgba(56,189,248,.55)", "#0284c7"] : ["rgba(0,0,0,.12)", "#525252"]));
@@ -584,18 +649,31 @@ const LAYERS = {
   repeats(g, w, h) {
     overlay(g, w, h, c => (c.group === null ? [null, "#737373"] : [groupColour(c.group, 0.65), groupColour(c.group, 1)]));
   },
+};
+
+/** What is under the pointer or selected, on its own canvas so that hovering stays cheap. */
+const MARKS = {
+  corners(g) {
+    if (!hover) return;
+    nodesOf(g, cam, [hover.contour], 5, true);
+    for (const k of hover.contour.corners) dot(g, cam, k, 4.5);
+    if (hover.corner) dot(g, cam, hover.corner, 7);
+  },
   regions(g) {
-    for (const [id, a] of [[hover && hover.region, 0.18], [picked, 0]]) {
+    for (const id of new Set([hover && hover.region, ...picked])) {
       const el = id && regionElement(id);
       if (!el) continue;
       const path = elementPath(el);
       inImage(g, cam, () => {
-        if (a) { g.fillStyle = `rgba(0,102,255,${a})`; g.fill(path, el.getAttribute("fill-rule") || "nonzero"); }
+        if (!picked.has(id)) { g.fillStyle = "rgba(0,102,255,.18)"; g.fill(path, el.getAttribute("fill-rule") || "nonzero"); }
         g.strokeStyle = "#fff"; g.lineWidth = 4 / cam.z; g.stroke(path);
         g.strokeStyle = "#0066ff"; g.lineWidth = 2 / cam.z; g.stroke(path);
       });
     }
   },
+};
+MARKS.shapes = MARKS.symmetry = MARKS.repeats = g => {
+  if (hover) strokeAll(g, cam, [hover.contour], "#000", 3);
 };
 
 /** Washes the picture out and paints every outline by its class; switched-off ones are dashed red. */
@@ -609,9 +687,8 @@ function overlay(g, w, h, style) {
       const off = unlinkOf(c.id, RELATION[tab]) >= 0;
       const [fill, line] = off ? [null, "#dc2626"] : style(c);
       if (fill) { g.fillStyle = fill; g.fill(c.path); }
-      const hot = hover && hover.contour === c;
       g.strokeStyle = line;
-      g.lineWidth = (hot ? 3 : 1.1) / cam.z;
+      g.lineWidth = 1.1 / cam.z;
       g.setLineDash(off ? [5 / cam.z, 3 / cam.z] : []);
       g.stroke(c.path);
     }
@@ -621,22 +698,67 @@ function overlay(g, w, h, style) {
 
 function draw() {
   const w = view.clientWidth, h = view.clientHeight;
-  const g = prepare(ink, w, h);
   bar.style.display = doc && tab === "split" ? "block" : "none";
   bar.style.left = split * w + "px";
+  $("#wires").style.right = tab === "split" ? (1 - split) * w + "px" : 0;
   const lensOn = doc && tab === "inspect" && cursor;
   lens.style.display = lensOn ? "block" : "none";
-  if (!doc) return;
-  place(sheet, cam);
-  if (LAYERS[tab]) LAYERS[tab](g, w, h);
+  const m = prepare(mark, w, h);
+  if (!doc) { prepare(ink, w, h); prepare(art, w, h); return; }
+  if (moving) {
+    const s = cam.z / base.z;
+    sheet.style.transform = `translate(${cam.x}px, ${cam.y}px) scale(${s})`;
+    art.style.transform = ink.style.transform = `translate(${cam.x - base.x * s}px, ${cam.y - base.y * s}px) scale(${s})`;
+  } else if (stale) {
+    base = { ...cam };
+    stale = false;
+    place(sheet, cam);
+    art.style.transform = ink.style.transform = "";
+    const a = prepare(art, w, h);
+    if (doc.heavy) picture(a, cam, w, h);
+    const g = prepare(ink, w, h);
+    if (LAYERS[tab]) LAYERS[tab](g, w, h);
+  }
+  if (MARKS[tab]) MARKS[tab](m);
   if (lensOn) {
     const s = 338, z = cam.z * Number($("#lensZoom").value);
     const px = (cursor.x - cam.x) / cam.z, py = (cursor.y - cam.y) / cam.z;
     const c = { z, x: s / 2 - px * z, y: s / 2 - py * z };
     lens.style.transform = `translate(${cursor.x - s / 2}px, ${cursor.y - s / 2}px)`;
     place(lensSheet, c);
-    wires(prepare(lensInk, s, s), c, s, s, true);
+    const g = prepare(lensInk, s, s);
+    picture(g, c, s, s);
+    wires(g, c, s, s, true);
   }
+}
+
+/** The shapes of the result, bottom to top, ready for drawing and for finding them by position. */
+function shapesOf(svg) {
+  return [...svg.children].map(el => {
+    const v = k => el.getAttribute(k), b = el.getBBox();
+    // A turned ellipse reports its box before the turn.
+    const grow = (v("transform") ? Math.max(b.width, b.height) : 0) + Number(v("stroke-width") || 0);
+    return {
+      id: el.id, path: elementPath(el), rule: v("fill-rule") || "nonzero",
+      fill: v("fill") !== "none" && v("fill"), alpha: Number(v("fill-opacity") ?? 1),
+      stroke: v("stroke"), width: Number(v("stroke-width") || 0),
+      box: [b.x - grow, b.y - grow, b.x + b.width + grow, b.y + b.height + grow],
+    };
+  });
+}
+
+/** Paints the part of the result that lies in a w×h window, without the rest of the picture. */
+function picture(g, c, w, h) {
+  const x0 = -c.x / c.z, y0 = -c.y / c.z, x1 = (w - c.x) / c.z, y1 = (h - c.y) / c.z;
+  inImage(g, c, () => {
+    g.lineCap = g.lineJoin = "round";
+    for (const s of doc.shapes) {
+      if (s.box[2] < x0 || s.box[0] > x1 || s.box[3] < y0 || s.box[1] > y1) continue;
+      g.globalAlpha = s.alpha;
+      if (s.fill) { g.fillStyle = s.fill; g.fill(s.path, s.rule); }
+      if (s.stroke) { g.strokeStyle = s.stroke; g.lineWidth = s.width; g.stroke(s.path); }
+    }
+  });
 }
 
 // ---------------------------------------------------------------- pointer
@@ -669,9 +791,13 @@ function pick(p) {
   if (!doc) return null;
   const x = (p.x - cam.x) / cam.z, y = (p.y - cam.y) / cam.z;
   if (tab === "regions") {
-    const box = view.getBoundingClientRect();
-    for (const el of document.elementsFromPoint(p.x + box.left, p.y + box.top)) {
-      if (el.id && sheet.contains(el) && el !== sheet) return { region: el.id.replace(/_seam$/, "") };
+    for (let k = doc.shapes.length - 1; k >= 0; k--) {
+      const s = doc.shapes[k];
+      if (!s.id || !within(s, x, y, 0)) continue;
+      tester.lineWidth = Math.max(s.width, 4 / cam.z);
+      if ((s.fill && tester.isPointInPath(s.path, x, y, s.rule)) || (!s.fill && tester.isPointInStroke(s.path, x, y))) {
+        return { region: s.id.replace(/_seam$/, "") };
+      }
     }
     return null;
   }
@@ -716,12 +842,13 @@ view.addEventListener("pointermove", e => {
     view.classList.add("pan");
     cam.x = drag.cam.x + dx;
     cam.y = drag.cam.y + dy;
+    moved();
   } else {
     hover = pick(p);
     view.style.cursor = hover && (hover.corner || tab !== "corners") ? "pointer" : "";
   }
   if (!held && !(drag && drag.bar)) cursor = p;
-  paint();
+  paint(false);
 });
 
 view.addEventListener("pointerup", e => {
@@ -731,14 +858,21 @@ view.addEventListener("pointerup", e => {
   if (!d || d.moved || d.bar || e.button) return;
   const hit = pick(at(e));
   if (tab === "inspect") { held = !held; cursor = at(e); }
-  else if (tab === "regions") { picked = hit && hit.region; syncPanel(); }
+  else if (tab === "regions") {
+    const id = hit && hit.region, more = e.shiftKey || e.ctrlKey || e.metaKey;
+    const was = picked.has(id);
+    if (!more) picked.clear();
+    if (id && was && more) picked.delete(id);
+    else if (id) picked.add(id);
+    syncPanel();
+  }
   else if (hit && tab === "corners") { if (hit.corner) toggleCorner(hit.contour, hit.corner); }
   else if (hit) toggleUnlink(hit.contour.id, RELATION[tab]);
-  paint();
+  paint(false);
 });
 
 view.addEventListener("pointercancel", () => { drag = null; view.classList.remove("pan"); });
-view.addEventListener("pointerleave", () => { if (!held) cursor = null; hover = null; paint(); });
+view.addEventListener("pointerleave", () => { if (!held) cursor = null; hover = null; paint(false); });
 view.addEventListener("dblclick", e => { if (e.target !== bar && (tab === "result" || tab === "split" || !hover)) { fit(); paint(); } });
 
 view.addEventListener("wheel", e => {
@@ -748,7 +882,7 @@ view.addEventListener("wheel", e => {
   const small = Math.min(view.clientWidth / doc.width, view.clientHeight / doc.height) / 4;
   const z = Math.min(64, Math.max(small, cam.z * Math.exp(-e.deltaY * 0.0015)));
   cam = { z, x: p.x - ((p.x - cam.x) * z) / cam.z, y: p.y - ((p.y - cam.y) * z) / cam.z };
-  paint();
+  moved();
 }, { passive: false });
 
 // ---------------------------------------------------------------- wiring
@@ -758,6 +892,7 @@ for (const t of TABS) {
   b.textContent = t[0].toUpperCase() + t.slice(1);
   b.dataset.tab = t;
   b.setAttribute("role", "tab");
+  b.title = "Key " + (TABS.indexOf(t) + 1);
   b.onclick = () => { tab = t; hover = null; held = false; cursor = null; view.style.cursor = ""; syncPanel(); paint(); };
   $("#tabs").append(b);
 }
@@ -767,7 +902,7 @@ for (const el of $$("[data-cfg]")) {
     if (el.dataset.cfg === "profile" || el.dataset.cfg === "strip_background") {
       // A new analysis numbers its regions and outlines anew.
       cfg.edits = [];
-      picked = null;
+      picked.clear();
     }
   });
 }
@@ -775,8 +910,20 @@ $$("input[type=range]").forEach(el => (el.oninput = () => { label(el); paint(); 
 $$("[data-reset]").forEach(b => (b.onclick = () => reset(b.dataset.reset)));
 $$("[data-save]").forEach(b => (b.onclick = () => save(b.dataset.save)));
 $("#copy").onclick = async () => {
-  await navigator.clipboard.writeText(doc.svg);
-  $("#status").textContent = "SVG copied";
+  try {
+    await navigator.clipboard.writeText(doc.svg);
+    $("#status").textContent = "SVG copied";
+  } catch {
+    $("#status").textContent = "The browser did not allow copying. Use the SVG button instead.";
+  }
+};
+$("#regionSame").onclick = () => {
+  const colours = new Set([...picked].map(regionElement).filter(Boolean).map(regionColour));
+  for (const el of sheet.querySelectorAll("[id]")) {
+    if (!el.id.endsWith("_seam") && colours.has(regionColour(el))) picked.add(el.id);
+  }
+  syncPanel();
+  paint(false);
 };
 $("#regionColor").onchange = e => editRegion(e.target.value);
 $("#regionHex").onchange = e => {
@@ -791,8 +938,17 @@ addEventListener("dragover", e => { e.preventDefault(); $("#drop").classList.add
 addEventListener("dragleave", () => $("#drop").classList.remove("over"));
 addEventListener("drop", e => { e.preventDefault(); $("#drop").classList.remove("over"); open(e.dataTransfer.files[0]); });
 addEventListener("paste", e => { const f = [...e.clipboardData.files][0]; if (f) open(f); });
-addEventListener("keydown", e => { if ((e.ctrlKey || e.metaKey) && e.key === "z" && e.target.type !== "text") { e.preventDefault(); undo(); } });
-addEventListener("resize", paint);
+addEventListener("keydown", e => {
+  if (e.target.type === "text" || e.altKey) return;
+  const key = e.key.toLowerCase();
+  if (e.ctrlKey || e.metaKey) {
+    const back = key === "z" && !e.shiftKey;
+    if (!back && key !== "z" && key !== "y") return;
+    e.preventDefault();
+    back ? undo() : redo();
+  } else if (TABS[key - 1]) $$("#tabs button")[key - 1].click();
+});
+addEventListener("resize", () => paint());
 syncPanel();
 </script>
 </body>
