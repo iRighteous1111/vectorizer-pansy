@@ -3,6 +3,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use clap::{Parser, Subcommand};
 use engines::{available_engines, create_engine, prepare_with_progress, Prepared};
+use image::ImageDecoder as _;
 use ir::{EngineConfig, RasterImage, StructuralStats};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -76,24 +77,34 @@ enum Commands {
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
-        #[arg(long, default_value_t = 3000)]
-        port: u16,
+        /// Port to use; by default the first free one from 3000 on.
+        #[arg(long)]
+        port: Option<u16>,
         /// Do not open the browser automatically.
         #[arg(long)]
         no_open: bool,
     },
 }
 
+/// The image of a request: the id of an earlier upload, or the file itself.
+#[derive(Debug, Default, Deserialize)]
+struct ImageSource {
+    image_id: Option<String>,
+    image_base64: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct VectorizeRequestPayload {
-    image_base64: String,
+    #[serde(flatten)]
+    image: ImageSource,
     #[serde(default)]
     config: EngineConfig,
 }
 
 #[derive(Debug, Deserialize)]
 struct ExportRequestPayload {
-    image_base64: String,
+    #[serde(flatten)]
+    image: ImageSource,
     #[serde(default)]
     config: EngineConfig,
     #[serde(default = "default_export_format")]
@@ -255,6 +266,13 @@ struct JobStartPayload {
 }
 
 #[derive(Debug, Serialize)]
+struct UploadPayload {
+    image_id: String,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Debug, Serialize)]
 struct HealthPayload {
     status: &'static str,
 }
@@ -273,24 +291,80 @@ fn open_browser(url: &str) {
     let _ = Command::new("xdg-open").arg(url).spawn();
 }
 
+/// Decodes an image the way viewers show it: phones store photos sideways and only note in the
+/// EXIF data how to turn them.
 fn decode_raster_bytes(bytes: &[u8]) -> Result<RasterImage> {
-    let img = image::load_from_memory(bytes)
-        .context("failed to decode raster image (supported: PNG, JPEG, WEBP)")?
-        .to_rgba8();
+    const HELP: &str = "This file is not a readable PNG, JPG or WEBP image";
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .context(HELP)?
+        .into_decoder()
+        .context(HELP)?;
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder).context(HELP)?;
+    img.apply_orientation(orientation);
+    let img = img.to_rgba8();
     let (w, h) = img.dimensions();
     RasterImage::new_rgba(w, h, img.into_raw()).map_err(|e| anyhow!("{e}"))
 }
 
-fn decode_base64_image(raw_b64: &str) -> Result<RasterImage> {
+fn decode_base64(raw_b64: &str) -> Result<Vec<u8>> {
     let trimmed = raw_b64.trim();
     let b64_part = match trimmed.find("base64,") {
         Some(idx) => &trimmed[idx + "base64,".len()..],
         None => trimmed,
     };
-    let bytes = BASE64
-        .decode(b64_part)
-        .context("invalid base64 image payload")?;
-    decode_raster_bytes(&bytes)
+    BASE64.decode(b64_part).context("invalid base64 image payload")
+}
+
+/// Uploaded files, newest last, so an edit does not have to send its image again.
+static UPLOADED: Mutex<VecDeque<(String, Arc<Vec<u8>>)>> = Mutex::new(VecDeque::new());
+const KEEP_UPLOADED: usize = 4;
+const MAX_IMAGE_BYTES: usize = 100 * 1024 * 1024;
+
+fn content_hash(bytes: &[u8]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+/// Keeps an uploaded file and returns its id. The same file always gets the same id.
+fn keep_upload(bytes: Vec<u8>) -> String {
+    let id = format!("img_{:016x}", content_hash(&bytes));
+    let mut list = UPLOADED.lock().unwrap();
+    list.retain(|e| e.0 != id);
+    list.push_back((id.clone(), Arc::new(bytes)));
+    while list.len() > KEEP_UPLOADED {
+        list.pop_front();
+    }
+    id
+}
+
+/// An error with the HTTP status it is answered with.
+struct ApiError(u16, String);
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        ApiError(400, e.to_string())
+    }
+}
+
+impl ImageSource {
+    fn bytes(&self) -> Result<Arc<Vec<u8>>, ApiError> {
+        if let Some(id) = &self.image_id {
+            let mut list = UPLOADED.lock().unwrap();
+            let at = list.iter().position(|e| e.0 == *id);
+            // In use, so it moves to the end that is dropped last.
+            let entry = at.and_then(|k| list.remove(k)).ok_or_else(|| ApiError(404, format!("image not found: {id}")))?;
+            let bytes = Arc::clone(&entry.1);
+            list.push_back(entry);
+            return Ok(bytes);
+        }
+        match &self.image_base64 {
+            Some(b64) => Ok(Arc::new(decode_base64(b64)?)),
+            None => Err(ApiError(400, "image_id or image_base64 is required".to_string())),
+        }
+    }
 }
 
 fn resolve_export_format(fmt_arg: &str, out_path: Option<&Path>) -> Result<&'static str> {
@@ -326,7 +400,7 @@ static ANALYSED: Mutex<VecDeque<(u64, bool, Arc<Prepared>)>> = Mutex::new(VecDeq
 const KEEP_ANALYSED: usize = 4;
 
 /// Everything that influences the analysis: the image and the settings not used while drawing.
-fn analysis_key(image_base64: &str, cfg: &EngineConfig) -> u64 {
+fn analysis_key(image: &[u8], cfg: &EngineConfig) -> u64 {
     let d = EngineConfig::default();
     let analysis = EngineConfig {
         symmetry: d.symmetry,
@@ -339,13 +413,13 @@ fn analysis_key(image_base64: &str, cfg: &EngineConfig) -> u64 {
         ..cfg.clone()
     };
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    image_base64.hash(&mut h);
+    image.hash(&mut h);
     format!("{analysis:?}").hash(&mut h);
     h.finish()
 }
 
-fn draw_image(image_base64: &str, cfg: &EngineConfig, progress: ir::ProgressFn<'_>) -> Result<ir::VectorDocument> {
-    let key = analysis_key(image_base64, cfg);
+fn draw_image(image: &[u8], cfg: &EngineConfig, progress: ir::ProgressFn<'_>) -> Result<ir::VectorDocument> {
+    let key = analysis_key(image, cfg);
     let shapes = cfg.preserve_primitives;
     let known = ANALYSED
         .lock()
@@ -357,7 +431,7 @@ fn draw_image(image_base64: &str, cfg: &EngineConfig, progress: ir::ProgressFn<'
     let prepared = match known {
         Some(p) => p,
         None => {
-            let raster = decode_base64_image(image_base64)?;
+            let raster = decode_raster_bytes(image)?;
             let p = Arc::new(prepare_with_progress(&raster, cfg, progress).map_err(|e| anyhow!("{e}"))?);
             let mut list = ANALYSED.lock().unwrap();
             list.push_back((key, shapes, Arc::clone(&p)));
@@ -371,9 +445,9 @@ fn draw_image(image_base64: &str, cfg: &EngineConfig, progress: ir::ProgressFn<'
     Ok(prepared.draw(cfg))
 }
 
-fn vectorize_payload(p: &VectorizeRequestPayload, progress: ir::ProgressFn<'_>) -> Result<VectorizeResponsePayload> {
+fn vectorize_payload(image: &[u8], cfg: &EngineConfig, progress: ir::ProgressFn<'_>) -> Result<VectorizeResponsePayload> {
     let t0 = Instant::now();
-    let doc = draw_image(&p.image_base64, &p.config, progress)?;
+    let doc = draw_image(image, cfg, progress)?;
     let svg = export_svg(&doc);
     let contours = doc
         .contours
@@ -407,14 +481,65 @@ fn json_response<T: Serialize>(status: u16, body: &T) -> Response<std::io::Curso
         .with_header(header)
 }
 
-fn read_body_string(req: &mut Request, max_bytes: usize) -> Result<String> {
+fn read_body(req: &mut Request, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
     let mut buf = Vec::new();
     let mut reader = req.as_reader().take((max_bytes + 1) as u64);
-    reader.read_to_end(&mut buf)?;
+    reader.read_to_end(&mut buf).map_err(anyhow::Error::from)?;
     if buf.len() > max_bytes {
-        bail!("request payload exceeds limit of {max_bytes} bytes");
+        return Err(ApiError(413, format!("The file is larger than {} MB", max_bytes / (1024 * 1024))));
     }
-    Ok(String::from_utf8(buf).context("request body must be UTF-8 JSON")?)
+    Ok(buf)
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(req: &mut Request) -> Result<T, ApiError> {
+    // Base64 is a third longer than the file.
+    let body = read_body(req, MAX_IMAGE_BYTES / 3 * 4 + 1024 * 1024)?;
+    serde_json::from_slice(&body).map_err(|e| ApiError(400, format!("invalid request: {e}")))
+}
+
+fn upload_image(req: &mut Request) -> Result<UploadPayload, ApiError> {
+    let bytes = read_body(req, MAX_IMAGE_BYTES)?;
+    let raster = decode_raster_bytes(&bytes)?;
+    Ok(UploadPayload { image_id: keep_upload(bytes), width: raster.width, height: raster.height })
+}
+
+fn start_job(req: &mut Request, store: &Arc<Mutex<JobStore>>) -> Result<JobStartPayload, ApiError> {
+    let p: VectorizeRequestPayload = read_json(req)?;
+    let image = p.image.bytes()?;
+    let job_id = store.lock().unwrap().create_job();
+    let worker_id = job_id.clone();
+    let store = Arc::clone(store);
+    std::thread::spawn(move || {
+        let cb = |label: &str, pct: u8| {
+            store.lock().unwrap().update_stage(&worker_id, label, pct);
+        };
+        // A crash on one image must not leave the page waiting forever.
+        let run = std::panic::AssertUnwindSafe(|| vectorize_payload(&image, &p.config, &cb));
+        let res = std::panic::catch_unwind(run)
+            .unwrap_or_else(|_| Err(anyhow!("internal error while vectorizing this image")));
+        match res {
+            Ok(payload) => store.lock().unwrap().finish_ok(&worker_id, payload),
+            Err(err) => store.lock().unwrap().finish_err(&worker_id, err.to_string()),
+        }
+    });
+    Ok(JobStartPayload { job_id })
+}
+
+fn export_image(req: &mut Request) -> Result<(&'static str, Vec<u8>), ApiError> {
+    let p: ExportRequestPayload = read_json(req)?;
+    let fmt = resolve_export_format(&p.format, None)?;
+    let image = p.image.bytes()?;
+    let run = std::panic::AssertUnwindSafe(|| draw_image(&image, &p.config, &|_, _| {}));
+    let doc = std::panic::catch_unwind(run)
+        .unwrap_or_else(|_| Err(anyhow!("internal error while exporting this image")))?;
+    Ok(encode_doc_format(&doc, fmt))
+}
+
+fn answer<T: Serialize>(result: Result<T, ApiError>) -> Response<std::io::Cursor<Vec<u8>>> {
+    match result {
+        Ok(body) => json_response(200, &body),
+        Err(ApiError(status, error)) => json_response(status, &ErrorPayload { error }),
+    }
 }
 
 fn handle_request(mut req: Request, store: &Arc<Mutex<JobStore>>) {
@@ -450,49 +575,15 @@ fn handle_request(mut req: Request, store: &Arc<Mutex<JobStore>>) {
             };
             json_response(200, &payload)
         }
-        (Method::Post, "/api/jobs/vectorize") => {
-            match read_body_string(&mut req, 32 * 1024 * 1024)
-                .and_then(|s| serde_json::from_str::<VectorizeRequestPayload>(&s).map_err(Into::into))
-            {
-                Ok(p) => {
-                    let job_id = store.lock().unwrap().create_job();
-                    let worker_id = job_id.clone();
-                    let store_bg = Arc::clone(store);
-                    std::thread::spawn(move || {
-                        let cb = |label: &str, pct: u8| {
-                            store_bg.lock().unwrap().update_stage(&worker_id, label, pct);
-                        };
-                        // A crash on one image must not leave the page waiting forever.
-                        let run = std::panic::AssertUnwindSafe(|| vectorize_payload(&p, &cb));
-                        let res = std::panic::catch_unwind(run)
-                            .unwrap_or_else(|_| Err(anyhow!("internal error while vectorizing this image")));
-                        match res {
-                            Ok(payload) => store_bg.lock().unwrap().finish_ok(&worker_id, payload),
-                            Err(err) => store_bg.lock().unwrap().finish_err(&worker_id, err.to_string()),
-                        }
-                    });
-                    json_response(200, &JobStartPayload { job_id })
-                }
-                Err(err) => json_response(400, &ErrorPayload { error: err.to_string() }),
+        (Method::Post, "/api/images") => answer(upload_image(&mut req)),
+        (Method::Post, "/api/jobs/vectorize") => answer(start_job(&mut req, store)),
+        (Method::Post, "/api/export") => match export_image(&mut req) {
+            Ok((ct, bytes)) => {
+                let header = Header::from_bytes("Content-Type", ct).unwrap();
+                Response::from_data(bytes).with_status_code(StatusCode(200)).with_header(header)
             }
-        }
-        (Method::Post, "/api/export") => {
-            match read_body_string(&mut req, 32 * 1024 * 1024)
-                .and_then(|s| serde_json::from_str::<ExportRequestPayload>(&s).map_err(Into::into))
-                .and_then(|p| {
-                    let fmt = resolve_export_format(&p.format, None)?;
-                    let doc = draw_image(&p.image_base64, &p.config, &|_, _| {})?;
-                    Ok(encode_doc_format(&doc, fmt))
-                }) {
-                Ok((ct, bytes)) => {
-                    let header = Header::from_bytes("Content-Type", ct).unwrap();
-                    Response::from_data(bytes)
-                        .with_status_code(StatusCode(200))
-                        .with_header(header)
-                }
-                Err(err) => json_response(400, &ErrorPayload { error: err.to_string() }),
-            }
-        }
+            Err(e) => answer::<()>(Err(e)),
+        },
         _ => json_response(
             404,
             &ErrorPayload {
@@ -504,20 +595,51 @@ fn handle_request(mut req: Request, store: &Arc<Mutex<JobStore>>) {
     let _ = req.respond(res);
 }
 
-fn serve_ui(host: &str, port: u16, no_open: bool) -> Result<()> {
-    let addr = format!("{host}:{port}");
-    let url = format!("http://{addr}");
-    let server = tiny_http::Server::http(&addr)
-        .map_err(|e| anyhow!("failed to bind HTTP server at {addr}: {e}"))?;
+const DEFAULT_PORT: u16 = 3000;
+
+/// Opens the asked port. Without a wish, the next free one after the usual port is taken, so a
+/// second window or another program on that port is no problem.
+fn bind_server(host: &str, port: Option<u16>) -> Result<(tiny_http::Server, u16)> {
+    let candidates = match port {
+        Some(p) => p..=p,
+        None => DEFAULT_PORT..=DEFAULT_PORT + 20,
+    };
+    let mut last = None;
+    for p in candidates {
+        match tiny_http::Server::http((host, p)) {
+            Ok(server) => {
+                // Port 0 lets the system choose.
+                let used = server.server_addr().to_ip().map_or(p, |a| a.port());
+                return Ok((server, used));
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    let reason = last.map(|e| e.to_string()).unwrap_or_default();
+    match port {
+        Some(p) => bail!("Port {p} on {host} cannot be used ({reason}). Close the program that uses it or choose another one with --port."),
+        None => bail!("No free port found from {DEFAULT_PORT} to {} on {host} ({reason}). Choose one with --port.", DEFAULT_PORT + 20),
+    }
+}
+
+fn run_server(server: tiny_http::Server) {
     let store = Arc::new(Mutex::new(JobStore::default()));
+    for req in server.incoming_requests() {
+        // An export can take as long as a whole analysis; the page must still get its answers.
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || handle_request(req, &store));
+    }
+}
+
+fn serve_ui(host: &str, port: Option<u16>, no_open: bool) -> Result<()> {
+    let (server, port) = bind_server(host, port)?;
+    let url = format!("http://{host}:{port}");
     println!("Local Vectorizer Web UI running at {url}");
     println!("Press Ctrl+C to stop");
     if !no_open {
         open_browser(&url);
     }
-    for req in server.incoming_requests() {
-        handle_request(req, &store);
-    }
+    run_server(server);
     Ok(())
 }
 
@@ -672,7 +794,7 @@ fn main() -> Result<()> {
             serve_ui(&host, port, no_open)?;
         }
         None => {
-            serve_ui("127.0.0.1", 3000, false)?;
+            serve_ui("127.0.0.1", None, false)?;
         }
     }
     Ok(())
@@ -694,14 +816,115 @@ mod tests {
         }
         let mut png = std::io::Cursor::new(Vec::new());
         image::RgbaImage::from_raw(64, 64, px).unwrap().write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let mut p = VectorizeRequestPayload { image_base64: BASE64.encode(png.into_inner()), config: EngineConfig::default() };
-        let first = vectorize_payload(&p, &|_, _| {}).unwrap();
+        let png = png.into_inner();
+        let mut config = EngineConfig::default();
+        let first = vectorize_payload(&png, &config, &|_, _| {}).unwrap();
         assert!(first.svg.starts_with("<svg"));
         let id = first.svg.split("id=\"").skip(1).map(|s| s.split('"').next().unwrap()).find(|s| s.starts_with("vg_")).unwrap().to_string();
-        p.config.edits.push(ir::Edit::Region { id, color: Some("#00ff00".into()) });
+        config.edits.push(ir::Edit::Region { id, color: Some("#00ff00".into()) });
         let stages = Mutex::new(Vec::new());
-        let second = vectorize_payload(&p, &|s, _| stages.lock().unwrap().push(s.to_string())).unwrap();
+        let second = vectorize_payload(&png, &config, &|s, _| stages.lock().unwrap().push(s.to_string())).unwrap();
         assert!(second.svg.contains("#00ff00"));
         assert_eq!(stages.into_inner().unwrap(), ["Drawing corners and curves"]);
+    }
+
+    fn png(w: u32, h: u32, color: [u8; 4]) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        let img = image::RgbaImage::from_fn(w, h, |x, y| {
+            image::Rgba(if (4..12).contains(&x) && (4..12).contains(&y) { color } else { [255; 4] })
+        });
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    /// A phone photo: stored 40x20, with the note "turn right to view".
+    #[test]
+    fn photos_are_turned_the_way_viewers_show_them() {
+        let mut out = std::io::Cursor::new(Vec::new());
+        // Left half black, so the top half is black once turned.
+        let img = image::RgbImage::from_fn(40, 20, |x, _| image::Rgb(if x < 20 { [0; 3] } else { [255; 3] }));
+        img.write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+        let plain = out.into_inner();
+        let tiff = [b"MM\0\x2a\0\0\0\x08\0\x01".as_slice(), &[1, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0]].concat();
+        let app1 = [&[0xff, 0xe1, 0, (tiff.len() + 8) as u8], b"Exif\0\0".as_slice(), &tiff].concat();
+        let photo = [&plain[..2], &app1, &plain[2..]].concat();
+
+        let before = decode_raster_bytes(&plain).unwrap();
+        assert_eq!((before.width, before.height), (40, 20));
+        let after = decode_raster_bytes(&photo).unwrap();
+        assert_eq!((after.width, after.height), (20, 40));
+        assert!(after.rgba[0] < 60, "top is dark");
+        assert!(after.rgba[(39 * 20) * 4] > 200, "bottom is light");
+    }
+
+    fn call(port: u16, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
+        use std::io::Write;
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(s, "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+        s.write_all(body).unwrap();
+        let mut all = Vec::new();
+        s.read_to_end(&mut all).unwrap();
+        let split = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let status = String::from_utf8_lossy(&all[9..12]).parse().unwrap();
+        (status, all[split + 4..].to_vec())
+    }
+
+    fn text(body: &[u8], key: &str) -> String {
+        let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+        v[key].as_str().unwrap_or_default().to_string()
+    }
+
+    fn test_server() -> u16 {
+        let (server, port) = bind_server("127.0.0.1", Some(0)).unwrap();
+        std::thread::spawn(move || run_server(server));
+        port
+    }
+
+    #[test]
+    fn image_is_sent_once_and_used_by_id() {
+        let port = test_server();
+        let (status, body) = call(port, "POST", "/api/images", &png(16, 24, [200, 20, 20, 255]));
+        assert_eq!(status, 200);
+        let size: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!((size["width"].as_u64(), size["height"].as_u64()), (Some(16), Some(24)));
+        let id = text(&body, "image_id");
+
+        let (status, body) = call(port, "POST", "/api/jobs/vectorize", format!("{{\"image_id\":\"{id}\"}}").as_bytes());
+        assert_eq!(status, 200);
+        let job = text(&body, "job_id");
+        let done = (0..500).find_map(|_| {
+            let (_, body) = call(port, "GET", &format!("/api/jobs/{job}"), b"");
+            assert_ne!(text(&body, "status"), "error");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            (text(&body, "status") == "done").then_some(body)
+        });
+        let v: serde_json::Value = serde_json::from_slice(&done.expect("job finishes")).unwrap();
+        assert!(v["result"]["svg"].as_str().unwrap().starts_with("<svg"));
+
+        for (format, start) in [("svg", "<svg"), ("pdf", "%PDF"), ("dxf", "0\nSECTION")] {
+            let ask = format!("{{\"image_id\":\"{id}\",\"format\":\"{format}\"}}");
+            let (status, file) = call(port, "POST", "/api/export", ask.as_bytes());
+            assert_eq!(status, 200, "{format}");
+            assert!(file.starts_with(start.as_bytes()), "{format}");
+        }
+    }
+
+    #[test]
+    fn bad_requests_get_a_status_and_a_readable_reason() {
+        let port = test_server();
+        let (status, body) = call(port, "POST", "/api/images", b"\x89PNG\r\n\x1a\nbroken");
+        assert_eq!((status, text(&body, "error").as_str()), (400, "This file is not a readable PNG, JPG or WEBP image"));
+        // The page sends the image again on 404, e.g. after the app was restarted.
+        assert_eq!(call(port, "POST", "/api/jobs/vectorize", b"{\"image_id\":\"img_0\"}").0, 404);
+        assert_eq!(call(port, "POST", "/api/jobs/vectorize", b"{}").0, 400);
+        assert_eq!(call(port, "POST", "/api/export", b"not json").0, 400);
+        assert_eq!(call(port, "GET", "/api/jobs/job_99", b"").0, 404);
+    }
+
+    #[test]
+    fn a_busy_port_is_named_in_the_message() {
+        let (_server, port) = bind_server("127.0.0.1", Some(0)).unwrap();
+        let message = bind_server("127.0.0.1", Some(port)).err().expect("port is taken").to_string();
+        assert!(message.contains(&port.to_string()) && message.contains("--port"), "{message}");
     }
 }
