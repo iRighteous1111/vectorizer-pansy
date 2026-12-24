@@ -14,10 +14,10 @@ use crate::segment::LabelMap;
 use ir::color::{oklab_distance, srgb_to_oklab, Oklab};
 use ir::{EngineConfig, Point, RasterImage, Rgba8};
 
-type C3 = [f32; 3];
+pub(crate) type C3 = [f32; 3];
 const NONE: u16 = u16::MAX - 2;
 
-fn d2(a: C3, b: C3) -> f32 {
+pub(crate) fn d2(a: C3, b: C3) -> f32 {
     (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
 }
 
@@ -32,7 +32,7 @@ fn soft_mix(p: C3, a: C3, b: C3) -> (f32, f32) {
 }
 
 /// Share of `a` in `p` and the distance of `p` from the segment a..b.
-fn mix(p: C3, a: C3, b: C3) -> (f32, f32) {
+pub(crate) fn mix(p: C3, a: C3, b: C3) -> (f32, f32) {
     let v = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     let l = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
     if l < 1.0 {
@@ -118,7 +118,7 @@ fn ink_fit(pixels: impl Iterator<Item = usize>, top: &[usize], c: C3, fills: &Ne
 /// Colour space for mixing: luma counts more than chroma, because JPEG stores chroma at half
 /// resolution and smears it across edges. Linear, so mixtures stay straight segments.
 /// `chroma` lowers the weight of colour further where it was measured to be smeared.
-fn work(c: C3, chroma: f32) -> C3 {
+pub(crate) fn work(c: C3, chroma: f32) -> C3 {
     let y = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
     [1.6 * y, 0.62 * chroma * (c[2] - y), 0.72 * chroma * (c[0] - y)]
 }
@@ -316,7 +316,7 @@ fn merge_echoes(seed: &mut [u16], col: &[C3], labs: &[Oklab], core: &[bool], w: 
 /// colour of their own first, which turns soft cut-out edges into ordinary edges between inks.
 pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, LabelMap)> {
     if img.rgba.iter().skip(3).step_by(4).all(|&a| a >= 250) {
-        return segment_opaque(img, cfg);
+        return segment_painted(img, cfg);
     }
     if img.width < 16 || img.height < 16 {
         return None;
@@ -330,12 +330,41 @@ pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, L
         }
         p[3] = 255;
     }
-    let (mut palette, map) = segment_opaque(&filled, cfg)?;
+    let (mut palette, map) = segment_painted(&filled, cfg)?;
     let l = lab(matte);
     let k = nearest(l, &palette.oklab);
     palette.clear_idx = (oklab_distance(l, palette.oklab[k]) < 0.03).then_some(k);
     palette.background_idx = None;
     palette.has_transparency = true;
+    Some((palette, map))
+}
+
+/// Paints over the gradients, if there are any, and reads the rest as plain inks.
+fn segment_painted(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, LabelMap)> {
+    let wanted = matches!(cfg.profile.as_str(), "auto" | "logo" | "poster") && cfg.max_colors.is_none();
+    let with_gradients = || read_painted(img, crate::gradient::flatten(img)?, cfg);
+    wanted.then(with_gradients).flatten().or_else(|| segment_opaque(img, cfg))
+}
+
+fn read_painted(img: &RasterImage, painted: crate::gradient::Flattened, cfg: &EngineConfig) -> Option<(Palette, LabelMap)> {
+    debug_assert_eq!(img.rgba.len(), painted.image.rgba.len());
+    if std::env::var("VZ_DEBUG").is_ok() {
+        painted.fields.iter().for_each(|f| eprintln!("gradient {:?} for {:?}", rgb8(f.0).to_hex_rgb(), f.1));
+    }
+    let (mut palette, map) = segment_opaque(&painted.image, cfg)?;
+    let scale = map.fine.as_ref().map_or(1, |f| f.scale) as f64;
+    for (c, mut g) in painted.fields {
+        let l = lab(c);
+        let k = nearest(l, &palette.oklab);
+        if oklab_distance(l, palette.oklab[k]) < 0.03 {
+            g.scale(scale);
+            palette.gradients.push((k, g));
+        }
+    }
+    // The page can only be filled with one colour; a gradient behind everything is a shape.
+    if !cfg.strip_background && palette.gradients.iter().any(|g| Some(g.0) == palette.background_idx) {
+        palette.background_idx = None;
+    }
     Some((palette, map))
 }
 
@@ -919,7 +948,7 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, Lab
     let flat_rgb: Vec<Rgba8> = (0..total).map(|i| pixel_rgba(source, i % w, i / w)).collect();
     let mut has_transparency = false;
     let background_idx = detect_background(&flat_rgb, &vec![false; total], w, h, &oklab, &mut has_transparency);
-    let palette = Palette { colors, oklab, background_idx, clear_idx: None, has_transparency, interior_ratio: 1.0, exact: false };
+    let palette = Palette { colors, oklab, background_idx, clear_idx: None, gradients: Vec::new(), has_transparency, interior_ratio: 1.0, exact: false };
     let map = LabelMap {
         width: fine.width,
         height: fine.height,

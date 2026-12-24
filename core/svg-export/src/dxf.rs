@@ -8,10 +8,8 @@ fn true_color_i32(c: Rgba8) -> i32 {
 fn shape_color(shape: &Shape) -> Rgba8 {
     if let Some(st) = &shape.stroke {
         st.color
-    } else if let Some(FillStyle::Solid(c)) = shape.fill {
-        c
     } else {
-        Rgba8::rgb(0, 0, 0)
+        shape.fill.as_ref().map_or(Rgba8::rgb(0, 0, 0), FillStyle::color)
     }
 }
 

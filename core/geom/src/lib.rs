@@ -1,6 +1,7 @@
 pub mod contour;
 pub mod fit;
 pub mod flat;
+pub mod gradient;
 pub mod graph;
 pub mod near;
 pub mod optimize;
@@ -116,9 +117,11 @@ fn build_shapes(
     let per_region = relations::parallel(vg.regions.len(), |r_idx| {
         let region = &vg.regions[r_idx];
         let color = palette.colors[region.label as usize];
+        let gradient = palette.gradients.iter().find(|g| g.0 == region.label as usize);
+        let fill = gradient.map_or(FillStyle::Solid(color), |g| FillStyle::Gradient(g.1.clone()));
         let mut out = Vec::new();
         if let Some(prim) = primitive(region) {
-            out.push(Shape::solid(Some(format!("vg_{r_idx}")), prim, color));
+            out.push(Shape { fill: Some(fill), ..Shape::solid(Some(format!("vg_{r_idx}")), prim, color) });
             return out;
         }
         // Assembled strictly from the canonical shared edges, so neighbours have no gaps.
@@ -130,7 +133,7 @@ fn build_shapes(
             out.push(Shape {
                 id: Some(format!("vg_{r_idx}")),
                 primitive: Primitive::Path { segments },
-                fill: Some(FillStyle::Solid(color)),
+                fill: Some(fill),
                 fill_rule: if region.holes.is_empty() { FillRule::NonZero } else { FillRule::EvenOdd },
                 stroke: None,
             });
@@ -138,7 +141,7 @@ fn build_shapes(
         // Seam underlay: a thin stroke along edges shared with a region painted later, so its
         // anti-aliased edge blends with the true neighbour colour (no hairline seams). Edges
         // toward the background get nothing, so no colour leaks out as a rim.
-        if !is_pixel_mode {
+        if !is_pixel_mode && gradient.is_none() {
             let mut seam = Vec::new();
             for l in std::iter::once(&region.outer).chain(region.holes.iter()) {
                 for se in &l.edges {
@@ -1230,7 +1233,7 @@ mod tests {
     }
 
     fn fills(doc: &VectorDocument) -> Vec<String> {
-        doc.shapes.iter().filter_map(|s| s.fill.as_ref().map(|FillStyle::Solid(c)| c.to_hex_rgb())).collect()
+        doc.shapes.iter().filter_map(|s| s.fill.as_ref().map(|f| f.color().to_hex_rgb())).collect()
     }
 
     /// Logos usually come as transparent PNGs. They get the same exact treatment as on paper: thin
@@ -1328,7 +1331,7 @@ mod tests {
     }
 
     /// Compression turns one black into patches of nearly the same black. That is still one ink on
-    /// paper, while a real gradient is no flat artwork.
+    /// paper, while a real gradient stays one.
     #[test]
     fn patches_of_nearly_the_same_ink_are_one_ink_but_a_gradient_is_not() {
         let ripple = |x: u32, y: u32| ((x * 7 + y * 13) % 3) as u8;
@@ -1361,7 +1364,9 @@ mod tests {
         assert_eq!(doc.shapes.len(), 1, "{:?}", fills(&doc));
 
         let sky = paint(&|_, y, r| Rgba8::rgb(40 + y as u8 + r, 90 + (y * 0.8) as u8 + r, 200 + r));
-        assert!(VectorGraphEngine.prepare_flat(&sky, &EngineConfig::default(), None).is_none());
+        let sky = VectorGraphEngine.prepare_flat(&sky, &EngineConfig::default(), None).expect("one gradient");
+        let sky = sky.draw(&EngineConfig::default());
+        assert_eq!((gradients(&sky).len(), sky.shapes.len(), sky.background), (1, 1, None));
     }
 
     /// Hairlines of two inks that cross each other stay whole and keep their own colours.
@@ -1393,5 +1398,63 @@ mod tests {
             .filter(|s| matches!(&s.fill, Some(FillStyle::Solid(c)) if near(&c.to_hex_rgb(), red)))
             .collect();
         assert_eq!(reds.len(), 1, "one connected cross, no dashes: {used:?}");
+    }
+
+    fn gradients(doc: &VectorDocument) -> Vec<&ir::Gradient> {
+        doc.shapes.iter().filter_map(|s| if let Some(FillStyle::Gradient(g)) = &s.fill { Some(g) } else { None }).collect()
+    }
+
+    /// A badge with a gradient comes back as one shape with that gradient, whether the paper is
+    /// white or missing, and the sign on it stays plain.
+    #[test]
+    fn gradients_become_gradients() {
+        let ramp = |a: Rgba8, b: Rgba8, t: f64| {
+            let mix = |p: u8, q: u8| (p as f64 + (q as f64 - p as f64) * t.clamp(0.0, 1.0)).round() as u8;
+            Rgba8::rgb(mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b))
+        };
+        let (violet, orange, white) = (Rgba8::rgb(124, 58, 237), Rgba8::rgb(249, 115, 22), Rgba8::rgb(255, 255, 255));
+        let config = EngineConfig::default();
+        let close = |a: Rgba8, b: Rgba8| a.r.abs_diff(b.r).max(a.g.abs_diff(b.g)).max(a.b.abs_diff(b.b)) <= 6;
+        for paper in [Some(white), None] {
+            let img = render_cutout(140, 140, |x, y| {
+                let sign = (x - 70.0).abs() < 18.0 - 0.6 * (y - 70.0).abs() && (y - 70.0).abs() < 26.0;
+                let badge = (20.0..120.0).contains(&x) && (20.0..120.0).contains(&y);
+                if sign { Some(white) } else if badge { Some(ramp(violet, orange, (x + y - 40.0) / 200.0)) } else { paper }
+            });
+            let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("flat but for the gradient").draw(&config);
+            let g = gradients(&doc);
+            assert_eq!((g.len(), doc.structural_stats().shape_count), (1, 2), "{:?}", fills(&doc));
+            assert!(matches!(g[0].kind, ir::GradientKind::Linear { .. }));
+            for (p, want) in [((20.0, 20.0), violet), ((70.0, 70.0), ramp(violet, orange, 0.5)), ((120.0, 120.0), orange)] {
+                let got = g[0].color_at(g[0].position(Point::new(p.0, p.1)));
+                assert!(close(got, want), "at {p:?}: {got:?} instead of {want:?}");
+            }
+        }
+
+        let ball = render_cutout(140, 140, |x, y| {
+            let inside = (x - 70.0).hypot(y - 70.0) < 50.0;
+            Some(if inside { ramp(Rgba8::rgb(219, 234, 254), Rgba8::rgb(30, 58, 138), (x - 55.0).hypot(y - 50.0) / 80.0) } else { white })
+        });
+        let doc = VectorGraphEngine.prepare_flat(&ball, &config, None).expect("a ball").draw(&config);
+        let g = gradients(&doc);
+        assert_eq!(g.len(), 1);
+        let ir::GradientKind::Radial { center, .. } = g[0].kind else { panic!("{:?}", g[0].kind) };
+        assert!((center.x - 55.0).hypot(center.y - 50.0) < 2.0, "{center:?}");
+    }
+
+    /// Neither soft steps between plain colours nor picture-like shading may turn into a gradient.
+    #[test]
+    fn steps_and_shading_are_no_gradients() {
+        let ripple = |x: f64, y: f64| (((x as u32) * 7 + (y as u32) * 13) % 4) as u8;
+        let steps = render_cutout(120, 120, |x, y| {
+            let v = if x < 60.0 { 236 } else { 250 } + ripple(x, y);
+            Some(Rgba8::rgb(v, v, v))
+        });
+        assert!(gradient::flatten(&steps).is_none());
+        let shaded = render_cutout(120, 120, |x, y| {
+            let v = 128.0 + 60.0 * (x / 11.0).sin() * (y / 13.0).cos() + 20.0 * (x / 40.0).cos();
+            Some(Rgba8::rgb(v as u8, (v * 0.8) as u8, 90))
+        });
+        assert!(gradient::flatten(&shaded).is_none());
     }
 }

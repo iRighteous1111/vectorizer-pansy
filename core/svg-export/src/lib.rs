@@ -6,7 +6,7 @@ pub use dxf::export_dxf;
 pub use eps::export_eps;
 pub use pdf::export_pdf;
 
-use ir::{FillRule, FillStyle, PathSegment, Primitive, Rgba8, Shape, StrokeStyle, VectorDocument};
+use ir::{FillRule, FillStyle, Gradient, GradientKind, PathSegment, Primitive, Rgba8, Shape, StrokeStyle, VectorDocument};
 use std::fmt::Write;
 
 fn fmt_num(v: f64) -> String {
@@ -33,8 +33,16 @@ fn write_paint_attrs(
     fill: Option<&FillStyle>,
     fill_rule: FillRule,
     stroke: Option<&StrokeStyle>,
+    gradients: &[&Gradient],
 ) {
     match fill {
+        Some(FillStyle::Gradient(g)) => {
+            let k = gradients.iter().position(|x| *x == g).unwrap_or(0);
+            let _ = write!(out, " fill=\"url(#gradient_{k})\"");
+            if fill_rule == FillRule::EvenOdd {
+                out.push_str(" fill-rule=\"evenodd\"");
+            }
+        }
         Some(FillStyle::Solid(c)) => {
             let _ = write!(out, " fill=\"{}\"", c.to_hex_rgb());
             if c.a < 255 {
@@ -129,7 +137,37 @@ pub fn path_data(segments: &[PathSegment]) -> String {
     d
 }
 
-fn write_shape(out: &mut String, shape: &Shape) {
+/// The different gradients of a drawing. Shapes painted alike share one.
+pub(crate) fn gradients_of(doc: &VectorDocument) -> Vec<&Gradient> {
+    let mut all: Vec<&Gradient> = Vec::new();
+    for shape in &doc.shapes {
+        if let Some(FillStyle::Gradient(g)) = &shape.fill {
+            if !all.contains(&g) {
+                all.push(g);
+            }
+        }
+    }
+    all
+}
+
+fn write_gradient(out: &mut String, k: usize, g: &Gradient) {
+    let (tag, place) = match g.kind {
+        GradientKind::Linear { from, to } => (
+            "linearGradient",
+            format!("x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"", fmt_num(from.x), fmt_num(from.y), fmt_num(to.x), fmt_num(to.y)),
+        ),
+        GradientKind::Radial { center, radius } => {
+            ("radialGradient", format!("cx=\"{}\" cy=\"{}\" r=\"{}\"", fmt_num(center.x), fmt_num(center.y), fmt_num(radius)))
+        }
+    };
+    let _ = write!(out, "    <{tag} id=\"gradient_{k}\" gradientUnits=\"userSpaceOnUse\" {place}>");
+    for (t, c) in &g.stops {
+        let _ = write!(out, "<stop offset=\"{}\" stop-color=\"{}\" />", fmt_num(*t), c.to_hex_rgb());
+    }
+    let _ = writeln!(out, "</{tag}>");
+}
+
+fn write_shape(out: &mut String, shape: &Shape, gradients: &[&Gradient]) {
     let id_attr = shape
         .id
         .as_ref()
@@ -137,7 +175,7 @@ fn write_shape(out: &mut String, shape: &Shape) {
         .unwrap_or_default();
 
     let mut paint = String::new();
-    write_paint_attrs(&mut paint, shape.fill.as_ref(), shape.fill_rule, shape.stroke.as_ref());
+    write_paint_attrs(&mut paint, shape.fill.as_ref(), shape.fill_rule, shape.stroke.as_ref(), gradients);
 
     match &shape.primitive {
         Primitive::Circle { cx, cy, r } => {
@@ -227,7 +265,7 @@ fn write_bg(out: &mut String, doc: &VectorDocument, bg: Rgba8) {
         },
         bg,
     );
-    write_shape(out, &shape);
+    write_shape(out, &shape, &[]);
 }
 
 /// Serializes a `VectorDocument` IR into an SVG 1.1 string preserving native geometric primitives.
@@ -237,11 +275,17 @@ pub fn export_svg(doc: &VectorDocument) -> String {
     let mut out = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">\n"
     );
+    let gradients = gradients_of(doc);
+    if !gradients.is_empty() {
+        out.push_str("  <defs>\n");
+        gradients.iter().enumerate().for_each(|(k, g)| write_gradient(&mut out, k, g));
+        out.push_str("  </defs>\n");
+    }
     if let Some(bg) = doc.background {
         write_bg(&mut out, doc, bg);
     }
     for shape in &doc.shapes {
-        write_shape(&mut out, shape);
+        write_shape(&mut out, shape, &gradients);
     }
     out.push_str("</svg>\n");
     out
@@ -470,5 +514,35 @@ mod tests {
         let card = one(Primitive::Rect { x: 0.0, y: 0.0, width: 800.0, height: 800.0, rx: 200.0, ry: 200.0 });
         let corner: Vec<Point> = card.into_iter().filter(|p| p.x <= 200.001 && p.y <= 200.001).collect();
         assert!(corner.len() > 8 && off(&corner, Point::new(200.0, 200.0), 200.0) < 0.052);
+    }
+
+    #[test]
+    fn gradients_reach_every_format() {
+        let g = Gradient {
+            kind: GradientKind::Linear { from: Point::new(10.0, 0.0), to: Point::new(90.0, 0.0) },
+            stops: vec![(0.0, Rgba8::rgb(255, 0, 0)), (0.25, Rgba8::rgb(0, 255, 0)), (1.0, Rgba8::rgb(0, 0, 255))],
+        };
+        let bar = |y: f64| Shape {
+            fill: Some(FillStyle::Gradient(g.clone())),
+            ..Shape::solid(None, Primitive::Rect { x: 10.0, y, width: 80.0, height: 20.0, rx: 0.0, ry: 0.0 }, Rgba8::rgb(0, 0, 0))
+        };
+        let mut doc = VectorDocument::new(100.0, 100.0);
+        doc.shapes = vec![bar(10.0), bar(50.0)];
+
+        let svg = export_svg(&doc);
+        assert_eq!(svg.matches("<linearGradient").count(), 1, "alike gradients are shared");
+        assert_eq!(svg.matches("fill=\"url(#gradient_0)\"").count(), 2);
+        assert!(svg.contains("<stop offset=\"0.25\" stop-color=\"#00ff00\" />"));
+
+        let pdf = String::from_utf8_lossy(&export_pdf(&doc)).into_owned();
+        assert!(pdf.contains("/Shading << /Sh0 << /ShadingType 2") && pdf.contains("/Bounds [0.25]"));
+        assert_eq!(pdf.matches("W n\n/Sh0 sh\nQ").count(), 2);
+        let eps = export_eps(&doc);
+        assert!(eps.contains("%%LanguageLevel: 3") && eps.contains("/Sh0 << /ShadingType 2"));
+        assert_eq!(export_dxf(&doc).matches("0\nPOLYLINE\n").count(), 2);
+
+        doc.scale(2.0);
+        let FillStyle::Gradient(g) = doc.shapes[0].fill.clone().unwrap() else { unreachable!() };
+        assert_eq!(g.color_at(g.position(Point::new(60.0, 5.0))), Rgba8::rgb(0, 255, 0));
     }
 }

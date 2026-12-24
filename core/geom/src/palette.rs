@@ -9,6 +9,8 @@ pub struct Palette {
     /// Stand-in ink for transparent areas of flat artwork: it takes part in the measuring like
     /// any ink, but its regions are holes, never shapes.
     pub clear_idx: Option<usize>,
+    /// Inks that stand for a gradient, with the gradient in the coordinates of the graph.
+    pub gradients: Vec<(usize, ir::Gradient)>,
     pub has_transparency: bool,
     pub interior_ratio: f32,
     /// Exact-palette input (hard edges, no AA): boundaries are pixel staircases.
@@ -131,6 +133,7 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
             oklab: vec![srgb_to_oklab(white), srgb_to_oklab(black)],
             background_idx: if has_transparency { None } else { Some(0) },
             clear_idx: None,
+            gradients: Vec::new(),
             has_transparency,
             interior_ratio: 1.0,
             exact: false,
@@ -144,6 +147,7 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
             oklab: vec![srgb_to_oklab(white)],
             background_idx: None,
             clear_idx: None,
+            gradients: Vec::new(),
             has_transparency: true,
             interior_ratio: 1.0,
             exact: false,
@@ -259,6 +263,7 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
                 oklab: final_labs,
                 background_idx,
                 clear_idx: None,
+            gradients: Vec::new(),
                 has_transparency,
                 // Hard edges, not noise: keep the clean-input fitting path.
                 interior_ratio: 1.0,
@@ -604,6 +609,7 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
         oklab: final_labs,
         background_idx,
         clear_idx: None,
+            gradients: Vec::new(),
         has_transparency,
         interior_ratio,
         exact: false,

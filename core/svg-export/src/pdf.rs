@@ -1,4 +1,4 @@
-use ir::{FillRule, FillStyle, PathSegment, Primitive, Rgba8, Shape, VectorDocument};
+use ir::{FillRule, FillStyle, Gradient, GradientKind, PathSegment, Primitive, Rgba8, Shape, VectorDocument};
 use std::fmt::Write;
 
 const KAPPA: f64 = 0.552_284_749_830_793_6;
@@ -72,8 +72,36 @@ fn push_rgb(out: &mut String, op: &str, c: Rgba8) {
     );
 }
 
-fn write_pdf_shape(out: &mut String, shape: &Shape) {
-    let has_fill = matches!(shape.fill, Some(FillStyle::Solid(_)));
+/// A gradient as a shading dictionary. PDF and PostScript write it the same way.
+pub(crate) fn shading(g: &Gradient) -> String {
+    let rgb = |c: Rgba8| format!("[{:.4} {:.4} {:.4}]", c.r as f64 / 255.0, c.g as f64 / 255.0, c.b as f64 / 255.0);
+    let step = |a: Rgba8, b: Rgba8| format!("<< /FunctionType 2 /Domain [0 1] /C0 {} /C1 {} /N 1 >>", rgb(a), rgb(b));
+    // The function has to cover 0..1 without a jump at either end.
+    let mut stops = g.stops.clone();
+    let (first, last) = (stops[0], stops[stops.len() - 1]);
+    if first.0 > 0.0 {
+        stops.insert(0, (0.0, first.1));
+    }
+    if last.0 < 1.0 {
+        stops.push((1.0, last.1));
+    }
+    let parts: Vec<String> = stops.windows(2).map(|w| step(w[0].1, w[1].1)).collect();
+    let bounds: Vec<String> = stops[1..stops.len() - 1].iter().map(|s| fmt(s.0)).collect();
+    let function = format!(
+        "<< /FunctionType 3 /Domain [0 1] /Functions [{}] /Bounds [{}] /Encode [{}] >>",
+        parts.join(" "),
+        bounds.join(" "),
+        vec!["0 1"; parts.len()].join(" ")
+    );
+    let (kind, coords) = match g.kind {
+        GradientKind::Linear { from, to } => (2, format!("{} {} {} {}", fmt(from.x), fmt(from.y), fmt(to.x), fmt(to.y))),
+        GradientKind::Radial { center: c, radius } => (3, format!("{x} {y} 0 {x} {y} {}", fmt(radius), x = fmt(c.x), y = fmt(c.y))),
+    };
+    format!("<< /ShadingType {kind} /ColorSpace /DeviceRGB /Coords [{coords}] /Function {function} /Extend [true true] >>")
+}
+
+fn write_pdf_shape(out: &mut String, shape: &Shape, gradients: &[&Gradient]) {
+    let has_fill = shape.fill.is_some();
     let has_stroke = shape.stroke.is_some();
     if !has_fill && !has_stroke {
         return;
@@ -162,6 +190,13 @@ fn write_pdf_shape(out: &mut String, shape: &Shape) {
         }
     }
 
+    if let Some(FillStyle::Gradient(g)) = &shape.fill {
+        // The shading covers everything, so the shape becomes the clip.
+        let clip = if shape.fill_rule == FillRule::EvenOdd { "W*" } else { "W" };
+        let k = gradients.iter().position(|x| *x == g).unwrap_or(0);
+        let _ = writeln!(out, "{clip} n\n/Sh{k} sh\nQ");
+        return;
+    }
     let paint_op = match (has_fill, has_stroke, shape.fill_rule) {
         (true, true, FillRule::EvenOdd) => "B*",
         (true, true, FillRule::NonZero) => "B",
@@ -186,8 +221,9 @@ pub(crate) fn page_content(doc: &VectorDocument) -> String {
         push_rgb(&mut stream, "rg", bg);
         let _ = writeln!(stream, "0 0 {} {} re f", fmt(w), fmt(h));
     }
+    let gradients = crate::gradients_of(doc);
     for shape in &doc.shapes {
-        write_pdf_shape(&mut stream, shape);
+        write_pdf_shape(&mut stream, shape, &gradients);
     }
     stream.push_str("Q\n");
     stream
@@ -210,10 +246,13 @@ pub fn export_pdf(doc: &VectorDocument) -> Vec<u8> {
     offsets[2] = pdf.len();
     pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
 
+    let shadings: String =
+        crate::gradients_of(doc).iter().enumerate().map(|(k, g)| format!("/Sh{k} {} ", shading(g))).collect();
+    let resources = if shadings.is_empty() { String::new() } else { format!("/Shading << {shadings}>> ") };
     offsets[3] = pdf.len();
     pdf.extend_from_slice(
         format!(
-            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Contents 4 0 R /Resources << >> >>\nendobj\n",
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Contents 4 0 R /Resources << {resources}>> >>\nendobj\n",
             fmt(w),
             fmt(h)
         )

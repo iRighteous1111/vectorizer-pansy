@@ -88,6 +88,77 @@ pub enum FillRule {
 #[serde(tag = "type", content = "color", rename_all = "snake_case")]
 pub enum FillStyle {
     Solid(Rgba8),
+    Gradient(Gradient),
+}
+
+impl FillStyle {
+    /// One colour that stands for the whole fill.
+    pub fn color(&self) -> Rgba8 {
+        match self {
+            FillStyle::Solid(c) => *c,
+            FillStyle::Gradient(g) => g.color_at(0.5),
+        }
+    }
+}
+
+/// A colour that changes evenly across a shape, in document coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Gradient {
+    pub kind: GradientKind,
+    /// Position from 0 to 1 and colour, in rising order; at least two.
+    pub stops: Vec<(f64, Rgba8)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GradientKind {
+    Linear { from: Point, to: Point },
+    Radial { center: Point, radius: f64 },
+}
+
+impl Gradient {
+    /// Position of a point along the gradient, not limited to 0..1.
+    pub fn position(&self, p: Point) -> f64 {
+        match self.kind {
+            GradientKind::Linear { from, to } => {
+                let (dx, dy) = (to.x - from.x, to.y - from.y);
+                ((p.x - from.x) * dx + (p.y - from.y) * dy) / (dx * dx + dy * dy).max(1e-12)
+            }
+            GradientKind::Radial { center, radius } => (p.x - center.x).hypot(p.y - center.y) / radius.max(1e-9),
+        }
+    }
+
+    /// Exact colour (0..255 per channel) at a position.
+    pub fn rgb_at(&self, t: f64) -> [f64; 3] {
+        let rgb = |c: Rgba8| [c.r as f64, c.g as f64, c.b as f64];
+        let k = self.stops.iter().position(|s| s.0 >= t).unwrap_or(self.stops.len() - 1);
+        if k == 0 {
+            return rgb(self.stops[0].1);
+        }
+        let (a, b) = (self.stops[k - 1], self.stops[k]);
+        let u = ((t - a.0) / (b.0 - a.0).max(1e-9)).clamp(0.0, 1.0);
+        let (ca, cb) = (rgb(a.1), rgb(b.1));
+        std::array::from_fn(|c| ca[c] + (cb[c] - ca[c]) * u)
+    }
+
+    pub fn color_at(&self, t: f64) -> Rgba8 {
+        let c = self.rgb_at(t).map(|v| v.round().clamp(0.0, 255.0) as u8);
+        Rgba8::rgb(c[0], c[1], c[2])
+    }
+
+    pub fn scale(&mut self, s: f64) {
+        let by = |p: &mut Point| *p = Point::new(p.x * s, p.y * s);
+        match &mut self.kind {
+            GradientKind::Linear { from, to } => {
+                by(from);
+                by(to);
+            }
+            GradientKind::Radial { center, radius } => {
+                by(center);
+                *radius *= s;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -239,6 +310,9 @@ impl VectorDocument {
         for shape in &mut self.shapes {
             if let Some(st) = &mut shape.stroke {
                 st.width *= s;
+            }
+            if let Some(FillStyle::Gradient(g)) = &mut shape.fill {
+                g.scale(s);
             }
             match &mut shape.primitive {
                 Primitive::Circle { cx, cy, r } => {
