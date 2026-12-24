@@ -44,7 +44,7 @@ fn sample_cubic(p0: Point, c1: Point, c2: Point, p3: Point, out: &mut Vec<Point>
     // of the control polygon.
     let bend = |a: Point, b: Point, c: Point| (a.x - 2.0 * b.x + c.x).hypot(a.y - 2.0 * b.y + c.y);
     let m = bend(p0, c1, c2).max(bend(c1, c2, p3));
-    let steps = (6.0 * m / (8.0 * FLATNESS)).sqrt().ceil().clamp(1.0, 256.0) as usize;
+    let steps = (6.0 * m / (8.0 * FLATNESS)).sqrt().ceil().clamp(1.0, 65_536.0) as usize;
     for k in 1..=steps {
         let t = k as f64 / steps as f64;
         let mt = 1.0 - t;

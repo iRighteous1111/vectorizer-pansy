@@ -222,7 +222,7 @@ impl Shape {
     /// Seam underlays (`vg_N_seam`) are strokes that hide anti-aliasing gaps between neighbours
     /// on screen. They repeat an outline that is already there: no part of the drawing.
     pub fn is_seam_underlay(&self) -> bool {
-        self.fill.is_none() && self.id.as_deref().is_some_and(|id| id.ends_with("_seam"))
+        self.fill.is_none() && self.id.as_deref().is_some_and(|id| id.starts_with("vg_") && id.ends_with("_seam"))
     }
 }
 
