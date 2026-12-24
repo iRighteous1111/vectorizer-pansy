@@ -554,6 +554,9 @@ impl VectorGraphEngine {
         }
         if !is_pixel_mode && !palette.exact {
             segment::verify_slivers(image, &mut label_map, &palette);
+            if config.max_colors.is_none() {
+                segment::refine_region_colours(image, &mut label_map, &mut palette);
+            }
             segment::refine_stroke_colours(image, &label_map, &mut palette);
         }
         report("Building shared-edge Vector Graph", 78);

@@ -1872,6 +1872,73 @@ fn trace_line_skeletons(
     (out_mask, runs)
 }
 
+/// A large area whose pixels clearly differ from its palette colour gets a colour of its own: a
+/// dark grey coat must not turn as brown as the hat above it. Areas of one shade share the entry.
+pub fn refine_region_colours(img: &RasterImage, lm: &mut LabelMap, palette: &mut Palette) {
+    let (w, h) = (lm.width, lm.height);
+    let least = (w * h / 400).max(64);
+    let src = |i: usize| Rgba8::rgb(img.rgba[i * 4], img.rgba[i * 4 + 1], img.rgba[i * 4 + 2]);
+    let mut seen = vec![false; w * h];
+    let mut found: Vec<(Vec<usize>, Rgba8)> = Vec::new();
+    for start in 0..w * h {
+        let own = lm.labels[start];
+        if seen[start] || own == TRANSPARENT_LABEL {
+            continue;
+        }
+        seen[start] = true;
+        let mut comp = vec![start];
+        let mut inner = Vec::new();
+        let mut q = 0;
+        while q < comp.len() {
+            let i = comp[q];
+            q += 1;
+            let (x, y) = (i % w, i / w);
+            let mut all = true;
+            for j in [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)]
+                .into_iter()
+                .flatten()
+            {
+                if lm.labels[j] != own {
+                    all = false;
+                } else if !seen[j] {
+                    seen[j] = true;
+                    comp.push(j);
+                }
+            }
+            if all {
+                inner.push(rgb_f(src(i)));
+            }
+        }
+        if inner.len() < least {
+            continue;
+        }
+        let m = median_rgb(inner);
+        let c = Rgba8::rgb(m[0] as u8, m[1] as u8, m[2] as u8);
+        if crate::palette::perceptual_dist(srgb_to_oklab(c), palette.oklab[own as usize]) > 0.035 {
+            found.push((comp, c));
+        }
+    }
+    found.sort_by_key(|f| std::cmp::Reverse(f.0.len()));
+    for (comp, c) in found {
+        let lab = srgb_to_oklab(c);
+        let near = (0..palette.oklab.len())
+            .map(|k| (k, crate::palette::perceptual_dist(lab, palette.oklab[k])))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let to = match near {
+            Some((k, d)) if d < 0.018 => k,
+            _ if palette.colors.len() < 160 => {
+                palette.colors.push(c);
+                palette.oklab.push(lab);
+                palette.colors.len() - 1
+            }
+            _ => continue,
+        };
+        for i in comp {
+            lm.labels[i] = to as u16;
+        }
+    }
+}
+
 fn rgb_f(c: Rgba8) -> [f32; 3] {
     [c.r as f32, c.g as f32, c.b as f32]
 }
