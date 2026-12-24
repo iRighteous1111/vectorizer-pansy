@@ -6,6 +6,9 @@ pub struct Palette {
     pub colors: Vec<Rgba8>,
     pub oklab: Vec<Oklab>,
     pub background_idx: Option<usize>,
+    /// Stand-in ink for transparent areas of flat artwork: it takes part in the measuring like
+    /// any ink, but its regions are holes, never shapes.
+    pub clear_idx: Option<usize>,
     pub has_transparency: bool,
     pub interior_ratio: f32,
     /// Exact-palette input (hard edges, no AA): boundaries are pixel staircases.
@@ -127,6 +130,7 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
             colors: vec![white, black],
             oklab: vec![srgb_to_oklab(white), srgb_to_oklab(black)],
             background_idx: if has_transparency { None } else { Some(0) },
+            clear_idx: None,
             has_transparency,
             interior_ratio: 1.0,
             exact: false,
@@ -139,6 +143,7 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
             colors: vec![white],
             oklab: vec![srgb_to_oklab(white)],
             background_idx: None,
+            clear_idx: None,
             has_transparency: true,
             interior_ratio: 1.0,
             exact: false,
@@ -253,6 +258,7 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
                 colors: final_colors,
                 oklab: final_labs,
                 background_idx,
+                clear_idx: None,
                 has_transparency,
                 // Hard edges, not noise: keep the clean-input fitting path.
                 interior_ratio: 1.0,
@@ -597,6 +603,7 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
         colors: final_colors,
         oklab: final_labs,
         background_idx,
+        clear_idx: None,
         has_transparency,
         interior_ratio,
         exact: false,
@@ -1079,6 +1086,11 @@ pub(crate) fn detect_background(
     final_labs: &[Oklab],
     has_transparency: &mut bool,
 ) -> Option<usize> {
+    // A picture with transparent parts has no paper: the colour along its border is a shape,
+    // like a card with cut corners, and has to be drawn.
+    if *has_transparency {
+        return None;
+    }
     // Border background detection: transparent border beats any opaque border color.
     let mut border_counts = vec![0usize; final_labs.len()];
     let mut border_trans = 0usize;

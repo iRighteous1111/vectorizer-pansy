@@ -1195,4 +1195,84 @@ mod tests {
             stats.node_count
         );
     }
+
+    /// Renders `color_at` with 4x4 samples per pixel; `None` is transparent.
+    fn render_cutout(w: u32, h: u32, color_at: impl Fn(f64, f64) -> Option<Rgba8>) -> RasterImage {
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for py in 0..h {
+            for px in 0..w {
+                let (mut sum, mut hit) = ([0.0f64; 3], 0.0f64);
+                for k in 0..16 {
+                    let (x, y) = (px as f64 + ((k % 4) as f64 + 0.5) / 4.0, py as f64 + ((k / 4) as f64 + 0.5) / 4.0);
+                    if let Some(c) = color_at(x, y) {
+                        hit += 1.0;
+                        for (s, v) in sum.iter_mut().zip([c.r, c.g, c.b]) {
+                            *s += v as f64;
+                        }
+                    }
+                }
+                let c = sum.map(|s| (s / hit.max(1.0)).round() as u8);
+                rgba.extend_from_slice(&[c[0], c[1], c[2], (hit / 16.0 * 255.0f64).round() as u8]);
+            }
+        }
+        RasterImage::new_rgba(w, h, rgba).unwrap()
+    }
+
+    fn fills(doc: &VectorDocument) -> Vec<String> {
+        doc.shapes.iter().filter_map(|s| s.fill.as_ref().map(|FillStyle::Solid(c)| c.to_hex_rgb())).collect()
+    }
+
+    /// Logos usually come as transparent PNGs. They get the same exact treatment as on paper: thin
+    /// strokes survive, white parts stay and the holes stay open.
+    #[test]
+    fn transparent_logo_keeps_thin_strokes_white_parts_and_holes() {
+        let (navy, white) = (Rgba8::rgb(20, 42, 86), Rgba8::rgb(255, 255, 255));
+        let img = render_cutout(160, 120, |x, y| {
+            let d = (x - 50.0).hypot(y - 60.0);
+            if d < 14.0 {
+                return None; // open centre
+            }
+            if d < 26.0 {
+                return Some(white);
+            }
+            if d < 40.0 {
+                return Some(navy);
+            }
+            // Fine print: bars 1.6 px wide with gaps of 3.4 px.
+            let bar = (105.0..145.0).contains(&x) && (40.0..80.0).contains(&y) && (x - 105.0) % 5.0 < 1.6;
+            bar.then_some(navy)
+        });
+        let doc = VectorGraphEngine
+            .prepare_flat(&img, &EngineConfig::default(), None)
+            .expect("a transparent logo is flat artwork")
+            .draw(&EngineConfig::default());
+        assert!(doc.background.is_none());
+        let mut colors = fills(&doc);
+        assert_eq!(colors.iter().filter(|c| **c == "#ffffff").count(), 1, "{colors:?}");
+        assert_eq!(colors.iter().filter(|c| **c != "#ffffff").count(), 9, "ring and eight bars: {colors:?}");
+        colors.sort();
+        colors.dedup();
+        assert_eq!(colors.len(), 2, "no colour of the empty area may show up: {colors:?}");
+    }
+
+    /// A card that fills the picture except for its cut corners is no background to leave out.
+    #[test]
+    fn large_shape_with_transparent_corners_is_drawn() {
+        let red = Rgba8::rgb(184, 33, 38);
+        for corner in [3.0, 22.0] {
+            let img = render_cutout(120, 80, |x, y| {
+                let inside = x + y > corner && (120.0 - x) + (80.0 - y) > corner;
+                inside.then_some(if (x - 60.0).hypot(y - 40.0) < 15.0 { Rgba8::rgb(250, 250, 250) } else { red })
+            });
+            let doc = VectorGraphEngine.vectorize(&img, &EngineConfig::default()).unwrap();
+            let flat = VectorGraphEngine
+                .prepare_flat(&img, &EngineConfig::default(), None)
+                .expect("flat artwork")
+                .draw(&EngineConfig::default());
+            for doc in [doc, flat] {
+                assert!(doc.background.is_none());
+                assert_eq!(fills(&doc).iter().filter(|c| **c == "#b82126").count(), 1, "corner {corner}: {:?}", fills(&doc));
+            }
+        }
+    }
 }

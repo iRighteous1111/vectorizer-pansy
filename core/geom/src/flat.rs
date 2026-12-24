@@ -216,15 +216,88 @@ fn explain_at(p: C3, near: &Near, col: &[C3], vary: f32) -> (u16, f32, f32, u16)
     best
 }
 
+/// Colour of a transparent picture's empty areas while it is measured, as far as possible from
+/// its own colours and from the blends its edges make. `None` when parts are see-through on
+/// purpose (glass, soft shadows): those are no mixture of an ink and nothing.
+fn matte_for(img: &RasterImage) -> Option<C3> {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let alpha = |x: usize, y: usize| img.rgba[(y * w + x) * 4 + 3];
+    let mut veil = 0usize;
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let a = alpha(x, y);
+            let steady = |b: u8| a.abs_diff(b) <= 3;
+            if (16..240).contains(&a) && steady(alpha(x - 1, y)) && steady(alpha(x + 1, y)) && steady(alpha(x, y - 1)) && steady(alpha(x, y + 1)) {
+                veil += 1;
+            }
+        }
+    }
+    if veil > (w * h / 2000).max(12) {
+        return None;
+    }
+    let mut bins: crate::HashMap<u32, u32> = Default::default();
+    for p in img.rgba.chunks_exact(4).filter(|p| p[3] >= 250) {
+        *bins.entry(((p[0] as u32 >> 4) << 8) | ((p[1] as u32 >> 4) << 4) | (p[2] as u32 >> 4)).or_default() += 1;
+    }
+    let mut bins: Vec<(u32, u32)> = bins.into_iter().collect();
+    bins.sort_by_key(|b| (std::cmp::Reverse(b.1), b.0));
+    let inks: Vec<C3> = bins
+        .iter()
+        .take(32)
+        .map(|&(k, _)| work([(k >> 8 & 15) as f32 * 17.0, (k >> 4 & 15) as f32 * 17.0, (k & 15) as f32 * 17.0], 1.0))
+        .collect();
+    let steps = [0.0f32, 128.0, 255.0];
+    let candidates = (0..27).map(|k| [steps[k / 9], steps[k / 3 % 3], steps[k % 3]]);
+    let room = |c: C3| {
+        let m = work(c, 1.0);
+        let apart = inks.iter().map(|&a| d2(a, m).sqrt()).fold(f32::MAX, f32::min);
+        // An ink halfway between another ink and the matte would look like that ink's edge.
+        let mut clear = f32::MAX;
+        for (i, &a) in inks.iter().enumerate() {
+            for (j, &b) in inks.iter().enumerate() {
+                if i != j && d2(a, b) > 24.0 * 24.0 {
+                    clear = clear.min(mix(b, a, m).1);
+                }
+            }
+        }
+        apart.min(3.0 * clear + 40.0)
+    };
+    candidates.map(|c| (room(c), c)).max_by(|a, b| a.0.total_cmp(&b.0)).map(|c| c.1)
+}
+
+/// Finds the inks and the exact layout of flat artwork. Transparent areas are filled with a
+/// colour of their own first, which turns soft cut-out edges into ordinary edges between inks.
 pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, LabelMap)> {
+    if img.rgba.iter().skip(3).step_by(4).all(|&a| a >= 250) {
+        return segment_opaque(img, cfg);
+    }
+    if img.width < 16 || img.height < 16 {
+        return None;
+    }
+    let matte = matte_for(img)?;
+    let mut filled = img.clone();
+    for p in filled.rgba.chunks_exact_mut(4) {
+        let a = p[3] as f32 / 255.0;
+        for c in 0..3 {
+            p[c] = (p[c] as f32 * a + matte[c] * (1.0 - a)).round() as u8;
+        }
+        p[3] = 255;
+    }
+    let (mut palette, map) = segment_opaque(&filled, cfg)?;
+    let l = lab(matte);
+    let k = nearest(l, &palette.oklab);
+    palette.clear_idx = (oklab_distance(l, palette.oklab[k]) < 0.03).then_some(k);
+    palette.background_idx = None;
+    palette.has_transparency = true;
+    Some((palette, map))
+}
+
+fn segment_opaque(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, LabelMap)> {
     let (w, h) = (img.width as usize, img.height as usize);
     if w < 16 || h < 16 || !matches!(cfg.profile.as_str(), "auto" | "logo" | "poster") {
         return None;
     }
     let debug = std::env::var("VZ_DEBUG").is_ok();
-    if img.rgba.iter().skip(3).step_by(4).any(|&a| a < 250) {
-        return None;
-    }
     let source = img;
     let smooth = smooth_grain(img);
     let img = &smooth;
@@ -779,7 +852,7 @@ pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, L
     let flat_rgb: Vec<Rgba8> = (0..total).map(|i| pixel_rgba(source, i % w, i / w)).collect();
     let mut has_transparency = false;
     let background_idx = detect_background(&flat_rgb, &vec![false; total], w, h, &oklab, &mut has_transparency);
-    let palette = Palette { colors, oklab, background_idx, has_transparency, interior_ratio: 1.0, exact: false };
+    let palette = Palette { colors, oklab, background_idx, clear_idx: None, has_transparency, interior_ratio: 1.0, exact: false };
     let map = LabelMap {
         width: fine.width,
         height: fine.height,

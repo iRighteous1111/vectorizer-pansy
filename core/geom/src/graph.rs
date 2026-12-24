@@ -499,6 +499,7 @@ pub fn build_vector_graph(
 
         let is_bg_color = palette.background_idx == Some(label as usize);
         let skipped = label == TRANSPARENT_LABEL
+            || palette.clear_idx == Some(label as usize)
             || (is_bg_color && (touches_border || cfg.strip_background));
 
         if skipped {
