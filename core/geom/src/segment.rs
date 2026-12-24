@@ -616,6 +616,26 @@ fn merge_minor_regions(
         for (&(a, b), &len) in &borders {
             nbrs[a as usize].push((b, len));
         }
+        // Pixels of each component, one after the other.
+        let mut first = vec![0usize; areas.len() + 1];
+        for (k, &a) in areas.iter().enumerate() {
+            first[k + 1] = first[k] + a as usize;
+        }
+        let mut fill = first.clone();
+        let mut pixels = vec![0u32; first[areas.len()]];
+        for (i, &c) in comp.iter().enumerate() {
+            if c != u32::MAX {
+                pixels[fill[c as usize]] = i as u32;
+                fill[c as usize] += 1;
+            }
+        }
+        // The darkest quarter of a component's pixels: what the picture shows of its ink.
+        let darkest = |c: usize| -> [f32; 3] {
+            let mut px: Vec<[f32; 3]> = pixels[first[c]..first[c + 1]].iter().map(|&i| rgb_f(flat_rgb[i as usize])).collect();
+            px.sort_by(|a, b| luma(*a).total_cmp(&luma(*b)));
+            px.truncate((px.len() / 4).max(1));
+            [0, 1, 2].map(|k| px.iter().map(|p| p[k]).sum::<f32>() / px.len() as f32)
+        };
         let mut target: Vec<Option<u16>> = vec![None; areas.len()];
         let mut dissolve: Vec<(u32, u16, u16)> = Vec::new();
         let mut changed = false;
@@ -700,14 +720,24 @@ fn merge_minor_regions(
             if crate::style::get() == crate::style::Style::Cartoon && interior[c] * 4 < area && area_eq <= 4000 {
                 let ot = palette.oklab[lab as usize];
                 let mut best: Option<(u16, f32)> = None;
+                let total: u32 = nbrs[c].iter().map(|e| e.1).sum();
                 for (pi, op) in palette.oklab.iter().enumerate() {
                     let pi = pi as u16;
                     let p_ch = (op.a * op.a + op.b * op.b).sqrt();
                     if pi == lab || op.l < 0.93 || p_ch > 0.03 || op.l < ot.l + 0.04 {
                         continue;
                     }
-                    for &(nb, _) in &nbrs[c] {
+                    // Beside white already, a light line is a line, not faded white; and a crumb
+                    // touching it says nothing about what it is mixed with.
+                    let on_white: u32 = nbrs[c].iter().filter(|e| comp_label[e.0 as usize] == pi).map(|e| e.1).sum();
+                    if on_white * 2 > total {
+                        continue;
+                    }
+                    for &(nb, len) in &nbrs[c] {
                         let bgl = comp_label[nb as usize];
+                        if len * 6 < total {
+                            continue;
+                        }
                         if bgl == pi || palette.oklab[bgl as usize].l > ot.l {
                             continue;
                         }
@@ -743,16 +773,23 @@ fn merge_minor_regions(
                 // Print on a light ground (paper, labels, white panels) only; photographic
                 // grey strokes on mid-tone skin keep their tone.
                 if ob.l > ot.l + 0.1 && ob.l > 0.85 {
-                    let ct = palette.colors[lab as usize];
+                    let ct = darkest(c);
+                    // A stroke wider than the blur shows its full ink somewhere; only a narrower
+                    // one can be a darker ink that faded.
+                    let edge: u32 = bl.iter().map(|e| e.1).sum();
+                    let width = 2.0 * area as f32 / edge.max(1) as f32 / px_scale as f32;
+                    let need = (0.6 * (width / 1.7).min(1.0)).max(0.3);
                     let cbg = palette.colors[bg as usize];
                     let mut ink: Option<(u16, f32)> = None;
-                    for (pi, &cp) in palette.colors.iter().enumerate() {
+                    // Print that is faint all over was drawn faint.
+                    let visible = luma(rgb_f(cbg)) - luma(ct) >= 60.0;
+                    for (pi, &cp) in palette.colors.iter().enumerate().filter(|_| visible) {
                         let pi = pi as u16;
                         if pi == lab || pi == bg || palette.oklab[pi as usize].l > ot.l - 0.1 {
                             continue;
                         }
                         let v = [cbg.r as f32 - cp.r as f32, cbg.g as f32 - cp.g as f32, cbg.b as f32 - cp.b as f32];
-                        let pv = [ct.r as f32 - cp.r as f32, ct.g as f32 - cp.g as f32, ct.b as f32 - cp.b as f32];
+                        let pv = [ct[0] - cp.r as f32, ct[1] - cp.g as f32, ct[2] - cp.b as f32];
                         let vv = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
                         if vv < 1.0 {
                             continue;
@@ -767,7 +804,7 @@ fn merge_minor_regions(
                         // Grey fine print only: a coloured thin line (blush swirl, glow) at the
                         // same hue is usually that colour on purpose, not a darker ink faded.
                         let hue_ok = ct_ch < 0.035 && p_ch < 0.06;
-                        if hue_ok && cov >= 0.3 && e <= 22.0 * 1.732 && ink.map_or(true, |(_, be)| e < be) {
+                        if hue_ok && cov >= need && e <= 22.0 * 1.732 && ink.map_or(true, |(_, be)| e < be) {
                             ink = Some((pi, e));
                         }
                     }
@@ -1588,6 +1625,37 @@ fn trace_line_skeletons(
                     tot += 1;
                 }
             }
+            if run.len() >= 8 * su {
+                let sides = |p: usize| {
+                    let (nx, ny) = nrm[p];
+                    [1.0f32, -1.0].map(|s| {
+                        let x = ((p % w) as f32 + s * 3.0 * scf * nx).round().clamp(0.0, w as f32 - 1.0) as usize;
+                        let y = ((p / w) as f32 + s * 3.0 * scf * ny).round().clamp(0.0, h as f32 - 1.0) as usize;
+                        rgb_f(flat_rgb[y * w + x])
+                    })
+                };
+                let m = median_rgb(run.iter().map(|&p| rgb_f(flat_rgb[p])).collect());
+                let f = median_rgb(run.iter().flat_map(|&p| sides(p)).collect());
+                let fit = |c: usize| line_misfit(m, f, rgb_f(palette.colors[c]));
+                let (best, (e, t)) =
+                    (0..palette.colors.len()).map(|c| (c, fit(c))).min_by(|a, b| a.1 .0.total_cmp(&b.1 .0)).unwrap();
+                if tot as usize * 2 >= run.len() {
+                    // A line drawn in an ink its pixels hardly contain: use the one they show.
+                    let now = counts.iter().enumerate().max_by_key(|(_, &c)| c).unwrap().0;
+                    let (e0, t0) = fit(now);
+                    if (t0 < 0.3 || merge_dist(palette, now as u16, best as u16) < 0.15) && e + 3.0 < 0.7 * e0 {
+                        run.iter().for_each(|&p| choice[p] = best as u16);
+                        continue;
+                    }
+                } else if crate::style::get() == crate::style::Style::Cartoon && run.len() >= 12 * su {
+                    // A faint line that lost its pixels to the surroundings.
+                    let ink = rgb_f(palette.colors[best]);
+                    if e < 9.0 && t > 0.4 && luma(f) - luma(m) >= 9.0 && luma(f) - luma(ink) >= 9.0 {
+                        run.iter().for_each(|&p| choice[p] = best as u16);
+                        continue;
+                    }
+                }
+            }
             if tot == 0 {
                 continue;
             }
@@ -1804,6 +1872,31 @@ fn trace_line_skeletons(
     (out_mask, runs)
 }
 
+fn rgb_f(c: Rgba8) -> [f32; 3] {
+    [c.r as f32, c.g as f32, c.b as f32]
+}
+
+fn luma(c: [f32; 3]) -> f32 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+fn median_rgb(mut px: Vec<[f32; 3]>) -> [f32; 3] {
+    let mid = px.len() / 2;
+    [0, 1, 2].map(|k| {
+        px.sort_by(|a, b| a[k].total_cmp(&b[k]));
+        px[mid][k]
+    })
+}
+
+/// How badly ink `c`, blurred into the surroundings `f`, explains the pixels `m` along the centre
+/// of a line, and the share of the ink that this takes.
+fn line_misfit(m: [f32; 3], f: [f32; 3], c: [f32; 3]) -> (f32, f32) {
+    let d: f32 = (0..3).map(|k| (c[k] - f[k]).powi(2)).sum();
+    let t = ((0..3).map(|k| (m[k] - f[k]) * (c[k] - f[k])).sum::<f32>() / d.max(1.0)).clamp(0.0, 1.0);
+    let e = (0..3).map(|k| (m[k] - f[k] - t * (c[k] - f[k])).powi(2)).sum::<f32>().sqrt();
+    (e + 14.0 * (0.8 - t).max(0.0), t)
+}
+
 /// Checks thin regions and strokes against the picture. Cleanup and line tracing can leave a sliver
 /// in a colour the source does not show there: the bright rim that sharpening or JPEG draws along
 /// a dark line, or a faint grey line continued in black. Such slivers get the colour that is there.
@@ -1813,7 +1906,6 @@ pub fn verify_slivers(img: &RasterImage, lm: &mut LabelMap, palette: &Palette) {
     let col: Vec<[f32; 3]> = palette.colors.iter().map(|c| [c.r as f32, c.g as f32, c.b as f32]).collect();
     let src = |i: usize| [img.rgba[i * 4] as f32, img.rgba[i * 4 + 1] as f32, img.rgba[i * 4 + 2] as f32];
     let gap = |a: [f32; 3], b: [f32; 3]| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt();
-    let luma = |c: [f32; 3]| 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
     let nearest = |m: [f32; 3]| (0..col.len()).min_by(|&a, &b| gap(m, col[a]).total_cmp(&gap(m, col[b]))).unwrap_or(0);
 
     // Two passes: a sliver may only touch its true neighbour once another sliver is gone.
@@ -1868,6 +1960,12 @@ pub fn verify_slivers(img: &RasterImage, lm: &mut LabelMap, palette: &Palette) {
             px.truncate((px.len() / 3).max(1));
             let m = [0, 1, 2].map(|k| px.iter().map(|p| p[k]).sum::<f32>() / px.len() as f32);
             let off = gap(m, ink);
+            // Of two similar light inks, such as grey and a tinted grey, the one that is there.
+            let best = nearest(m);
+            if off < 40.0 && off > 6.0 && gap(m, col[best]) < 0.5 * off && merge_dist(palette, own, best as u16) < 0.15 {
+                changes.push((comp, best as u16));
+                continue;
+            }
             if off < 18.0 {
                 continue;
             }
@@ -1885,7 +1983,6 @@ pub fn verify_slivers(img: &RasterImage, lm: &mut LabelMap, palette: &Palette) {
             let f = col[fill as usize];
             // Overshoot: brighter than the fill, right beside something much darker.
             let halo = luma(ink) > luma(f) && darkest < luma(f) - 60.0;
-            let best = nearest(m);
             let limit = if halo {
                 0.62
             } else if gap(m, col[best]) < 0.35 * off {
@@ -1912,19 +2009,12 @@ pub fn verify_slivers(img: &RasterImage, lm: &mut LabelMap, palette: &Palette) {
     }
 
     // Strokes: the ink that, blurred into the surroundings, gives the pixels along the centre line.
-    let median = |mut px: Vec<[f32; 3]>| {
-        let mid = px.len() / 2;
-        [0, 1, 2].map(|k| {
-            px.sort_by(|a, b| a[k].total_cmp(&b[k]));
-            px[mid][k]
-        })
-    };
     let at = |x: f64, y: f64| src((y.max(0.0) as usize).min(h - 1) * w + (x.max(0.0) as usize).min(w - 1));
     for run in &mut lm.line_runs {
         if run.points.len() < 3 {
             continue;
         }
-        let m = median(run.points.iter().map(|p| at(p.x, p.y)).collect());
+        let m = median_rgb(run.points.iter().map(|p| at(p.x, p.y)).collect());
         let away = run.width + 2.0 * scale as f64;
         let beside = run
             .points
@@ -1935,16 +2025,40 @@ pub fn verify_slivers(img: &RasterImage, lm: &mut LabelMap, palette: &Palette) {
                 [1.0, -1.0].map(|s| at(p[1].x - s * dy / l * away, p[1].y + s * dx / l * away))
             })
             .collect();
-        let f = median(beside);
-        let misfit = |c: [f32; 3]| {
-            let d: f32 = (0..3).map(|k| (c[k] - f[k]).powi(2)).sum();
-            let t = ((0..3).map(|k| (m[k] - f[k]) * (c[k] - f[k])).sum::<f32>() / d.max(1.0)).clamp(0.0, 1.0);
-            gap(m, [0, 1, 2].map(|k| f[k] + t * (c[k] - f[k]))) + 14.0 * (0.8 - t).max(0.0)
-        };
+        let f = median_rgb(beside);
+        let misfit = |c: [f32; 3]| line_misfit(m, f, c).0;
         let now = misfit(col[run.label as usize]);
         let (best, e) = (0..col.len()).map(|k| (k, misfit(col[k]))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
         if e + 3.0 < 0.7 * now {
             run.label = best as u16;
+        }
+        // As wide as it takes to darken the pixels across the line this much.
+        let ink = col[run.label as usize];
+        let depth = luma(f) - luma(ink);
+        if depth > 12.0 {
+            let reach = away * 1.25;
+            let mut widths: Vec<f64> = run
+                .points
+                .windows(3)
+                .map(|p| {
+                    let (dx, dy) = (p[2].x - p[0].x, p[2].y - p[0].y);
+                    let l = dx.hypot(dy).max(1e-6);
+                    let steps = (4.0 * reach) as i32;
+                    (-steps..=steps)
+                        .map(|q| {
+                            let o = q as f64 * reach / steps as f64;
+                            ((luma(f) - luma(at(p[1].x - dy / l * o, p[1].y + dx / l * o))) / depth).clamp(0.0, 1.0) as f64
+                        })
+                        .sum::<f64>()
+                        * reach
+                        / steps as f64
+                })
+                .collect();
+            widths.sort_by(f64::total_cmp);
+            let wide = widths[widths.len() / 2];
+            if wide < 2.3 * scale as f64 {
+                run.width = run.width.max(wide.max(0.8 * scale as f64));
+            }
         }
     }
 }

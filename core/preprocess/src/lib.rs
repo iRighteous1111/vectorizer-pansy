@@ -199,7 +199,48 @@ fn guard_color_shift(orig: &RasterImage, mut cleaned: RasterImage) -> RasterImag
             }
         }
     }
+    limit_tint(orig, &mut cleaned);
     cleaned
+}
+
+/// Cleaning may move a tint but not invent one: the colour differences of every pixel stay within
+/// what the original shows around it. A grey line must not come back lilac.
+fn limit_tint(orig: &RasterImage, cleaned: &mut RasterImage) {
+    let (w, h) = (orig.width as usize, orig.height as usize);
+    let tint = |p: &[u8]| [p[0] as i16 - p[1] as i16, p[2] as i16 - p[1] as i16];
+    let mut lo: Vec<[i16; 2]> = orig.rgba.chunks_exact(4).map(tint).collect();
+    let mut hi = lo.clone();
+    // Range over a 5x5 window, rows first, then columns.
+    for (dx, dy) in [(1usize, 0usize), (0, 1)] {
+        let (l0, h0) = (lo.clone(), hi.clone());
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                for ny in y.saturating_sub(2 * dy)..=(y + 2 * dy).min(h - 1) {
+                    for nx in x.saturating_sub(2 * dx)..=(x + 2 * dx).min(w - 1) {
+                        let j = ny * w + nx;
+                        for k in 0..2 {
+                            lo[i][k] = lo[i][k].min(l0[j][k]);
+                            hi[i][k] = hi[i][k].max(h0[j][k]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (i, p) in cleaned.rgba.chunks_exact_mut(4).enumerate() {
+        let t = tint(p);
+        let u = [t[0].clamp(lo[i][0], hi[i][0]), t[1].clamp(lo[i][1], hi[i][1])];
+        if u == t {
+            continue;
+        }
+        // Same brightness, allowed tint.
+        let y = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+        let g = y - 0.299 * u[0] as f32 - 0.114 * u[1] as f32;
+        p[0] = (g + u[0] as f32).round().clamp(0.0, 255.0) as u8;
+        p[1] = g.round().clamp(0.0, 255.0) as u8;
+        p[2] = (g + u[1] as f32).round().clamp(0.0, 255.0) as u8;
+    }
 }
 
 /// Predict structural sharp-corner and straight-vs-curved boundary maps (`StructureHints`)
