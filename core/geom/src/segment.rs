@@ -589,7 +589,7 @@ fn merge_minor_regions(
         }
         // Border lengths between components (only for small ones, which are the candidates).
         let small_max = 3000u32;
-        let mut borders: std::collections::HashMap<(u32, u32), u32> = std::collections::HashMap::new();
+        let mut borders: crate::HashMap<(u32, u32), u32> = Default::default();
         for y in 0..h {
             for x in 0..w {
                 let i = y * w + x;
@@ -858,7 +858,7 @@ fn merge_minor_regions(
         if !changed {
             break;
         }
-        let mut dis_map: std::collections::HashMap<u32, (u16, u16)> = std::collections::HashMap::new();
+        let mut dis_map: crate::HashMap<u32, (u16, u16)> = Default::default();
         for (c, a, b) in dissolve {
             dis_map.insert(c, (a, b));
         }
@@ -1730,7 +1730,7 @@ fn trace_line_skeletons(
             continue;
         }
         // Order the run: start from an end (one neighbour inside the run) and walk.
-        let in_run: std::collections::HashSet<usize> = members.iter().copied().collect();
+        let in_run: crate::HashSet<usize> = members.iter().copied().collect();
         let nbrs = |p: usize| -> Vec<usize> {
             let x = p % w;
             let y = p / w;
@@ -1747,7 +1747,7 @@ fn trace_line_skeletons(
         };
         let first = members.iter().copied().find(|&p| nbrs(p).len() <= 1).unwrap_or(members[0]);
         let mut order = vec![first];
-        let mut used: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut used: crate::HashSet<usize> = Default::default();
         used.insert(first);
         let mut cur = first;
         loop {

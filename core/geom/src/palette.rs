@@ -227,7 +227,7 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
     let exact_limit = cfg.max_colors.unwrap_or(64).clamp(2, 64);
     if cfg.profile != "photo" {
         if let Some(_k) = img.exact_palette_size(exact_limit) {
-            let mut counts: std::collections::HashMap<(u8, u8, u8), u64> = std::collections::HashMap::new();
+            let mut counts: crate::HashMap<(u8, u8, u8), u64> = Default::default();
             for (idx, c) in flat_rgb.iter().enumerate() {
                 if !is_transparent[idx] {
                     *counts.entry((c.r, c.g, c.b)).or_default() += 1;

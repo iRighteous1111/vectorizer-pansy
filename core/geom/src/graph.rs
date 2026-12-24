@@ -1,7 +1,8 @@
 use crate::palette::Palette;
 use crate::segment::{crack_isoline_point, LabelMap, TRANSPARENT_LABEL};
 use ir::{EngineConfig, Point, RasterImage};
-use std::collections::{HashMap, VecDeque};
+use crate::HashMap;
+use std::collections::VecDeque;
 
 pub const OUTSIDE_LABEL: u16 = u16::MAX;
 
@@ -251,7 +252,7 @@ pub fn build_vector_graph(
 
     // 1. Collect all active undirected crack segments (u < v).
     let mut cracks: Vec<UnitCrack> = Vec::new();
-    let mut edge_lookup: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut edge_lookup: HashMap<(usize, usize), usize> = Default::default();
     let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); w1 * (h + 1)];
 
     // Horizontal cracks: (x, y) -> (x+1, y)
@@ -529,7 +530,7 @@ pub fn build_vector_graph(
 
         // (u, v, dir, crack_idx, step_fwd, borders_skipped_bg)
         let mut dir_steps: Vec<(usize, usize, u8, usize, bool, bool)> = Vec::new();
-        let mut out_map: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut out_map: HashMap<usize, Vec<usize>> = Default::default();
 
         for &pos in &comp.pixels {
             let x = pos % w;

@@ -22,6 +22,11 @@ use palette::{extract_palette, Palette};
 use primitives::fit_whole_primitive;
 use segment::{segment_image, TRANSPARENT_LABEL};
 
+/// Hash tables with a fixed seed: the same image must give the same drawing every time.
+type Seed = std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>;
+pub(crate) type HashMap<K, V> = std::collections::HashMap<K, V, Seed>;
+pub(crate) type HashSet<K> = std::collections::HashSet<K, Seed>;
+
 /// Faz 2 classical sub-pixel geometry engine with Oklab palette clustering,
 /// sRGB linear-blend coverage positioning, shared-edge Vector Graph, and
 /// native primitive detection + coverage refinement.

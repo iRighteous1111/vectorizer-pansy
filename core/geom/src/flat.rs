@@ -272,7 +272,7 @@ pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, L
     }
 
     // 2. Inks: clusters of the calm pixels.
-    let mut bins: std::collections::HashMap<u32, (f64, f64, f64, u32)> = Default::default();
+    let mut bins: crate::HashMap<u32, (f64, f64, f64, u32)> = Default::default();
     for (i, p) in px.iter().enumerate() {
         if core[i] {
             let k = ((p[0] as u32 >> 2) << 12) | ((p[1] as u32 >> 2) << 6) | (p[2] as u32 >> 2);
@@ -1220,7 +1220,7 @@ fn stroke_ink(comp: &[usize], seed: &[u16], px: &[C3], fill: u16, peak: C3, col:
     if dir.iter().map(|v| v * v).sum::<f32>() < 100.0 {
         return None;
     }
-    let mut on = std::collections::HashSet::with_capacity(comp.len());
+    let mut on: crate::HashSet<_> = Default::default();
     on.extend(comp.iter().copied());
     // Width is measured on brightness where possible: colour may be smeared further.
     let luma: C3 = [0.299, 0.587, 0.114];
