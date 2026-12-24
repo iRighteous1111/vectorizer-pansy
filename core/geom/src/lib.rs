@@ -226,7 +226,7 @@ pub struct Outlines {
     /// Graph units per output unit.
     reduce: f64,
     /// Hairlines drawn as strokes on top.
-    lines: Vec<Shape>,
+    lines: Vec<segment::LineRun>,
 }
 
 impl Prepared {
@@ -235,7 +235,6 @@ impl Prepared {
         let mut doc = match self {
             Prepared::Outlines(o) => {
                 let mut doc = solve_contours(&o.vg, &o.palette, config, o);
-                doc.shapes.extend(o.lines.iter().cloned());
                 doc.scale(1.0 / o.reduce);
                 doc
             }
@@ -252,12 +251,11 @@ impl Prepared {
     }
 }
 
-/// Drawn lines as centre-line strokes on top: a smooth, single-colour, constant-width curve per
-/// traced stroke, so thin outlines never pinch into dashes the way 1px-wide filled regions do.
-fn stroke_lines(labels: &segment::LabelMap, palette: &Palette) -> Vec<Shape> {
-    let mut out: Vec<Shape> = Vec::new();
-    for run in &labels.line_runs {
-        let mut pts: Vec<Point> = run.points.clone();
+/// Drawn hairlines as centre-line strokes on top: one smooth, single-colour, constant-width curve
+/// per traced stroke, so thin outlines never pinch into dashes the way 1px-wide regions do.
+fn draw_strokes(doc: &mut VectorDocument, runs: &[segment::LineRun], palette: &Palette, opts: &contour::FitOptions) {
+    let fits = relations::parallel(runs.len(), |k| {
+        let mut pts: Vec<Point> = runs[k].points.clone();
         for _ in 0..2 {
             let prev = pts.clone();
             for i in 1..pts.len().saturating_sub(1) {
@@ -267,39 +265,32 @@ fn stroke_lines(labels: &segment::LabelMap, palette: &Palette) -> Vec<Shape> {
                 );
             }
         }
-        let mut ctrl: Vec<Point> = pts.iter().step_by(3).copied().collect();
-        if let Some(&last) = pts.last() {
-            if ctrl.last().map_or(true, |p| p.x != last.x || p.y != last.y) {
-                ctrl.push(last);
-            }
-        }
-        if ctrl.len() < 2 {
-            continue;
-        }
-        let mut segs = vec![PathSegment::MoveTo { to: ctrl[0] }];
-        for i in 0..ctrl.len() - 1 {
-            let p0 = if i == 0 { ctrl[0] } else { ctrl[i - 1] };
-            let p1 = ctrl[i];
-            let p2 = ctrl[i + 1];
-            let p3 = if i + 2 < ctrl.len() { ctrl[i + 2] } else { p2 };
-            segs.push(PathSegment::CubicTo {
-                ctrl1: Point::new(p1.x + (p2.x - p0.x) / 6.0, p1.y + (p2.y - p0.y) / 6.0),
-                ctrl2: Point::new(p2.x - (p3.x - p1.x) / 6.0, p2.y - (p3.y - p1.y) / 6.0),
-                to: p2,
-            });
-        }
-        out.push(Shape {
-            id: Some(format!("line_{}", out.len())),
-            primitive: Primitive::Path { segments: segs },
+        contour::fit_open(&pts, opts)
+    });
+    for (k, (run, fit)) in runs.iter().zip(fits).enumerate() {
+        let Some(fit) = fit.filter(|f| !f.edge.segments.is_empty()) else { continue };
+        let segments = edge_path(&fit.edge, false);
+        doc.contours.push(ContourInfo {
+            id: usize::MAX,
+            segments: segments.clone(),
+            fitted: false,
+            axes: Vec::new(),
+            turn_symmetric: false,
+            group: None,
+            corners: marks(fit.corners),
+        });
+        doc.shapes.push(Shape {
+            id: Some(format!("line_{k}")),
+            primitive: Primitive::Path { segments },
             fill: None,
             fill_rule: FillRule::NonZero,
-            stroke: Some(StrokeStyle {
-                color: palette.colors[run.label as usize],
-                width: run.width * 0.85,
-            }),
+            stroke: Some(StrokeStyle { color: palette.colors[run.label as usize], width: run.width * 0.85 }),
         });
     }
-    out
+}
+
+fn marks(corners: Vec<contour::CornerMark>) -> Vec<ContourCorner> {
+    corners.into_iter().map(|c| ContourCorner { x: c.p.x, y: c.p.y, sharp: c.sharp, radius: c.radius }).collect()
 }
 
 /// Fits every contour of the graph with the corner-first solver and assembles the document.
@@ -388,13 +379,14 @@ fn solve_contours(
                 axes: s.map_or(Vec::new(), |s| s.axes.clone()),
                 turn_symmetric: s.is_some_and(|s| s.turn_symmetric),
                 group: s.and_then(|s| s.group),
-                corners: corners
-                    .into_iter()
-                    .map(|c| ContourCorner { x: c.p.x, y: c.p.y, sharp: c.sharp, radius: c.radius })
-                    .collect(),
+                corners: marks(corners),
             }
         })
         .collect();
+    draw_strokes(&mut doc, &o.lines, palette, &opts);
+    for (k, c) in doc.contours.iter_mut().enumerate().filter(|(_, c)| c.id == usize::MAX) {
+        c.id = vg.edges.len() + k;
+    }
     doc
 }
 
@@ -556,7 +548,7 @@ impl VectorGraphEngine {
                 unit: style::scale() as f64,
                 blur: 0.7,
                 reduce: 1.0,
-                lines: stroke_lines(&label_map, &palette),
+                lines: label_map.line_runs,
                 vg,
                 palette,
             }));
