@@ -227,7 +227,7 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
     let exact_limit = cfg.max_colors.unwrap_or(64).clamp(2, 64);
     if cfg.profile != "photo" {
         if let Some(_k) = img.exact_palette_size(exact_limit) {
-            let mut counts: std::collections::HashMap<(u8, u8, u8), u64> = std::collections::HashMap::new();
+            let mut counts: crate::HashMap<(u8, u8, u8), u64> = Default::default();
             for (idx, c) in flat_rgb.iter().enumerate() {
                 if !is_transparent[idx] {
                     *counts.entry((c.r, c.g, c.b)).or_default() += 1;
@@ -563,7 +563,14 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
         let mut keep_l: Vec<Oklab> = Vec::new();
         for (c, l) in order.iter().map(|&i| (&final_colors[i], &final_labs[i])) {
             // Near-blacks only: light flat designs use tiny steps (#f4f4f4 on #fff) on purpose.
+            let anime = crate::style::get() == crate::style::Style::Anime && crate::style::monotone();
             let same = |k: Oklab| {
+                if anime {
+                    // Posterised illustration: neighbouring shades a step apart are one tone
+                    // band; keeping both only produces mottled borders.
+                    let thr = if k.l + l.l < 0.6 { 0.085 } else { 0.05 };
+                    return perceptual_dist(k, *l) < thr;
+                }
                 let thr = if k.l + l.l < 0.5 { 0.055 } else { 0.035 };
                 perceptual_dist(k, *l) < thr && k.l + l.l <= 0.7
             };
@@ -574,6 +581,9 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
         }
         final_colors = keep_c;
         final_labs = keep_l;
+        if crate::style::get() == crate::style::Style::Cartoon {
+            prune_edge_blends(&flat_rgb, &is_transparent, w, h, &mut final_colors, &mut final_labs);
+        }
     }
 
     let background_idx =
@@ -602,6 +612,131 @@ pub fn perceptual_dist(x: Oklab, y: Oklab) -> f32 {
     let lm = 0.5 * (x.l + y.l);
     let k = 4.0 * ((lm / 0.45) * (lm / 0.45)).clamp(0.15, 1.0);
     (dl * dl + k * (da * da + db * db)).sqrt()
+}
+
+/// Cartoon palettes: inks are flat. A palette colour that owns almost no solid interior and
+/// is a mix of two other inks only exists because of anti-aliasing / JPEG ringing along
+/// outlines; as a region of its own it renders as flecks and a bumpy rim along every line.
+fn prune_edge_blends(
+    flat_rgb: &[Rgba8],
+    is_transparent: &[bool],
+    w: usize,
+    h: usize,
+    colors: &mut Vec<Rgba8>,
+    labs: &mut Vec<Oklab>,
+) {
+    let k = colors.len();
+    if k < 4 {
+        return;
+    }
+    let mut assign = vec![usize::MAX; w * h];
+    let mut total = vec![0usize; k];
+    for idx in 0..w * h {
+        if is_transparent[idx] {
+            continue;
+        }
+        let lab = srgb_to_oklab(flat_rgb[idx]);
+        let mut best = (f32::MAX, 0usize);
+        for (ci, &cl) in labs.iter().enumerate() {
+            let d = oklab_distance(lab, cl);
+            if d < best.0 {
+                best = (d, ci);
+            }
+        }
+        assign[idx] = best.1;
+        total[best.1] += 1;
+    }
+    let mut core = vec![0usize; k];
+    // adjacency[c][o]: how often a pixel of c touches a pixel of o.
+    let mut adj = vec![vec![0u32; k]; k];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let c = assign[i];
+            if c == usize::MAX {
+                continue;
+            }
+            if x + 1 < w {
+                let o = assign[i + 1];
+                if o != usize::MAX && o != c {
+                    adj[c][o] += 1;
+                    adj[o][c] += 1;
+                }
+            }
+            if y + 1 < h {
+                let o = assign[i + w];
+                if o != usize::MAX && o != c {
+                    adj[c][o] += 1;
+                    adj[o][c] += 1;
+                }
+            }
+            if x >= 2 && y >= 2 && x + 2 < w && y + 2 < h
+                && assign[i - 2] == c
+                && assign[i + 2] == c
+                && assign[i - 2 * w] == c
+                && assign[i + 2 * w] == c
+            {
+                core[c] += 1;
+            }
+        }
+    }
+    let opaque: usize = total.iter().sum();
+    let mut remove = vec![false; k];
+    let mut order: Vec<usize> = (0..k).collect();
+    order.sort_by_key(|&c| total[c]);
+    for &c in &order {
+        if total[c] == 0 {
+            remove[c] = true;
+            continue;
+        }
+        let share = total[c] as f64 / opaque.max(1) as f64;
+        let core_ratio = core[c] as f64 / total[c] as f64;
+        if share > 0.06 || core_ratio > 0.3 {
+            continue;
+        }
+        // The two inks this colour actually sits between.
+        let mut nb: Vec<(usize, u32)> = (0..k).filter(|&o| o != c && !remove[o]).map(|o| (o, adj[c][o])).collect();
+        nb.sort_by(|x, y| y.1.cmp(&x.1));
+        if nb.len() < 2 || nb[1].1 == 0 {
+            continue;
+        }
+        let sum_all: u32 = nb.iter().map(|e| e.1).sum();
+        // A fringe borders both sides substantially; a drawn line has one ground on both sides.
+        if (nb[0].1 + nb[1].1) * 10 < sum_all * 7 || nb[1].1 * 5 < sum_all {
+            continue;
+        }
+        let (ca, cb, ct) = (colors[nb[0].0], colors[nb[1].0], colors[c]);
+        let v = [cb.r as f32 - ca.r as f32, cb.g as f32 - ca.g as f32, cb.b as f32 - ca.b as f32];
+        let p = [ct.r as f32 - ca.r as f32, ct.g as f32 - ca.g as f32, ct.b as f32 - ca.b as f32];
+        let vv = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+        if vv < 1.0 {
+            continue;
+        }
+        let t = (p[0] * v[0] + p[1] * v[1] + p[2] * v[2]) / vv;
+        let tc = t.clamp(0.0, 1.0);
+        let e: f32 = (0..3).map(|q| (p[q] - tc * v[q]).powi(2)).sum::<f32>().sqrt();
+        let lin_t = solve_srgb_coverage(ct, ca, cb);
+        let lb = srgb_linear_blend(ca, cb, lin_t);
+        let le = ((ct.r as f32 - lb.r as f32).powi(2)
+            + (ct.g as f32 - lb.g as f32).powi(2)
+            + (ct.b as f32 - lb.b as f32).powi(2))
+        .sqrt();
+        if ((0.05..=0.95).contains(&t) && e <= 32.0) || ((0.05..=0.95).contains(&lin_t) && le <= 32.0) {
+            remove[c] = true;
+        }
+    }
+    let mut i = 0;
+    colors.retain(|_| {
+        let keep = !remove[i];
+        i += 1;
+        keep
+    });
+    let mut j = 0;
+    labs.retain(|_| {
+        let keep = !remove[j];
+        j += 1;
+        keep
+    });
 }
 
 /// Residual-driven palette completion. Clustering only trusts perfectly flat pixels and drops
@@ -804,7 +939,7 @@ fn augment_palette(
     }
 }
 
-fn detect_background(
+pub(crate) fn detect_background(
     flat_rgb: &[Rgba8],
     is_transparent: &[bool],
     w: usize,

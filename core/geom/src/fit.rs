@@ -22,6 +22,22 @@ impl FittedEdge {
         }
     }
 
+    /// Nodes where the outline changes direction abruptly.
+    pub fn corner_points(&self, closed: bool) -> Vec<Point> {
+        let n = self.segments.len();
+        let mut p = self.start;
+        let mut dirs = Vec::with_capacity(n);
+        for &s in &self.segments {
+            dirs.push(seg_tangents(p, s));
+            p = seg_end(s);
+        }
+        let last = if closed { n } else { n.saturating_sub(1) };
+        (0..last)
+            .filter(|&k| n > 1 && dot(dirs[k].1, dirs[(k + 1) % n].0) < 0.9)
+            .map(|k| seg_end(self.segments[k]))
+            .collect()
+    }
+
     /// Exact geometric reversal so adjacent regions share identical boundaries with zero gap.
     pub fn reversed(&self) -> FittedEdge {
         if self.segments.is_empty() {
@@ -120,7 +136,7 @@ fn point_line_dist(p: Point, a: Point, b: Point) -> f64 {
     dist(p, add(a, scale(ab, t)))
 }
 
-fn eval_cubic(p0: Point, p1: Point, p2: Point, p3: Point, t: f64) -> Point {
+pub(crate) fn eval_cubic(p0: Point, p1: Point, p2: Point, p3: Point, t: f64) -> Point {
     let mt = 1.0 - t;
     let mt2 = mt * mt;
     let t2 = t * t;
@@ -663,7 +679,7 @@ fn corner_info(
     })
 }
 
-fn generate_cubic(pts: &[Point], u: &[f64], t_hat1: Point, t_hat2: Point) -> (Point, Point, Point, Point) {
+pub(crate) fn generate_cubic(pts: &[Point], u: &[f64], t_hat1: Point, t_hat2: Point) -> (Point, Point, Point, Point) {
     let n = pts.len();
     let p0 = pts[0];
     let p3 = pts[n - 1];
@@ -716,7 +732,7 @@ fn generate_cubic(pts: &[Point], u: &[f64], t_hat1: Point, t_hat2: Point) -> (Po
     (p0, c1, c2, p3)
 }
 
-fn reparameterize(pts: &[Point], u: &mut [f64], bez: (Point, Point, Point, Point)) {
+pub(crate) fn reparameterize(pts: &[Point], u: &mut [f64], bez: (Point, Point, Point, Point)) {
     let (p0, p1, p2, p3) = bez;
     for i in 1..pts.len().saturating_sub(1) {
         let q = eval_cubic(p0, p1, p2, p3, u[i]);
@@ -1288,12 +1304,45 @@ pub fn fit_graph_edge(
     }
     // Spans are resampled uniformly before fairing, so these act as a real low-pass on contour
     // noise (staircase / JPEG ripple) while the displacement clamp keeps the shape.
-    let (fair_iters, max_fair_disp) = if is_noisy { (14usize, 0.8) } else { (10usize, 0.6) };
+    let (mut fair_iters, mut max_fair_disp) = if is_noisy { (14usize, 0.8) } else { (10usize, 0.6) };
+    // Drawn art: contours are meant to be clean strokes; remove more ripple (scaled to the
+    // internal resolution so a 2x pass smooths the same source-pixel amount).
+    let px_scale = crate::style::scale() as f64;
+    match crate::style::get() {
+        crate::style::Style::Cartoon => {
+            fair_iters = (fair_iters as f64 * 1.6) as usize;
+            max_fair_disp *= 1.4 * px_scale;
+        }
+        crate::style::Style::Anime => {
+            // Detailed drawings at 2x: smooth by the same source-pixel amount as cartoons so
+            // forms read as clean strokes instead of following grain.
+            let raw = crate::style::raw_scale() as f64;
+            fair_iters = (fair_iters as f64 * 1.6) as usize;
+            max_fair_disp *= 1.4 * raw;
+        }
+        _ => {
+            max_fair_disp *= px_scale;
+        }
+    }
+    // Small contours (fine print, tiny glyph counters) carry detail at the pixel scale: the
+    // same low-pass that removes ripple on a big outline would melt a letter.
+    let arc_len: f64 = pts.windows(2).map(|w| dist(w[0], w[1])).sum();
+    if arc_len < 60.0 {
+        let k = (arc_len / 60.0).max(0.3);
+        max_fair_disp *= k;
+        fair_iters = ((fair_iters as f64) * k).round().max(3.0) as usize;
+    }
 
     // Weak candidates (lower threshold) catch obtuse corners beside curved edges; they are kept
     // only if the leg-based reconstruction below confirms them.
     let strong = detect_corners(pts, edge.is_closed, cfg.smoothness, hints, 0.0);
-    let corners = detect_corners(pts, edge.is_closed, cfg.smoothness, hints, -13.0);
+    // Cartoons: only clearly drawn corners survive; weak candidates on wobbly curves are what
+    // makes outlines look bumpy.
+    let weak_offset = match crate::style::get() {
+        crate::style::Style::Cartoon | crate::style::Style::Anime => -4.0,
+        _ => -13.0,
+    };
+    let corners = detect_corners(pts, edge.is_closed, cfg.smoothness, hints, weak_offset);
     let n = pts.len();
     let is_strong = |c: usize| -> bool {
         strong.iter().any(|&sc| {
@@ -1343,7 +1392,12 @@ pub fn fit_graph_edge(
             let a = corners[k];
             let b = corners[k1];
             let gap = arc_between(a, b);
-            if !is_end(k) && !is_end(k1) && gap > 0.5 && gap <= 3.2 {
+            let prev_c = corners[(k + len - 1) % len];
+            let next_c = corners[(k1 + 1) % len];
+            // Only real needles: long converging legs on a contour big enough to have them.
+            // The square end of a small glyph stroke is two genuine corners, not a lost tip.
+            let long_legs = arc_len >= 60.0 && arc_between(prev_c, a) >= 6.0 && arc_between(b, next_c) >= 6.0;
+            if !is_end(k) && !is_end(k1) && gap > 0.5 && gap <= 3.2 && long_legs {
                 // middle sample of the cap
                 let mut mid = a;
                 let mut acc = 0.0;
@@ -1413,7 +1467,9 @@ pub fn fit_graph_edge(
             if weak_unconfirmed
                 || (!is_spike
                     && (corner_is_round_bend(pts, c, edge.is_closed, rb, rf)
-                        || corner_is_arc(pts, c, edge.is_closed, rb, rf)))
+                        // A corner with a partner within ~3px is one end of a squared-off
+                        // stroke cap (letters, stems): the U it forms is not a round bend.
+                        || (rb >= 3.5 && rf >= 3.5 && corner_is_arc(pts, c, edge.is_closed, rb, rf))))
             {
                 corners.remove(k);
                 fillets.remove(k);
@@ -1440,7 +1496,18 @@ pub fn fit_graph_edge(
             }
             let prev = corners[(k + c_len - 1) % c_len];
             let next = corners[(k + 1) % c_len];
-            corner_info(pts, c, edge.is_closed, arc_between(prev, c), arc_between(c, next), fillets[k])
+            let mut ci = corner_info(pts, c, edge.is_closed, arc_between(prev, c), arc_between(c, next), fillets[k])?;
+            // On small contours the leg fit is short and noisy; an apex far outside the traced
+            // outline becomes a fake needle. Keep it within reach of the contour.
+            if arc_len < 80.0 {
+                let reach = 0.5 + arc_len / 80.0;
+                let d = dist(ci.apex, pts[c]);
+                if d > reach {
+                    let t = reach / d;
+                    ci.apex = Point::new(pts[c].x + (ci.apex.x - pts[c].x) * t, pts[c].y + (ci.apex.y - pts[c].y) * t);
+                }
+            }
+            Some(ci)
         })
         .collect();
 

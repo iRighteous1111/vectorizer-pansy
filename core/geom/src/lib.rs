@@ -1,21 +1,31 @@
+pub mod contour;
 pub mod fit;
+pub mod flat;
 pub mod graph;
 pub mod optimize;
 pub mod palette;
 pub mod primitives;
+pub mod refine;
+pub mod relations;
 pub mod segment;
 pub mod smooth;
+pub mod style;
 
 use fit::{fit_graph_edge, FittedEdge};
-use graph::{build_vector_graph, RegionLoop, OUTSIDE_LABEL};
+use graph::{build_vector_graph, GraphEdge, Region, RegionLoop, VectorGraph, OUTSIDE_LABEL};
 use ir::{
-    EngineConfig, EngineError, FillRule, FillStyle, PathSegment, Primitive, ProgressFn,
-    RasterImage, Rgba8, Shape, StrokeStyle, StructureHints, VectorDocument, VectorizerEngine,
+    ContourCorner, ContourInfo, Edit, EngineConfig, EngineError, FillRule, FillStyle, PathSegment, Point,
+    Primitive, ProgressFn, RasterImage, Relation, Rgba8, Shape, StrokeStyle, VectorDocument, VectorizerEngine,
 };
 use optimize::{optimize_fitted_edges, refine_primitive};
-use palette::extract_palette;
+use palette::{extract_palette, Palette};
 use primitives::fit_whole_primitive;
 use segment::{segment_image, TRANSPARENT_LABEL};
+
+/// Hash tables with a fixed seed: the same image must give the same drawing every time.
+type Seed = std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>;
+pub(crate) type HashMap<K, V> = std::collections::HashMap<K, V, Seed>;
+pub(crate) type HashSet<K> = std::collections::HashSet<K, Seed>;
 
 /// Faz 2 classical sub-pixel geometry engine with Oklab palette clustering,
 /// sRGB linear-blend coverage positioning, shared-edge Vector Graph, and
@@ -42,23 +52,472 @@ fn assemble_loop_segments(
 }
 
 
-impl VectorGraphEngine {
-    pub fn vectorize_with_hints(
-        &self,
-        image: &RasterImage,
-        config: &EngineConfig,
-        hints: Option<&StructureHints>,
-    ) -> Result<VectorDocument, EngineError> {
-        self.vectorize_with_progress(image, config, hints, None)
+/// Vectorize at 2x internal resolution? Fine print, hairlines and small glyph counters are
+/// only 1-2 source pixels wide; at 2x they survive clustering, cleanup and curve fitting.
+/// Large inputs already have the pixels (and would cost too much); pixel art / exact-palette
+/// images must keep their hard grid.
+fn should_supersample(image: &RasterImage, config: &EngineConfig) -> bool {
+    if config.profile == "pixel" || image.exact_palette_size(64).is_some() {
+        return false;
     }
+    if let Ok(v) = std::env::var("VZ_UPSCALE") {
+        return v == "2";
+    }
+    let (w, h) = (image.width as u64, image.height as u64);
+    if w.max(h) > 1200 || w * h > 1_200_000 || w < 8 || h < 8 {
+        return false;
+    }
+    // Clean flat artwork (logos, icons, clean cartoons: >81% of pixels identical to their neighbours) is
+    // already exact at 1x; supersampling only adds interpolation ringing and nodes there.
+    let (wu, hu) = (w as usize, h as usize);
+    let px = |x: usize, y: usize| -> &[u8] { &image.rgba[(y * wu + x) * 4..(y * wu + x) * 4 + 3] };
+    let diff = |a: &[u8], b: &[u8]| (0..3).map(|k| (a[k] as i32 - b[k] as i32).abs()).max().unwrap_or(0);
+    let mut flat = 0usize;
+    let mut total = 0usize;
+    for y in (0..hu - 1).step_by(2) {
+        for x in (0..wu - 1).step_by(2) {
+            let c = px(x, y);
+            total += 1;
+            if diff(c, px(x + 1, y)) <= 2 && diff(c, px(x, y + 1)) <= 2 {
+                flat += 1;
+            }
+        }
+    }
+    // Drawn cartoons gain cleaner small details (dots, glyphs, keylines) at 2x as well.
+    let limit = if style::get() == style::Style::Cartoon { 0.88 } else { 0.81 };
+    (flat as f64) < limit * total as f64
+}
 
+/// The single closed contour of a region without holes, if it has one.
+fn isolated_loop<'a>(vg: &'a VectorGraph, region: &Region) -> Option<&'a GraphEdge> {
+    if !region.holes.is_empty() || region.outer.edges.len() != 1 {
+        return None;
+    }
+    let e = &vg.edges[region.outer.edges[0].edge_id];
+    (e.is_closed && !e.touches_border).then_some(e)
+}
+
+/// Turns regions and their fitted contours into output shapes, back to front.
+fn build_shapes(
+    vg: &VectorGraph,
+    fitted: &[FittedEdge],
+    palette: &Palette,
+    is_pixel_mode: bool,
+    primitive: impl Fn(&Region) -> Option<Primitive> + Sync,
+) -> Vec<Shape> {
+    // Which regions border each edge: a region may extend underneath every neighbour painted
+    // after it, so shared edges are never anti-aliased against the background.
+    let mut last_user = vec![0usize; vg.edges.len()];
+    for (ri, region) in vg.regions.iter().enumerate() {
+        for l in std::iter::once(&region.outer).chain(region.holes.iter()) {
+            for se in &l.edges {
+                last_user[se.edge_id] = ri;
+            }
+        }
+    }
+    let per_region = relations::parallel(vg.regions.len(), |r_idx| {
+        let region = &vg.regions[r_idx];
+        let color = palette.colors[region.label as usize];
+        let mut out = Vec::new();
+        if let Some(prim) = primitive(region) {
+            out.push(Shape::solid(Some(format!("vg_{r_idx}")), prim, color));
+            return out;
+        }
+        // Assembled strictly from the canonical shared edges, so neighbours have no gaps.
+        let mut segments = Vec::new();
+        for l in std::iter::once(&region.outer).chain(region.holes.iter()) {
+            assemble_loop_segments(l, fitted, &mut segments);
+        }
+        if !segments.is_empty() {
+            out.push(Shape {
+                id: Some(format!("vg_{r_idx}")),
+                primitive: Primitive::Path { segments },
+                fill: Some(FillStyle::Solid(color)),
+                fill_rule: if region.holes.is_empty() { FillRule::NonZero } else { FillRule::EvenOdd },
+                stroke: None,
+            });
+        }
+        // Seam underlay: a thin stroke along edges shared with a region painted later, so its
+        // anti-aliased edge blends with the true neighbour colour (no hairline seams). Edges
+        // toward the background get nothing, so no colour leaks out as a rim.
+        if !is_pixel_mode {
+            let mut seam = Vec::new();
+            for l in std::iter::once(&region.outer).chain(region.holes.iter()) {
+                for se in &l.edges {
+                    if last_user[se.edge_id] > r_idx {
+                        fitted[se.edge_id].append_to_path(&mut seam, true);
+                    }
+                }
+            }
+            if !seam.is_empty() {
+                out.push(Shape {
+                    id: Some(format!("vg_{r_idx}_seam")),
+                    primitive: Primitive::Path { segments: seam },
+                    fill: None,
+                    fill_rule: FillRule::NonZero,
+                    stroke: Some(StrokeStyle { color, width: 0.9 }),
+                });
+            }
+        }
+        out
+    });
+    per_region.into_iter().flatten().collect()
+}
+
+fn edge_path(e: &FittedEdge, closed: bool) -> Vec<PathSegment> {
+    let mut p = Vec::new();
+    e.append_to_path(&mut p, true);
+    if closed {
+        p.push(PathSegment::Close);
+    }
+    p
+}
+
+/// Contour descriptions for outlines that were fitted without relation analysis.
+fn describe_edges(fitted: &[FittedEdge], vg: &VectorGraph) -> Vec<ContourInfo> {
+    fitted
+        .iter()
+        .zip(&vg.edges)
+        .enumerate()
+        .filter(|(_, (f, e))| !f.segments.is_empty() && !e.touches_border)
+        .map(|(id, (f, e))| ContourInfo {
+            id,
+            segments: edge_path(f, e.is_closed),
+            fitted: false,
+            axes: Vec::new(),
+            turn_symmetric: false,
+            group: None,
+            corners: f
+                .corner_points(e.is_closed)
+                .into_iter()
+                .map(|p| ContourCorner { x: p.x, y: p.y, sharp: true, radius: 0.0 })
+                .collect(),
+        })
+        .collect()
+}
+
+/// Flat artwork: exact inks, corner-first contours, symmetry and repeated shapes.
+fn prepare_flat(image: &RasterImage, config: &EngineConfig, report: &dyn Fn(&str, u8)) -> Option<Prepared> {
+    report("Finding inks and regions", 15);
+    let (palette, labels) = flat::segment_flat(image, config)?;
+    report("Tracing shared edges", 60);
+    let vg = build_vector_graph(image, &labels, &palette, config);
+    Some(Prepared::Outlines(Outlines {
+        size: (labels.width as f64, labels.height as f64),
+        unit: labels.fine.as_ref().map_or(1, |f| f.scale) as f64,
+        blur: labels.blur,
+        reduce: labels.fine.as_ref().map_or(1, |f| f.scale) as f64,
+        lines: Vec::new(),
+        vg,
+        palette,
+    }))
+}
+
+/// Regions and exact edges of an image, before any curve is drawn. Finding them is the slow part;
+/// drawing them again with other corner, symmetry or colour choices is quick.
+pub enum Prepared {
+    Outlines(Outlines),
+    /// Pixel art and images without anti-aliasing keep their own fitter.
+    Drawn(VectorDocument),
+}
+
+pub struct Outlines {
+    vg: VectorGraph,
+    palette: Palette,
+    size: (f64, f64),
+    /// Length of one source pixel in graph units, for noise and corner sizes.
+    unit: f64,
+    blur: f64,
+    /// Graph units per output unit.
+    reduce: f64,
+    /// Hairlines drawn as strokes on top.
+    lines: Vec<segment::LineRun>,
+}
+
+impl Prepared {
+    /// Draws corners, curves and shapes, and applies the user's edits.
+    pub fn draw(&self, config: &EngineConfig) -> VectorDocument {
+        let mut doc = match self {
+            Prepared::Outlines(o) => {
+                let mut doc = solve_contours(&o.vg, &o.palette, config, o);
+                doc.scale(1.0 / o.reduce);
+                doc
+            }
+            Prepared::Drawn(doc) => {
+                let mut doc = doc.clone();
+                if config.strip_background {
+                    doc.background = None;
+                }
+                doc
+            }
+        };
+        apply_region_edits(&mut doc, config);
+        doc
+    }
+}
+
+/// Corner edits for an outline, by contour id and points.
+type CornerEdits<'a> = dyn Fn(usize, &[Point]) -> Vec<(Point, bool)> + Sync + 'a;
+
+/// Drawn hairlines as centre-line strokes on top: one smooth, single-colour, constant-width curve
+/// per traced stroke, so thin outlines never pinch into dashes the way 1px-wide regions do.
+fn draw_strokes(doc: &mut VectorDocument, runs: &[segment::LineRun], palette: &Palette, opts: &contour::FitOptions, first_id: usize, corners: &CornerEdits) {
+    let fits = relations::parallel(runs.len(), |k| {
+        let mut pts: Vec<Point> = runs[k].points.clone();
+        for _ in 0..2 {
+            let prev = pts.clone();
+            for i in 1..pts.len().saturating_sub(1) {
+                pts[i] = Point::new(
+                    0.25 * prev[i - 1].x + 0.5 * prev[i].x + 0.25 * prev[i + 1].x,
+                    0.25 * prev[i - 1].y + 0.5 * prev[i].y + 0.25 * prev[i + 1].y,
+                );
+            }
+        }
+        contour::fit_open(&pts, &contour::FitOptions { overrides: corners(first_id + k, &pts), ..opts.clone() })
+    });
+    for (k, (run, fit)) in runs.iter().zip(fits).enumerate() {
+        let Some(fit) = fit.filter(|f| !f.edge.segments.is_empty()) else { continue };
+        let segments = edge_path(&fit.edge, false);
+        doc.contours.push(ContourInfo {
+            id: first_id + k,
+            segments: segments.clone(),
+            fitted: false,
+            axes: Vec::new(),
+            turn_symmetric: false,
+            group: None,
+            corners: marks(fit.corners),
+        });
+        doc.shapes.push(Shape {
+            id: Some(format!("line_{k}")),
+            primitive: Primitive::Path { segments },
+            fill: None,
+            fill_rule: FillRule::NonZero,
+            stroke: Some(StrokeStyle { color: palette.colors[run.label as usize], width: run.width * 0.85 }),
+        });
+    }
+}
+
+fn marks(corners: Vec<contour::CornerMark>) -> Vec<ContourCorner> {
+    corners.into_iter().map(|c| ContourCorner { x: c.p.x, y: c.p.y, sharp: c.sharp, radius: c.radius }).collect()
+}
+
+/// Fits every contour of the graph with the corner-first solver and assembles the document.
+fn solve_contours(
+    vg: &VectorGraph,
+    palette: &Palette,
+    config: &EngineConfig,
+    o: &Outlines,
+) -> VectorDocument {
+    let (size, unit) = (o.size, o.unit);
+    // Reconstruction removes most of the blur; what is left still rounds corners a little.
+    let blur = 0.12 + 0.25 * o.blur;
+    let sigma = relations::image_noise(vg.edges.iter().map(|e| (&e.points[..], e.is_closed)), unit);
+    let opts = contour::FitOptions {
+        px: unit,
+        unit,
+        sigma,
+        blur: blur * unit,
+        mode: match config.corner_mode.as_str() {
+            "sharp" => contour::CornerMode::Sharp,
+            "round" => contour::CornerMode::Round,
+            _ => contour::CornerMode::Auto,
+        },
+        sharpness: config.corner_sharpness.clamp(0.0, 1.0) as f64,
+        radius: config.corner_radius.clamp(0.0, 6.0) as f64,
+        overrides: Vec::new(),
+    };
+    let reduce = o.reduce;
+    // Corner edits of one outline. Edits without a contour id go to whatever lies there.
+    let corners = |id: usize, outline: &[Point]| -> Vec<(Point, bool)> {
+        let edits = config.edits.iter().filter_map(|e| match e {
+            Edit::Corner { x, y, sharp, contour } if contour.is_none_or(|c| c == id) => {
+                Some((Point::new(x * reduce, y * reduce), *sharp, contour.is_some()))
+            }
+            _ => None,
+        });
+        edits
+            .filter(|(p, _, known)| *known || contour::dist_to_polyline(*p, outline).0 < 4.0 * unit)
+            .map(|(p, sharp, _)| (p, sharp))
+            .collect()
+    };
+    let unlinked = |id: usize, r: Relation| {
+        config.edits.iter().any(|e| matches!(e, Edit::Unlink { contour, relation } if *contour == id && *relation == r))
+    };
+    let closed: Vec<usize> =
+        (0..vg.edges.len()).filter(|&k| vg.edges[k].is_closed && !vg.edges[k].touches_border).collect();
+    let pts: Vec<&[Point]> = closed.iter().map(|&k| &vg.edges[k].points[..]).collect();
+    let switches: Vec<relations::Switches> = closed
+        .iter()
+        .map(|&k| relations::Switches {
+            repeats: config.repeats && !unlinked(k, Relation::Repeat),
+            symmetry: config.symmetry && !unlinked(k, Relation::Symmetry),
+            primitives: config.preserve_primitives && !unlinked(k, Relation::Shape),
+            corners: corners(k, &vg.edges[k].points),
+        })
+        .collect();
+    let solved = relations::solve_closed(&pts, &opts, &switches);
+    let mut slot = vec![usize::MAX; vg.edges.len()];
+    closed.iter().enumerate().for_each(|(s, &k)| slot[k] = s);
+
+    let fits: Vec<(FittedEdge, Vec<contour::CornerMark>)> = relations::parallel(vg.edges.len(), |k| {
+        let e = &vg.edges[k];
+        let fit = if slot[k] != usize::MAX {
+            solved[slot[k]].fit.clone()
+        } else if e.touches_border {
+            None
+        } else {
+            contour::fit_open(&e.points, &contour::FitOptions { overrides: corners(k, &e.points), ..opts.clone() })
+        };
+        match fit {
+            Some(f) => (f.edge, f.corners),
+            None => (fit_graph_edge(e, config, unit > 1.0, None, false), Vec::new()),
+        }
+    });
+
+    let mut doc = VectorDocument::new(size.0, size.1);
+    if !palette.has_transparency && !config.strip_background {
+        doc.background = palette.background_idx.map(|b| palette.colors[b]);
+    }
+    let edges: Vec<FittedEdge> = fits.iter().map(|f| f.0.clone()).collect();
+    doc.shapes = build_shapes(vg, &edges, palette, false, |region| {
+        let e = isolated_loop(vg, region)?;
+        solved.get(slot[e.id])?.primitive.clone()
+    });
+    doc.contours = fits
+        .into_iter()
+        .enumerate()
+        .filter(|(k, f)| !f.0.segments.is_empty() && !vg.edges[*k].touches_border)
+        .map(|(id, (edge, corners))| {
+            let s = solved.get(slot[id]);
+            ContourInfo {
+                id,
+                segments: edge_path(&edge, vg.edges[id].is_closed),
+                fitted: s.is_some_and(|s| s.primitive.is_some())
+                    || (vg.edges[id].is_closed && edge.segments.iter().all(|s| matches!(s, fit::FittedSegment::Line { .. }))),
+                axes: s.map_or(Vec::new(), |s| s.axes.clone()),
+                turn_symmetric: s.is_some_and(|s| s.turn_symmetric),
+                group: s.and_then(|s| s.group),
+                corners: marks(corners),
+            }
+        })
+        .collect();
+    draw_strokes(&mut doc, &o.lines, palette, &opts, vg.edges.len(), &corners);
+    doc
+}
+
+/// Recolours or removes shapes the user edited.
+fn apply_region_edits(doc: &mut VectorDocument, config: &EngineConfig) {
+    for e in &config.edits {
+        let Edit::Region { id, color } = e else { continue };
+        let seam = format!("{id}_seam");
+        let mine = |s: &Shape| s.id.as_deref() == Some(id) || s.id.as_deref() == Some(&seam);
+        match color.as_deref().and_then(Rgba8::from_hex) {
+            Some(c) => {
+                if id == "background" {
+                    doc.background = Some(c);
+                }
+                for s in doc.shapes.iter_mut().filter(|s| mine(s)) {
+                    if s.fill.is_some() {
+                        s.fill = Some(FillStyle::Solid(c));
+                    }
+                    if let Some(st) = &mut s.stroke {
+                        st.color = c;
+                    }
+                }
+            }
+            None => {
+                if id == "background" {
+                    doc.background = None;
+                }
+                doc.shapes.retain(|s| !mine(s));
+            }
+        }
+    }
+}
+
+impl VectorGraphEngine {
     pub fn vectorize_with_progress(
         &self,
         image: &RasterImage,
         config: &EngineConfig,
-        hints: Option<&StructureHints>,
         progress: Option<ProgressFn<'_>>,
     ) -> Result<VectorDocument, EngineError> {
+        Ok(self.prepare(image, config, progress)?.draw(config))
+    }
+
+    /// Flat artwork path only; `None` when the image needs the general pipeline.
+    pub fn prepare_flat(
+        &self,
+        image: &RasterImage,
+        config: &EngineConfig,
+        progress: Option<ProgressFn<'_>>,
+    ) -> Option<Prepared> {
+        if image.exact_palette_size(64).is_some() {
+            return None;
+        }
+        prepare_flat(image, config, &|l, p| {
+            if let Some(cb) = progress {
+                cb(l, p)
+            }
+        })
+    }
+
+    pub fn prepare(
+        &self,
+        image: &RasterImage,
+        config: &EngineConfig,
+        progress: Option<ProgressFn<'_>>,
+    ) -> Result<Prepared, EngineError> {
+        let st = if config.profile == "pixel"
+            || image.width == 0
+            || image.height == 0
+            || image.exact_palette_size(64).is_some()
+        {
+            style::Style::Generic
+        } else {
+            style::classify(image)
+        };
+        if st == style::Style::Generic {
+            style::clear_monotone();
+        }
+        style::set(st);
+        if image.width > 0 && image.height > 0 && should_supersample(image, config) {
+            // Grain is judged (and removed) at source scale: interpolation would hide it from
+            // the estimator. Clean inputs get their edges re-sharpened after upsampling.
+            let denoised = smooth::denoise_for_vectorization(image);
+            let base: &RasterImage = denoised.as_ref().unwrap_or(image);
+            let mut up = smooth::upscale2x(base);
+            {
+                // Denoised (grainy) inputs are already free of grain, so the sharpening only
+                // restores edge contrast lost to upsampling.
+                // Cartoons: flat inks need no edge boost, and the overshoot would invent
+                // tinted halo colours (grey parts turning lilac/green).
+                let default_amount = if style::get() == style::Style::Cartoon { 0.0 } else { 0.45 };
+                let amount: f32 =
+                    std::env::var("VZ_SHARP").ok().and_then(|v| v.parse().ok()).unwrap_or(default_amount);
+                if amount > 0.0 {
+                    up = smooth::unsharp(&up, amount);
+                }
+            }
+            style::set_scale(2);
+            let res = self.prepare_at_scale(&up, config, progress);
+            style::set_scale(1);
+            let mut res = res?;
+            match &mut res {
+                Prepared::Outlines(o) => o.reduce = 2.0,
+                Prepared::Drawn(doc) => doc.scale(0.5),
+            }
+            return Ok(res);
+        }
+        self.prepare_at_scale(image, config, progress)
+    }
+
+    fn prepare_at_scale(
+        &self,
+        image: &RasterImage,
+        config: &EngineConfig,
+        progress: Option<ProgressFn<'_>>,
+    ) -> Result<Prepared, EngineError> {
         if image.width == 0 || image.height == 0 {
             return Err(EngineError::InvalidInput("empty image".into()));
         }
@@ -80,8 +539,17 @@ impl VectorGraphEngine {
         report("Segmenting regions & anti-halo pass", 70);
         let mut palette = palette;
         let mut label_map = segment_image(image, &palette, config);
-        if denoised.is_some() && !palette.exact {
-            segment::smooth_tone_boundaries(&mut label_map, &palette, 3);
+        if !is_pixel_mode && !palette.exact {
+            // Ragged borders between neighbouring tones of one surface (shading bands on a
+            // tooth, cloth, skin) read as noise; grainy inputs get a stronger pass.
+            let iters = match style::get() {
+                // Detailed drawings: grain and hatching split each surface into mottled tone
+                // islands; a stronger majority pass gives clean posterised forms.
+                style::Style::Anime => 5,
+                _ if denoised.is_some() => 3,
+                _ => 2,
+            };
+            segment::smooth_tone_boundaries(&mut label_map, &palette, iters);
         }
         if !is_pixel_mode && !palette.exact {
             segment::refine_stroke_colours(image, &label_map, &mut palette);
@@ -89,13 +557,25 @@ impl VectorGraphEngine {
         report("Building shared-edge Vector Graph", 78);
         let vg = build_vector_graph(image, &label_map, &palette, config);
 
-        // Fit each canonical shared edge ONCE (optionally guided by Faz 4 StructureHints).
+        if !is_pixel_mode && !palette.exact {
+            return Ok(Prepared::Outlines(Outlines {
+                size: (image.width as f64, image.height as f64),
+                unit: style::scale() as f64,
+                blur: 0.7,
+                reduce: 1.0,
+                lines: label_map.line_runs,
+                vg,
+                palette,
+            }));
+        }
+
+        // Fit each canonical shared edge ONCE .
         report("Corner sharpening & Bézier fairing", 86);
         let is_noisy = palette.interior_ratio < 0.68 && !is_pixel_mode;
         let mut fitted_edges: Vec<FittedEdge> = vg
             .edges
             .iter()
-            .map(|e| fit_graph_edge(e, config, is_noisy, hints, palette.exact))
+            .map(|e| fit_graph_edge(e, config, is_noisy, None, palette.exact))
             .collect();
         report("Optimizing sub-pixel edge coverage", 93);
         optimize_fitted_edges(image, &vg.edges, &mut fitted_edges, &palette, is_pixel_mode);
@@ -114,119 +594,44 @@ impl VectorGraphEngine {
 
         let prim_tol = (config.tolerance as f64 * 0.85).clamp(0.4, 3.0);
 
-        // Stacking: which regions border each graph edge. A region may extend underneath every
-        // neighbour painted after it, so shared edges are never anti-aliased against the
-        // background (no hairline seams between adjacent colours).
-        let mut edge_regions: Vec<Vec<usize>> = vec![Vec::new(); vg.edges.len()];
-        for (ri, region) in vg.regions.iter().enumerate() {
-            for l in std::iter::once(&region.outer).chain(region.holes.iter()) {
-                for se in &l.edges {
-                    if !edge_regions[se.edge_id].contains(&ri) {
-                        edge_regions[se.edge_id].push(ri);
-                    }
-                }
+        let refine = |region: &Region| -> Option<Primitive> {
+            if !config.preserve_primitives {
+                return None;
             }
-        }
-
-        for (r_idx, region) in vg.regions.iter().enumerate() {
+            let e = isolated_loop(&vg, region)?;
             let fg_color = palette.colors[region.label as usize];
-
-            // Any single closed non-border loop with no cut holes (whether bordered by
-            // background, transparency, or an enclosing parent shape) can use whole-contour
-            // native primitive fitting + local sRGB coverage refinement.
-            let is_isolated_loop = region.holes.is_empty()
-                && region.outer.edges.len() == 1
-                && {
-                    let e = &vg.edges[region.outer.edges[0].edge_id];
-                    e.is_closed && !e.touches_border
-                };
-
-            if config.preserve_primitives && is_isolated_loop {
-                let e = &vg.edges[region.outer.edges[0].edge_id];
-                let other = if e.left_label == region.label {
-                    e.right_label
-                } else {
-                    e.left_label
-                };
-                let bg_ref = if other != TRANSPARENT_LABEL
-                    && other != OUTSIDE_LABEL
-                    && (other as usize) < palette.colors.len()
-                {
-                    palette.colors[other as usize]
-                } else if palette.has_transparency {
-                    Rgba8::rgb(255, 255, 255)
-                } else {
-                    fallback_bg
-                };
-
-                if let Some(prim) =
-                    fit_whole_primitive(&region.outer.points, prim_tol, is_pixel_mode)
-                {
-                    let refined = if is_pixel_mode {
-                        prim
-                    } else {
-                        refine_primitive(image, prim, fg_color, bg_ref)
-                    };
-                    doc.shapes.push(Shape {
-                        id: Some(format!("vg_{r_idx}")),
-                        primitive: refined,
-                        fill: Some(FillStyle::Solid(fg_color)),
-                        fill_rule: FillRule::NonZero,
-                        stroke: None,
-                    });
-                    continue;
-                }
+            let other = if e.left_label == region.label { e.right_label } else { e.left_label };
+            let bg_ref = if other != TRANSPARENT_LABEL && other != OUTSIDE_LABEL && (other as usize) < palette.colors.len() {
+                palette.colors[other as usize]
+            } else if palette.has_transparency {
+                Rgba8::rgb(255, 255, 255)
+            } else {
+                fallback_bg
+            };
+            // Tolerance relative to the shape: 1.3px is nothing on a 200px circle but
+            // swallows a whole 8px letter, turning fine print into ovals.
+            let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+            for p in &region.outer.points {
+                x0 = x0.min(p.x);
+                y0 = y0.min(p.y);
+                x1 = x1.max(p.x);
+                y1 = y1.max(p.y);
             }
+            let min_side = (x1 - x0).min(y1 - y0);
+            // Drawn art (cartoon/anime) uses true circles and ellipses for dots, pupils,
+            // buttons: accept a slightly looser fit there.
+            let rel = match style::get() {
+                style::Style::Cartoon | style::Style::Anime => 0.08,
+                _ => 0.05,
+            };
+            let local_tol = prim_tol.min((rel * min_side).max(0.2));
+            let prim = fit_whole_primitive(&region.outer.points, local_tol, is_pixel_mode)?;
+            Some(if is_pixel_mode { prim } else { refine_primitive(image, prim, fg_color, bg_ref) })
+        };
+        doc.shapes = build_shapes(&vg, &fitted_edges, &palette, is_pixel_mode, refine);
+        doc.contours = describe_edges(&fitted_edges, &vg);
 
-            // General case (shared edges with neighbors or shapes with holes):
-            // assemble strictly from canonical FittedEdge + reversed() for zero-gap seams.
-            let mut segments = Vec::new();
-            assemble_loop_segments(&region.outer, &fitted_edges, &mut segments);
-            for hole in &region.holes {
-                assemble_loop_segments(hole, &fitted_edges, &mut segments);
-            }
-
-            if !segments.is_empty() {
-                doc.shapes.push(Shape {
-                    id: Some(format!("vg_{r_idx}")),
-                    primitive: Primitive::Path { segments },
-                    fill: Some(FillStyle::Solid(fg_color)),
-                    fill_rule: if region.holes.is_empty() {
-                        FillRule::NonZero
-                    } else {
-                        FillRule::EvenOdd
-                    },
-                    stroke: None,
-                });
-            }
-
-            // Seam underlay: along every edge this region shares with a region painted after
-            // it, lay a thin stroke of this region's colour. The later region covers half of
-            // it, so its anti-aliased edge blends with the true neighbour colour instead of the
-            // background (no hairline seams). Edges toward the background or earlier regions
-            // get nothing, so no colour ever leaks out as a dark rim.
-            if !is_pixel_mode {
-                let mut seam = Vec::new();
-                for l in std::iter::once(&region.outer).chain(region.holes.iter()) {
-                    for se in &l.edges {
-                        if edge_regions[se.edge_id].iter().any(|&ri| ri > r_idx) {
-                            fitted_edges[se.edge_id].append_to_path(&mut seam, true);
-                        }
-                    }
-                }
-                if !seam.is_empty() {
-                    doc.shapes.push(Shape {
-                        id: Some(format!("vg_{r_idx}_seam")),
-                        primitive: Primitive::Path { segments: seam },
-                        fill: None,
-                        fill_rule: FillRule::NonZero,
-                        stroke: Some(StrokeStyle { color: fg_color, width: 0.9 }),
-                    });
-                }
-            }
-        }
-
-        Ok(doc)
+        Ok(Prepared::Drawn(doc))
     }
 }
 
@@ -240,7 +645,7 @@ impl VectorizerEngine for VectorGraphEngine {
         image: &RasterImage,
         config: &EngineConfig,
     ) -> Result<VectorDocument, EngineError> {
-        self.vectorize_with_hints(image, config, None)
+        self.vectorize_with_progress(image, config, None)
     }
 }
 

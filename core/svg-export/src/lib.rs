@@ -65,6 +65,68 @@ fn write_paint_attrs(
     }
 }
 
+/// The `d` attribute of a path.
+pub fn path_data(segments: &[PathSegment]) -> String {
+    let mut d = String::new();
+    for (i, seg) in segments.iter().enumerate() {
+        if i > 0 {
+            d.push(' ');
+        }
+        match seg {
+            PathSegment::MoveTo { to } => {
+                let _ = write!(d, "M {} {}", fmt_num(to.x), fmt_num(to.y));
+            }
+            PathSegment::LineTo { to } => {
+                let _ = write!(d, "L {} {}", fmt_num(to.x), fmt_num(to.y));
+            }
+            PathSegment::QuadTo { ctrl, to } => {
+                let _ = write!(
+                    d,
+                    "Q {} {} {} {}",
+                    fmt_num(ctrl.x),
+                    fmt_num(ctrl.y),
+                    fmt_num(to.x),
+                    fmt_num(to.y)
+                );
+            }
+            PathSegment::CubicTo { ctrl1, ctrl2, to } => {
+                let _ = write!(
+                    d,
+                    "C {} {} {} {} {} {}",
+                    fmt_num(ctrl1.x),
+                    fmt_num(ctrl1.y),
+                    fmt_num(ctrl2.x),
+                    fmt_num(ctrl2.y),
+                    fmt_num(to.x),
+                    fmt_num(to.y)
+                );
+            }
+            PathSegment::ArcTo {
+                rx,
+                ry,
+                x_axis_rotation_deg,
+                large_arc,
+                sweep,
+                to,
+            } => {
+                let _ = write!(
+                    d,
+                    "A {} {} {} {} {} {} {}",
+                    fmt_num(*rx),
+                    fmt_num(*ry),
+                    fmt_num(*x_axis_rotation_deg),
+                    if *large_arc { 1 } else { 0 },
+                    if *sweep { 1 } else { 0 },
+                    fmt_num(to.x),
+                    fmt_num(to.y)
+                );
+            }
+            PathSegment::Close => d.push('Z'),
+        }
+    }
+    d
+}
+
 fn write_shape(out: &mut String, shape: &Shape) {
     let id_attr = shape
         .id
@@ -144,63 +206,7 @@ fn write_shape(out: &mut String, shape: &Shape) {
             let _ = writeln!(out, "  <polygon{id_attr} points=\"{pts}\"{paint} />");
         }
         Primitive::Path { segments } => {
-            let mut d = String::new();
-            for (i, seg) in segments.iter().enumerate() {
-                if i > 0 {
-                    d.push(' ');
-                }
-                match seg {
-                    PathSegment::MoveTo { to } => {
-                        let _ = write!(d, "M {} {}", fmt_num(to.x), fmt_num(to.y));
-                    }
-                    PathSegment::LineTo { to } => {
-                        let _ = write!(d, "L {} {}", fmt_num(to.x), fmt_num(to.y));
-                    }
-                    PathSegment::QuadTo { ctrl, to } => {
-                        let _ = write!(
-                            d,
-                            "Q {} {} {} {}",
-                            fmt_num(ctrl.x),
-                            fmt_num(ctrl.y),
-                            fmt_num(to.x),
-                            fmt_num(to.y)
-                        );
-                    }
-                    PathSegment::CubicTo { ctrl1, ctrl2, to } => {
-                        let _ = write!(
-                            d,
-                            "C {} {} {} {} {} {}",
-                            fmt_num(ctrl1.x),
-                            fmt_num(ctrl1.y),
-                            fmt_num(ctrl2.x),
-                            fmt_num(ctrl2.y),
-                            fmt_num(to.x),
-                            fmt_num(to.y)
-                        );
-                    }
-                    PathSegment::ArcTo {
-                        rx,
-                        ry,
-                        x_axis_rotation_deg,
-                        large_arc,
-                        sweep,
-                        to,
-                    } => {
-                        let _ = write!(
-                            d,
-                            "A {} {} {} {} {} {} {}",
-                            fmt_num(*rx),
-                            fmt_num(*ry),
-                            fmt_num(*x_axis_rotation_deg),
-                            if *large_arc { 1 } else { 0 },
-                            if *sweep { 1 } else { 0 },
-                            fmt_num(to.x),
-                            fmt_num(to.y)
-                        );
-                    }
-                    PathSegment::Close => d.push('Z'),
-                }
-            }
+            let d = path_data(segments);
             let _ = writeln!(out, "  <path{id_attr} d=\"{d}\"{paint} />");
         }
     }

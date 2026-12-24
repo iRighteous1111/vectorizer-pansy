@@ -137,15 +137,148 @@ pub struct VectorDocument {
     pub height: f64,
     pub background: Option<Rgba8>,
     pub shapes: Vec<Shape>,
+    /// How the outlines were understood (corners, symmetry, repeats), for the editor.
+    #[serde(default)]
+    pub contours: Vec<ContourInfo>,
+}
+
+/// One fitted outline and what was recognised about it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContourInfo {
+    pub id: usize,
+    pub segments: Vec<PathSegment>,
+    /// Recognised as a geometric shape (rectangle, circle, ellipse, polygon).
+    pub fitted: bool,
+    /// Mirror axes as end point pairs.
+    pub axes: Vec<(Point, Point)>,
+    pub turn_symmetric: bool,
+    /// Copies of the same shape share a group number.
+    pub group: Option<usize>,
+    pub corners: Vec<ContourCorner>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ContourCorner {
+    pub x: f64,
+    pub y: f64,
+    pub sharp: bool,
+    pub radius: f64,
+}
+
+/// A manual correction made in the editor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Edit {
+    /// Make the corner at this position sharp or round, on one outline or on all that pass there.
+    Corner {
+        x: f64,
+        y: f64,
+        sharp: bool,
+        #[serde(default)]
+        contour: Option<usize>,
+    },
+    /// Switch a recognised relation of one contour off.
+    Unlink { contour: usize, relation: Relation },
+    /// Recolour (`Some`) or remove (`None`) an output shape.
+    Region { id: String, color: Option<String> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Relation {
+    Symmetry,
+    Repeat,
+    Shape,
+}
+
+fn scale_segments(segments: &mut [PathSegment], s: f64) {
+    let sp = |p: &mut Point| {
+        p.x *= s;
+        p.y *= s;
+    };
+    for seg in segments {
+        match seg {
+            PathSegment::MoveTo { to } | PathSegment::LineTo { to } => sp(to),
+            PathSegment::QuadTo { ctrl, to } => {
+                sp(ctrl);
+                sp(to);
+            }
+            PathSegment::CubicTo { ctrl1, ctrl2, to } => {
+                sp(ctrl1);
+                sp(ctrl2);
+                sp(to);
+            }
+            PathSegment::ArcTo { rx, ry, to, .. } => {
+                *rx *= s;
+                *ry *= s;
+                sp(to);
+            }
+            PathSegment::Close => {}
+        }
+    }
 }
 
 impl VectorDocument {
+    /// Uniformly scales every coordinate, size and stroke width (used when the image was
+    /// vectorized at a higher internal resolution).
+    pub fn scale(&mut self, s: f64) {
+        let sp = |p: &mut Point| {
+            p.x *= s;
+            p.y *= s;
+        };
+        self.width *= s;
+        self.height *= s;
+        for shape in &mut self.shapes {
+            if let Some(st) = &mut shape.stroke {
+                st.width *= s;
+            }
+            match &mut shape.primitive {
+                Primitive::Circle { cx, cy, r } => {
+                    *cx *= s;
+                    *cy *= s;
+                    *r *= s;
+                }
+                Primitive::Ellipse { cx, cy, rx, ry, .. } => {
+                    *cx *= s;
+                    *cy *= s;
+                    *rx *= s;
+                    *ry *= s;
+                }
+                Primitive::Rect { x, y, width, height, rx, ry } => {
+                    *x *= s;
+                    *y *= s;
+                    *width *= s;
+                    *height *= s;
+                    *rx *= s;
+                    *ry *= s;
+                }
+                Primitive::Polygon { points } => points.iter_mut().for_each(sp),
+                Primitive::Path { segments } => {
+                    scale_segments(segments, s);
+                }
+            }
+        }
+        for c in &mut self.contours {
+            scale_segments(&mut c.segments, s);
+            for (a, b) in &mut c.axes {
+                sp(a);
+                sp(b);
+            }
+            for k in &mut c.corners {
+                k.x *= s;
+                k.y *= s;
+                k.radius *= s;
+            }
+        }
+    }
+
     pub fn new(width: f64, height: f64) -> Self {
         Self {
             width,
             height,
             background: None,
             shapes: Vec::new(),
+            contours: Vec::new(),
         }
     }
 
@@ -330,6 +463,17 @@ pub struct EngineConfig {
     pub cutout: bool,
     pub strip_background: bool,
     pub ai_preprocess: String,
+    /// Recognise mirror and point symmetry.
+    pub symmetry: bool,
+    /// Recognise repeated shapes and draw them identically.
+    pub repeats: bool,
+    /// `auto`, `sharp` (all corners sharp) or `round` (all corners round).
+    pub corner_mode: String,
+    /// 0..1: how readily a tight bend becomes a sharp corner (0.5 = automatic).
+    pub corner_sharpness: f32,
+    /// Radius multiplier for rounded corners.
+    pub corner_radius: f32,
+    pub edits: Vec<Edit>,
 }
 
 impl Default for EngineConfig {
@@ -345,6 +489,12 @@ impl Default for EngineConfig {
             cutout: false,
             strip_background: false,
             ai_preprocess: "auto".to_string(),
+            symmetry: true,
+            repeats: true,
+            corner_mode: "auto".to_string(),
+            corner_sharpness: 0.5,
+            corner_radius: 1.0,
+            edits: Vec::new(),
         }
     }
 }

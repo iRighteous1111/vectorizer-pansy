@@ -1,15 +1,14 @@
 pub mod open_vectorizer_engine;
 pub mod vtracer_engine;
 
-pub use geom::VectorGraphEngine;
+pub use geom::{Prepared, VectorGraphEngine};
 pub use open_vectorizer_engine::OpenVectorizerEngine;
 pub use vtracer_engine::VTracerEngine;
 
 use ir::{EngineConfig, EngineError, ProgressFn, RasterImage, VectorDocument, VectorizerEngine};
-use preprocess::{predict_structure_hints, preprocess_image};
+use preprocess::preprocess_image;
 
-/// Wrapper around `VectorGraphEngine` that runs Faz 3 AI cleanup (with bypass gate)
-/// and Faz 4 `StructureHintNet` structural hints before classical vectorization.
+/// `VectorGraphEngine` with AI cleanup of damaged inputs in front.
 pub struct VectorGraphAiEngine;
 
 impl VectorizerEngine for VectorGraphAiEngine {
@@ -22,10 +21,28 @@ impl VectorizerEngine for VectorGraphAiEngine {
         image: &RasterImage,
         config: &EngineConfig,
     ) -> Result<VectorDocument, EngineError> {
-        let (cleaned, _outcome) = preprocess_image(image, config);
-        let hints = predict_structure_hints(&cleaned, config);
-        VectorGraphEngine.vectorize_with_hints(&cleaned, config, hints.as_ref())
+        vectorize_engine_with_progress(self.name(), image, config, &|_, _| {}).map(|r| r.1)
     }
+}
+
+/// The slow part of the main engine: cleanup, inks, regions and exact edges.
+/// [`Prepared::draw`] turns the result into a document, as often as wanted.
+pub fn prepare_with_progress(
+    image: &RasterImage,
+    config: &EngineConfig,
+    progress: ProgressFn<'_>,
+) -> Result<Prepared, EngineError> {
+    progress("Analyzing image", 8);
+    // Flat artwork is measured exactly; cleanup networks would only smear it.
+    if let Some(p) = VectorGraphEngine.prepare_flat(image, config, Some(progress)) {
+        return Ok(p);
+    }
+    progress("Analyzing image quality", 12);
+    let (cleaned, outcome) = preprocess_image(image, config);
+    if outcome.ran_model {
+        progress("AI artifact cleanup", 25);
+    }
+    VectorGraphEngine.prepare(&cleaned, config, Some(progress))
 }
 
 /// Runs any engine while reporting stage-by-stage progress notifications to `progress`.
@@ -36,23 +53,9 @@ pub fn vectorize_engine_with_progress(
     progress: ProgressFn<'_>,
 ) -> Result<(&'static str, VectorDocument), EngineError> {
     match engine_name {
-        "vector_graph_ai" => {
-            progress("Analyzing image quality", 12);
-            let (cleaned, outcome) = preprocess_image(image, config);
-            if outcome.ran_model {
-                progress("AI artifact cleanup (VectorCleanNet)", 25);
-            } else {
-                progress("Clean input — bypassing AI cleanup", 28);
-            }
-            progress("Predicting structure hints (StructureHintNet)", 42);
-            let hints = predict_structure_hints(&cleaned, config);
-            let doc =
-                VectorGraphEngine.vectorize_with_progress(&cleaned, config, hints.as_ref(), Some(progress))?;
-            Ok(("vector_graph_ai", doc))
-        }
+        "vector_graph_ai" => Ok(("vector_graph_ai", prepare_with_progress(image, config, progress)?.draw(config))),
         "vector_graph" => {
-            let doc =
-                VectorGraphEngine.vectorize_with_progress(image, config, None, Some(progress))?;
+            let doc = VectorGraphEngine.vectorize_with_progress(image, config, Some(progress))?;
             Ok(("vector_graph", doc))
         }
         other => {

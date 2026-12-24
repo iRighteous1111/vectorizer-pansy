@@ -1,0 +1,1394 @@
+//! Segmentation for flat artwork (logos, typography, icons, flat illustration).
+//!
+//! Every pixel of such an image is either one solid ink or a blend of two inks caused by
+//! anti-aliasing, blur or compression. The inks are measured first, on pixels whose whole
+//! neighbourhood is constant; every other pixel is then explained as a mixture of inks that
+//! are really present next to it. Nothing is denoised, upsampled or morphologically cleaned,
+//! so thin frames and small print survive, and the exact mixture gives the edge position to
+//! a small fraction of a pixel.
+//!
+//! Returns `None` when the image is not flat artwork; the general pipeline handles it then.
+
+use crate::palette::{detect_background, pixel_rgba, Palette};
+use crate::segment::LabelMap;
+use ir::color::{oklab_distance, srgb_to_oklab, Oklab};
+use ir::{EngineConfig, Point, RasterImage, Rgba8};
+
+type C3 = [f32; 3];
+const NONE: u16 = u16::MAX - 2;
+
+fn d2(a: C3, b: C3) -> f32 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
+}
+
+/// Blends of strongly different inks are reproduced less exactly (ringing, chroma smear), so
+/// that part of the misfit says nothing about a missing ink.
+const RINGING: f32 = 0.10;
+
+/// Share of `a` in `p` and the misfit beyond what compression explains.
+fn soft_mix(p: C3, a: C3, b: C3) -> (f32, f32) {
+    let (t, e) = mix(p, a, b);
+    (t, (e - RINGING * d2(a, b).sqrt()).max(0.35 * e))
+}
+
+/// Share of `a` in `p` and the distance of `p` from the segment a..b.
+fn mix(p: C3, a: C3, b: C3) -> (f32, f32) {
+    let v = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let l = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if l < 1.0 {
+        return (1.0, d2(p, a).sqrt());
+    }
+    let t = (((p[0] - b[0]) * v[0] + (p[1] - b[1]) * v[1] + (p[2] - b[2]) * v[2]) / l).clamp(0.0, 1.0);
+    let q = [b[0] + t * v[0], b[1] + t * v[1], b[2] + t * v[2]];
+    (t, d2(p, q).sqrt())
+}
+
+/// Share of `a` in `p` and what the mixture leaves over. Where colour is smeared further than
+/// brightness (JPEG stores it at half resolution), brightness sets the share and colour may lag.
+fn leftover(p: C3, a: C3, b: C3, smeared: bool) -> (f32, C3) {
+    let v: C3 = std::array::from_fn(|c| a[c] - b[c]);
+    let q: C3 = std::array::from_fn(|c| p[c] - b[c]);
+    let l = v[1] * v[1] + v[2] * v[2];
+    if !smeared || v[0].abs() < 24.0 || v[0] * v[0] < 0.25 * l {
+        let (t, _) = mix(p, a, b);
+        return (t, std::array::from_fn(|c| q[c] - t * v[c]));
+    }
+    let t = (q[0] / v[0]).clamp(0.0, 1.0);
+    let s = if l < 1.0 { t } else { ((q[1] * v[1] + q[2] * v[2]) / l).clamp(0.6 * t, (t + 0.25).min(1.0)) };
+    (t, [q[0] - t * v[0], q[1] - s * v[1], q[2] - s * v[2]])
+}
+
+/// The largest change of colour from each pixel to its four neighbours.
+fn variation(px: &[C3], w: usize, h: usize) -> Vec<f32> {
+    (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)]
+                .into_iter()
+                .flatten()
+                .map(|j| d2(px[i], px[j]))
+                .fold(0.0, f32::max)
+                .sqrt()
+        })
+        .collect()
+}
+
+/// Penalty for reading a pixel as a mixture with share `t` of two inks `contrast` apart. Blur only
+/// mixes inks where the colour is changing; a steady patch is an ink of its own.
+fn too_steady(t: f32, contrast: f32, vary: f32) -> f32 {
+    let expected = 0.3 * t.min(1.0 - t) * contrast;
+    if vary < expected { 1.0 - vary / expected } else { 0.0 }
+}
+
+/// How badly the ink `c`, blurred into the fills around, reproduces these pixels, and how purely
+/// `top` would show it. Compression errs in both directions, so a bias common to all pixels
+/// counts against the ink even when each single deviation could be noise.
+fn ink_fit(pixels: impl Iterator<Item = usize>, top: &[usize], c: C3, fills: &Near, base: &[(Near, f32)], vp: &[C3], vary: &[f32], cv: &[C3], smeared: bool) -> (f32, f32) {
+    let fit = |i: usize| {
+        // A pixel deep inside a letter may see only the letter itself: add the stroke's fills.
+        let mut nr = base[i].0;
+        (0..fills.n).for_each(|k| nr.add(fills.l[k], 9.0));
+        let own: C3 = std::array::from_fn(|k| vp[i][k] - c[k]);
+        let mut b = (d2(own, [0.0; 3]).sqrt(), 1.0f32, own);
+        for k in 0..nr.n {
+            let o = cv[nr.l[k] as usize];
+            let (t, r) = leftover(vp[i], c, o, smeared);
+            let e = d2(r, [0.0; 3]).sqrt();
+            let contrast = d2(c, o).sqrt();
+            let e = (e - RINGING * contrast).max(0.35 * e) + 14.0 * too_steady(t, contrast, vary[i]);
+            if e < b.0 {
+                b = (e, t, r);
+            }
+        }
+        b
+    };
+    let (mut e, mut n, mut bias) = (0.0f32, 0.0f32, [0f32; 3]);
+    for i in pixels {
+        let f = fit(i);
+        e += f.0.min(80.0);
+        // Pixels that show little of the ink say little about it.
+        (0..3).for_each(|k| bias[k] += f.2[k] * f.1);
+        n += 1.0;
+    }
+    let pure = if top.is_empty() { 1.0 } else { top.iter().map(|&i| fit(i).1).sum::<f32>() / top.len() as f32 };
+    let bias = d2(bias, [0.0; 3]).sqrt() / (n + 8.0);
+    (e / n + 1.2 * bias + 40.0 * (0.5 - pure).max(0.0), pure)
+}
+
+/// Colour space for mixing: luma counts more than chroma, because JPEG stores chroma at half
+/// resolution and smears it across edges. Linear, so mixtures stay straight segments.
+/// `chroma` lowers the weight of colour further where it was measured to be smeared.
+fn work(c: C3, chroma: f32) -> C3 {
+    let y = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+    [1.6 * y, 0.62 * chroma * (c[2] - y), 0.72 * chroma * (c[0] - y)]
+}
+
+fn lab(c: C3) -> Oklab {
+    srgb_to_oklab(rgb8(c))
+}
+
+fn rgb8(c: C3) -> Rgba8 {
+    let q = |v: f32| v.round().clamp(0.0, 255.0) as u8;
+    Rgba8::rgb(q(c[0]), q(c[1]), q(c[2]))
+}
+
+/// Up to eight labels seen around a pixel with their distance.
+#[derive(Clone, Copy)]
+struct Near {
+    n: usize,
+    l: [u16; 8],
+    d: [f32; 8],
+}
+
+impl Near {
+    fn new() -> Self {
+        Near { n: 0, l: [0; 8], d: [0.0; 8] }
+    }
+    fn add(&mut self, l: u16, d: f32) {
+        for k in 0..self.n {
+            if self.l[k] == l {
+                self.d[k] = self.d[k].min(d);
+                return;
+            }
+        }
+        if self.n < 8 {
+            self.l[self.n] = l;
+            self.d[self.n] = d;
+            self.n += 1;
+        }
+    }
+}
+
+fn near_labels(seed: &[u16], w: usize, h: usize, x: usize, y: usize, r: isize, out: &mut Near) {
+    for dy in -r..=r {
+        let yy = y as isize + dy;
+        if yy < 0 || yy >= h as isize {
+            continue;
+        }
+        for dx in -r..=r {
+            let xx = x as isize + dx;
+            if xx < 0 || xx >= w as isize {
+                continue;
+            }
+            let l = seed[yy as usize * w + xx as usize];
+            if l != NONE {
+                out.add(l, ((dx * dx + dy * dy) as f32).sqrt());
+            }
+        }
+    }
+}
+
+/// Best explanation of `p`: (label with the larger share, its share, error).
+fn explain(p: C3, near: &Near, col: &[C3]) -> (u16, f32, f32, u16) {
+    explain_at(p, near, col, f32::MAX)
+}
+
+/// `vary` is how much the colour changes at the pixel. Inside a blurred edge it must change; a
+/// steady colour that merely looks like a mixture of two inks is an ink of its own.
+fn explain_at(p: C3, near: &Near, col: &[C3], vary: f32) -> (u16, f32, f32, u16) {
+    let mut best = (NONE, 0.0, f32::MAX, NONE);
+    let mut best_s = f32::MAX;
+    for i in 0..near.n {
+        let e = d2(p, col[near.l[i] as usize]).sqrt();
+        // Nearer inks and simpler explanations win ties.
+        let s = e + 1.2 * near.d[i];
+        if s < best_s {
+            best_s = s;
+            best = (near.l[i], 1.0, e, near.l[i]);
+        }
+        for j in i + 1..near.n {
+            if vary < f32::MAX && near.d[i].max(near.d[j]) > 4.3 {
+                continue;
+            }
+            let (t, e) = soft_mix(p, col[near.l[i] as usize], col[near.l[j] as usize]);
+            let steady = 25.0 * too_steady(t, d2(col[near.l[i] as usize], col[near.l[j] as usize]).sqrt(), vary);
+            let s = e + 1.2 * near.d[i].max(near.d[j]) + 1.5 + steady;
+            if s < best_s {
+                best_s = s;
+                best = if t >= 0.5 {
+                    (near.l[i], t, e, near.l[j])
+                } else {
+                    (near.l[j], 1.0 - t, e, near.l[i])
+                };
+            }
+        }
+    }
+    best
+}
+
+pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, LabelMap)> {
+    let (w, h) = (img.width as usize, img.height as usize);
+    if w < 16 || h < 16 || !matches!(cfg.profile.as_str(), "auto" | "logo" | "poster") {
+        return None;
+    }
+    let debug = std::env::var("VZ_DEBUG").is_ok();
+    if img.rgba.iter().skip(3).step_by(4).any(|&a| a < 250) {
+        return None;
+    }
+    let source = img;
+    let smooth = smooth_grain(img);
+    let img = &smooth;
+    let px: Vec<C3> = img.rgba.chunks_exact(4).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
+    let total = w * h;
+
+    // 1. Local colour range (3x3).
+    let mut range = vec![0u8; total];
+    let row = |y: usize| {
+        let mut out = vec![0u8; w];
+        for (x, o) in out.iter_mut().enumerate() {
+            let (mut lo, mut hi) = ([255u8; 3], [0u8; 3]);
+            for yy in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                for xx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                    let i = (yy * w + xx) * 4;
+                    for c in 0..3 {
+                        lo[c] = lo[c].min(img.rgba[i + c]);
+                        hi[c] = hi[c].max(img.rgba[i + c]);
+                    }
+                }
+            }
+            *o = (0..3).map(|c| hi[c] - lo[c]).max().unwrap();
+        }
+        out
+    };
+    for (y, r) in crate::relations::parallel(h, row).into_iter().enumerate() {
+        range[y * w..(y + 1) * w].copy_from_slice(&r);
+    }
+    let mut hist = [0usize; 256];
+    range.iter().filter(|&&r| r < 40).for_each(|&r| hist[r as usize] += 1);
+    let calm: usize = hist.iter().sum();
+    if calm * 10 < total * 5 {
+        return None;
+    }
+    let mut acc = 0;
+    let med = hist.iter().position(|&c| {
+        acc += c;
+        acc * 2 >= calm
+    })? as f32;
+    let t_core = (2.0 * med + 6.0).clamp(8.0, 28.0);
+    let core: Vec<bool> = range.iter().map(|&r| r as f32 <= t_core).collect();
+    let n_core = core.iter().filter(|&&c| c).count();
+    if n_core * 100 < total * 55 {
+        return None;
+    }
+
+    // 2. Inks: clusters of the calm pixels.
+    let mut bins: crate::HashMap<u32, (f64, f64, f64, u32)> = Default::default();
+    for (i, p) in px.iter().enumerate() {
+        if core[i] {
+            let k = ((p[0] as u32 >> 2) << 12) | ((p[1] as u32 >> 2) << 6) | (p[2] as u32 >> 2);
+            let b = bins.entry(k).or_default();
+            b.0 += p[0] as f64;
+            b.1 += p[1] as f64;
+            b.2 += p[2] as f64;
+            b.3 += 1;
+        }
+    }
+    let mut bins: Vec<(C3, u32, Oklab)> = bins
+        .into_values()
+        .map(|b| {
+            let n = b.3 as f64;
+            let c = [(b.0 / n) as f32, (b.1 / n) as f32, (b.2 / n) as f32];
+            (c, b.3, lab(c))
+        })
+        .collect();
+    bins.sort_by(|a, b| b.1.cmp(&a.1).then(a.0[0].total_cmp(&b.0[0])).then(a.0[1].total_cmp(&b.0[1])).then(a.0[2].total_cmp(&b.0[2])));
+    if bins.len() > 6000 {
+        return None;
+    }
+    let radius = (0.012 + 0.0011 * t_core).clamp(0.02, 0.042);
+    let mut centers: Vec<Oklab> = Vec::new();
+    for b in &bins {
+        if centers.iter().all(|&c| oklab_distance(c, b.2) >= radius) {
+            centers.push(b.2);
+            if centers.len() > 160 {
+                return None;
+            }
+        }
+    }
+    let mut cols: Vec<C3> = Vec::new();
+    let mut counts: Vec<u32> = Vec::new();
+    for _ in 0..4 {
+        let mut s = vec![[0f64; 4]; centers.len()];
+        for b in &bins {
+            let k = nearest(b.2, &centers);
+            for c in 0..3 {
+                s[k][c] += b.0[c] as f64 * b.1 as f64;
+            }
+            s[k][3] += b.1 as f64;
+        }
+        s.retain(|v| v[3] > 0.0);
+        cols = s.iter().map(|v| [(v[0] / v[3]) as f32, (v[1] / v[3]) as f32, (v[2] / v[3]) as f32]).collect();
+        counts = s.iter().map(|v| v[3] as u32).collect();
+        centers = cols.iter().map(|&c| lab(c)).collect();
+    }
+    // Merge what drifted together, drop crumbs and plateaus that are only a blend.
+    let mut order: Vec<usize> = (0..cols.len()).collect();
+    order.sort_by(|&a, &b| counts[b].cmp(&counts[a]));
+    let mut keep: Vec<usize> = Vec::new();
+    let min_support = (total / 60_000).max(9) as u32;
+    for &k in &order {
+        if counts[k] < min_support || keep.iter().any(|&q| oklab_distance(centers[q], centers[k]) < radius) {
+            continue;
+        }
+        keep.push(k);
+    }
+    let mut col: Vec<C3> = keep.iter().map(|&k| cols[k]).collect();
+    let weight: Vec<u32> = keep.iter().map(|&k| counts[k]).collect();
+    if let Some(m) = cfg.max_colors {
+        col.truncate(m.max(2));
+    }
+    if col.is_empty() || col.len() > 64 {
+        return None;
+    }
+    let mut labs: Vec<Oklab> = col.iter().map(|&c| lab(c)).collect();
+
+    // 3. Seeds: calm pixels that match an ink.
+    let mut seed = vec![NONE; total];
+    let assign = |seed: &mut [u16], labs: &[Oklab]| {
+        let rows = crate::relations::parallel(h, |y| {
+            (0..w)
+                .map(|x| {
+                    let i = y * w + x;
+                    if !core[i] {
+                        return NONE;
+                    }
+                    let l = lab(px[i]);
+                    let k = nearest(l, labs);
+                    if oklab_distance(l, labs[k]) < 1.7 * radius { k as u16 } else { NONE }
+                })
+                .collect::<Vec<u16>>()
+        });
+        for (y, r) in rows.into_iter().enumerate() {
+            seed[y * w..(y + 1) * w].copy_from_slice(&r);
+        }
+    };
+    assign(&mut seed, &labs);
+    // A real ink has bodies at least five pixels thick somewhere; plateaus inside a blurred
+    // edge do not.
+    let mut thick = vec![0u32; col.len()];
+    let mut all = vec![0u32; col.len()];
+    for y in 2..h - 2 {
+        for x in 2..w - 2 {
+            let i = y * w + x;
+            let l = seed[i];
+            if l != NONE {
+                all[l as usize] += 1;
+                if seed[i - 1] == l && seed[i + 1] == l && seed[i - w] == l && seed[i + w] == l {
+                    thick[l as usize] += 1;
+                }
+            }
+        }
+    }
+    let fake: Vec<bool> = (0..col.len())
+        .map(|k| {
+            let blend = (0..col.len()).any(|a| {
+                (a + 1..col.len()).any(|b| {
+                    a != k && b != k && weight[a] > 3 * weight[k] && weight[b] > weight[k] && {
+                        let (t, e) = mix(col[k], col[a], col[b]);
+                        (0.08..0.92).contains(&t) && e < 14.0
+                    }
+                })
+            });
+            blend && thick[k] * 12 < all[k]
+        })
+        .collect();
+    if fake.iter().any(|&f| f) {
+        let mut k = 0;
+        col.retain(|_| {
+            k += 1;
+            !fake[k - 1]
+        });
+        labs = col.iter().map(|&c| lab(c)).collect();
+        assign(&mut seed, &labs);
+    }
+
+    // Gradients: calm neighbours that belong to different inks without an edge in between.
+    let mut slides = 0usize;
+    let mut seeds = 0usize;
+    for y in 0..h - 1 {
+        for x in 0..w - 1 {
+            let i = y * w + x;
+            if core[i] {
+                seeds += 1;
+                for j in [i + 1, i + w] {
+                    if core[j] && (seed[i] != seed[j]) {
+                        slides += 1;
+                    }
+                }
+            }
+        }
+    }
+    let slide = slides as f64 / seeds.max(1) as f64;
+
+    let raw_px: Vec<C3> = source.rgba.chunks_exact(4).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
+    let (blur, colour_blur) = measure_blur(&raw_px, &seed, &col, w, h);
+    let chroma = if colour_blur > blur + 0.2 { 0.4 } else { 1.0 };
+    if debug {
+        eprintln!("blur={blur:.2} colour blur={colour_blur:.2}");
+    }
+    let work = |c: C3| work(c, chroma);
+    let wp: Vec<C3> = px.iter().map(|&c| work(c)).collect();
+    // Smeared colour says little about where an edge is, but it still tells inks apart.
+    let vivid = |c: C3| self::work(c, 1.0);
+    let vp: Vec<C3> = px.iter().map(|&c| vivid(c)).collect();
+    let smeared = chroma < 1.0;
+    let vary = variation(&vp, w, h);
+
+    // 4. Pixels that the inks around them cannot explain contain an ink of their own: strokes
+    // too thin to have a calm core (frames, small print, outlines).
+    let tol = 14.0 + 0.9 * t_core;
+    let mut cw: Vec<C3> = col.iter().map(|&c| work(c)).collect();
+    let mut cv: Vec<C3> = col.iter().map(|&c| vivid(c)).collect();
+    let base: Vec<(Near, f32)> = crate::relations::parallel(h, |y| {
+        (0..w)
+            .map(|x| {
+                let i = y * w + x;
+                let mut nr = Near::new();
+                if seed[i] != NONE {
+                    return (nr, 0.0);
+                }
+                // Close print leaves no calm fill right next to a letter: look further out.
+                for r in [3, 5, 8, 12] {
+                    near_labels(&seed, w, h, x, y, r, &mut nr);
+                    if nr.n > 0 {
+                        break;
+                    }
+                }
+                let e = explain(wp[i], &nr, &cw).2;
+                (nr, e)
+            })
+            .collect::<Vec<_>>()
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    let touching = region_contacts(&seed, w, h);
+    let mut err: Vec<f32> = base.iter().map(|b| b.1).collect();
+    let mut ink = vec![NONE; total];
+    let mut sure = vec![false; total];
+    let mut unexplained0 = 0usize;
+    let strong_tol = tol;
+    // The last round looks for faint strokes: a weaker residue is enough where a single ink
+    // surrounds the pixel, since no edge can cause it there.
+    let faint_tol = 5.0 + 0.45 * t_core;
+    for round in 0..4 {
+        let faint = round == 3;
+        let tol = if faint { faint_tol } else { strong_tol };
+        let mut seen = vec![false; total];
+        let mut found = false;
+        // The faint round completes strokes whose strongest pixels are already known.
+        let open = |j: usize, err: &[f32], ink: &[u16]| {
+            if faint { base[j].1 > tol } else { err[j] > tol && ink[j] == NONE }
+        };
+        for s in 0..total {
+            if seen[s] || !open(s, &err, &ink) {
+                continue;
+            }
+            let mut comp = vec![s];
+            seen[s] = true;
+            let mut q = 0;
+            while q < comp.len() {
+                let i = comp[q];
+                q += 1;
+                let (x, y) = (i % w, i / w);
+                for yy in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                    for xx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                        let j = yy * w + xx;
+                        if !seen[j] && open(j, &err, &ink) {
+                            seen[j] = true;
+                            comp.push(j);
+                        }
+                    }
+                }
+            }
+            if round == 0 {
+                unexplained0 += comp.len();
+            }
+            if comp.len() < 3 {
+                continue;
+            }
+            let lone = comp.iter().filter(|&&i| base[i].0.n == 1).count() * 10 >= comp.len() * 7;
+            let mut known: Vec<(u16, usize)> = Vec::new();
+            if faint {
+                if comp.len() < 40 || !lone {
+                    continue;
+                }
+                for &i in comp.iter().filter(|&&i| ink[i] != NONE) {
+                    match known.iter_mut().find(|k| k.0 == ink[i]) {
+                        Some(k) => k.1 += 1,
+                        None => known.push((ink[i], 1)),
+                    }
+                }
+                if known.iter().map(|k| k.1).sum::<usize>() == comp.len() {
+                    continue;
+                }
+            }
+            // The strongest pixels show the ink most purely.
+            let mut strong = comp.clone();
+            strong.sort_by(|&a, &b| base[b].1.total_cmp(&base[a].1));
+            let top = &strong[..(strong.len() / 5).clamp(1, 40)];
+            let mut peak = [0f32; 3];
+            for &i in top {
+                for c in 0..3 {
+                    peak[c] += px[i][c] / top.len() as f32;
+                }
+            }
+            if faint && known.is_empty() && top.iter().map(|&i| base[i].1).sum::<f32>() < 2.2 * tol * top.len() as f32 {
+                continue;
+            }
+            let stride = (comp.len() / 160).max(1);
+            // Inks already used nearby are the likeliest candidates.
+            let (cx, cy) = ((comp[0] % w) as isize, (comp[0] / w) as isize);
+            let mut local = vec![false; col.len()];
+            let r = 70isize;
+            for yy in ((cy - r).max(0)..(cy + r).min(h as isize)).step_by(3) {
+                for xx in ((cx - r).max(0)..(cx + r).min(w as isize)).step_by(3) {
+                    let l = seed[yy as usize * w + xx as usize];
+                    if l != NONE {
+                        local[l as usize] = true;
+                    }
+                }
+            }
+            // Best of all: a fill that goes on behind a thin stroke, or an ink that already touches one of the fills around this stroke.
+            let mut kin = 0u64;
+            let mut behind = Near::new();
+            for &i in comp.iter().step_by(stride) {
+                let (x, y) = (i % w, i / w);
+                near_labels(&seed, w, h, x, y, 7, &mut behind);
+                for (dx, dy) in [(4isize, 0isize), (-4, 0), (0, 4), (0, -4), (3, 3), (-3, 3), (3, -3), (-3, -3)] {
+                    let (xx, yy) = (x as isize + dx, y as isize + dy);
+                    if xx >= 0 && yy >= 0 && xx < w as isize && yy < h as isize {
+                        kin |= touching[yy as usize * w + xx as usize];
+                    }
+                }
+            }
+            // Mean misfit of an ink, and how purely the strongest pixels would show it.
+            let mut fills = Near::new();
+            for &i in comp.iter().step_by(stride) {
+                (0..base[i].0.n).for_each(|k| fills.add(base[i].0.l[k], 0.0));
+            }
+            let score = |c: C3| ink_fit(comp.iter().copied().step_by(stride), top, c, &fills, &base, &vp, &vary, &cv, smeared);
+            let is_kin = |k: usize| k < 64 && kin >> k & 1 == 1;
+            let scores: Vec<(f32, f32)> = cv.iter().map(|&c| score(c)).collect();
+            let mut best = (f32::MAX, NONE);
+            for (k, s) in scores.iter().enumerate() {
+                let s = s.0 + if behind.l[..behind.n].contains(&(k as u16)) { -2.0 } else if is_kin(k) { 0.0 } else if local[k] { 4.0 } else { 8.0 };
+                if s < best.0 {
+                    best = (s, k as u16);
+                }
+            }
+            // Blur dilutes thin strokes. When the winner is only a diluted version of an ink
+            // that the surrounding fill already carries, take the real ink.
+            let mut around = 0u64;
+            for &i in comp.iter().step_by(stride) {
+                for k in 0..base[i].0.n {
+                    around |= 1u64.checked_shl(base[i].0.l[k] as u32).unwrap_or(0);
+                }
+            }
+            let diluted = |c: C3, k: usize| {
+                (0..cv.len().min(64)).any(|n| {
+                    around >> n & 1 == 1 && n != k && {
+                        let (t, e) = mix(c, cv[k], cv[n]);
+                        (0.2..0.97).contains(&t) && e < 8.0 + 0.14 * d2(cv[k], cv[n]).sqrt()
+                    }
+                })
+            };
+            let purest = |c: C3, not: usize| {
+                (0..cv.len())
+                    .filter(|&k| k != not && is_kin(k) && scores[k].0 < tol && diluted(c, k))
+                    .min_by(|&a, &b| scores[a].0.total_cmp(&scores[b].0))
+            };
+            if let Some(k) = purest(cv[best.1 as usize], best.1 as usize) {
+                best = (scores[k].0, k as u16);
+            }
+            let true_ink = if lone && comp.len() >= 40 {
+                let fill = base[comp[0]].0.l[0];
+                stroke_ink(&comp, &seed, &raw_px, fill, peak, &col, w, h, blur)
+            } else {
+                None
+            };
+            // A new ink needs a real misfit (compression noise and corners where three inks
+            // meet also leave a small residue), or a long stroke that never comes close to an
+            // ink unrelated to its surroundings.
+            let w_peak = vivid(peak);
+            let own = score(w_peak).0 + 7.0;
+            let misfit = comp.len() >= 6 && best.0 > 0.9 * strong_tol && own < 0.7 * best.0;
+            let foreign = lone && comp.len() >= 60 && !is_kin(best.1 as usize) && scores[best.1 as usize].1 < 0.85;
+            if (misfit || foreign) && col.len() < 64 && purest(w_peak, usize::MAX).is_none() {
+                let l = lab(peak);
+                let k = nearest(l, &labs);
+                if oklab_distance(l, labs[k]) < radius {
+                    best = (own, k as u16);
+                } else {
+                    col.push(peak);
+                    cw.push(work(peak));
+                    cv.push(w_peak);
+                    labs.push(l);
+                    best = (own, col.len() as u16 - 1);
+                }
+            }
+            if let Some(c) = true_ink {
+                let wc = vivid(c);
+                let (k, d) = (0..cv.len()).map(|k| (k, d2(cv[k], wc).sqrt())).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+                let amplitude = d2(wc, cv[base[comp[0]].0.l[0] as usize]).sqrt();
+                if d < 6.0 + 0.16 * amplitude {
+                    best.1 = k as u16;
+                } else if col.len() < 64 {
+                    col.push(c);
+                    cw.push(work(c));
+                    cv.push(wc);
+                    labs.push(lab(c));
+                    best.1 = col.len() as u16 - 1;
+                }
+            }
+            if let Some(k) = known.iter().max_by_key(|k| k.1) {
+                best.1 = k.0;
+            }
+            let c = cw[best.1 as usize];
+            let vc = cv[best.1 as usize];
+            for &i in &comp {
+                if ink[i] != NONE {
+                    continue;
+                }
+                let nr = &base[i].0;
+                let mut e = d2(wp[i], c).sqrt();
+                // Touching strokes of other inks must not be swallowed: the full colour has to
+                // match closely too. What does not is looked at again in the next round.
+                let mut same = d2(vp[i], vc).sqrt() < 14.0;
+                for k in 0..nr.n {
+                    let o = nr.l[k] as usize;
+                    e = e.min(soft_mix(wp[i], c, cw[o]).1);
+                    let (_, r) = leftover(vp[i], vc, cv[o], smeared);
+                    same |= d2(r, [0.0; 3]).sqrt() < 9.0 + 0.02 * d2(vc, cv[o]).sqrt();
+                }
+                if !same && round < 2 {
+                    continue;
+                }
+                if e <= strong_tol * 1.3 {
+                    sure[i] = true_ink.is_some();
+                    ink[i] = best.1;
+                    err[i] = e;
+                    found = true;
+                } else {
+                    err[i] = e;
+                }
+            }
+        }
+        if !found && round < 2 {
+            continue;
+        }
+    }
+    let left = err.iter().filter(|&&e| e > strong_tol * 1.3).count();
+    let left_share = left as f64 / total as f64;
+    let thin_share = unexplained0 as f64 / total as f64;
+    // Isolated plateaus of low-contrast steps are fine; pictures full of them are paintings.
+    // Print is mostly thin strokes on perfectly even paper; shaded drawings have outlines too,
+    // but their fills drift.
+    let thin_limit = if slide < 0.001 { 0.16 } else { 0.06 };
+    let flat = slide < 0.008 && left_share < 0.006 && thin_share < thin_limit && col.len() <= 48;
+    if debug {
+        eprintln!(
+            "flat={flat} core={:.3} t_core={t_core:.1} inks={} slide={slide:.4} thin={thin_share:.4} left={left_share:.4}",
+            n_core as f64 / total as f64,
+            col.len()
+        );
+    }
+    if !flat {
+        if std::env::var("VZ_GUESS").is_ok() {
+            std::process::exit(0); // TUNING
+        }
+        return None;
+    }
+
+    let mut support = vec![0usize; col.len()];
+    seed.iter().filter(|&&s| s != NONE).for_each(|&s| support[s as usize] += 1);
+    let fake = diluted_inks(&ink, &sure, &support, &base, &cv, smeared);
+    if debug {
+        for (k, c) in col.iter().enumerate() {
+            let c = rgb8(*c);
+            eprintln!("ink {k} #{:02x}{:02x}{:02x} calm={} {}", c.r, c.g, c.b, support[k], if fake[k] { "diluted" } else { "" });
+        }
+    }
+    unify_strokes(&mut ink, &seed, &sure, &support, &fake, &touching, &base, &vp, &vary, &cv, w, h, strong_tol, smeared);
+
+    let sigma = (blur * blur + 1.0 / 12.0).sqrt() as f32;
+    let vary_w = variation(&wp, w, h);
+    // 5. First guess of the layout: strokes get their ink at full width.
+    let rows = crate::relations::parallel(h, |y| {
+        (0..w)
+            .map(|x| {
+                let i = y * w + x;
+                if seed[i] != NONE {
+                    return seed[i];
+                }
+                if ink[i] != NONE {
+                    return ink[i];
+                }
+                let mut nr = base[i].0;
+                near_labels(&ink, w, h, x, y, 2, &mut nr);
+                if nr.n == 0 {
+                    return nearest(lab(px[i]), &labs) as u16;
+                }
+                // The fill may continue on the far side of a thin stroke.
+                near_labels(&seed, w, h, x, y, 7, &mut nr);
+                explain_at(wp[i], &nr, &cw, vary_w[i]).0
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut labels: Vec<u16> = rows.into_iter().flatten().collect();
+
+    dissolve_fringes(&mut labels, &seed, &wp, &cw, &cv, w, h, sigma);
+
+    if let Ok(f) = std::env::var("VZ_GUESS") {
+        // TUNING
+        let mut o = format!("P6 {w} {h} 255\n").into_bytes();
+        labels.iter().for_each(|&l| {
+            let c = rgb8(col[l as usize]);
+            o.extend([c.r, c.g, c.b])
+        });
+        std::fs::write(f, o).ok();
+        std::process::exit(0);
+    }
+    // 6. Exact layout on a finer grid.
+    let raw: Vec<C3> = raw_px.iter().map(|&c| work(c)).collect();
+    // Grain, judged away from clipped black and white where it cannot show.
+    let mut grain: Vec<f32> = (0..total)
+        .step_by(5)
+        .filter(|&i| core[i] && raw_px[i].iter().any(|v| (6.0..249.0).contains(v)))
+        .map(|i| d2(raw[i], wp[i]).sqrt())
+        .collect();
+    let noise = if grain.is_empty() {
+        0.0
+    } else {
+        let m = grain.len() / 2;
+        *grain.select_nth_unstable_by(m, f32::total_cmp).1
+    };
+    let scale = crate::refine::scale_for(w, h);
+    if debug {
+        eprintln!("noise={noise:.2} scale={scale}");
+    }
+    let task = crate::refine::Task { width: w, height: h, image: &raw, inks: &cw, guess: &labels, blur, noise };
+    let clock = std::time::Instant::now();
+    let mut fine = crate::refine::cached(&task, scale, 300); // TUNING
+    if debug {
+        eprintln!("layout {:.1}s", clock.elapsed().as_secs_f32());
+    }
+    fine.drop_crumbs((scale * scale) as f64 * (0.3 * cfg.filter_speckle as f64).max(0.8));
+
+    // Only inks that are still used.
+    let mut used = vec![0usize; col.len()];
+    fine.labels.iter().for_each(|&l| used[l as usize] += 1);
+    let mut remap = vec![0u16; col.len()];
+    let mut colors = Vec::new();
+    for k in 0..col.len() {
+        if used[k] > 0 {
+            remap[k] = colors.len() as u16;
+            colors.push(rgb8(snap_white_black(col[k])));
+        }
+    }
+    fine.labels.iter_mut().for_each(|l| *l = remap[*l as usize]);
+    fine.second.iter_mut().for_each(|l| *l = if used[*l as usize] > 0 { remap[*l as usize] } else { NONE });
+    let oklab: Vec<Oklab> = colors.iter().map(|&c| srgb_to_oklab(c)).collect();
+    let flat_rgb: Vec<Rgba8> = (0..total).map(|i| pixel_rgba(source, i % w, i / w)).collect();
+    let mut has_transparency = false;
+    let background_idx = detect_background(&flat_rgb, &vec![false; total], w, h, &oklab, &mut has_transparency);
+    let palette = Palette { colors, oklab, background_idx, has_transparency, interior_ratio: 1.0, exact: false };
+    let map = LabelMap {
+        width: fine.width,
+        height: fine.height,
+        labels: fine.labels.clone(),
+        line_mask: Vec::new(),
+        line_runs: Vec::new(),
+        blur,
+        fine: Some(fine),
+    };
+    Some((palette, map))
+}
+
+/// Inks that exist only in thin strokes and are just a real ink thinned out by blur: a mixture of
+/// that ink with the fill the strokes lie on.
+fn diluted_inks(
+    ink: &[u16], sure: &[bool], support: &[usize], base: &[(Near, f32)], cv: &[C3], smeared: bool,
+) -> Vec<bool> {
+    let n = cv.len();
+    let mut on = vec![0usize; n * n];
+    let (mut used, mut measured) = (vec![0usize; n], vec![0usize; n]);
+    for i in 0..ink.len() {
+        if ink[i] == NONE {
+            continue;
+        }
+        let k = ink[i] as usize;
+        used[k] += 1;
+        measured[k] += sure[i] as usize;
+        for a in 0..base[i].0.n {
+            on[k * n + base[i].0.l[a] as usize] += 1;
+        }
+    }
+    (0..n)
+        .map(|k| {
+            if support[k] >= 30 || used[k] == 0 {
+                return false;
+            }
+            // A colour measured from the stroke's cross-section is only good to about a quarter.
+            let lowest = if measured[k] * 2 > used[k] { 0.72 } else { 0.3 };
+            let fill = (0..n).max_by_key(|&f| on[k * n + f]).unwrap();
+            on[k * n + fill] > 0
+                && (0..n).any(|r| {
+                    r != k && r != fill && support[r] >= 200 && {
+                        let (t, rest) = leftover(cv[k], cv[r], cv[fill], smeared);
+                        let e = d2(rest, [0.0; 3]).sqrt();
+                        (lowest..0.98).contains(&t) && e < 5.0 + 0.03 * d2(cv[r], cv[fill]).sqrt()
+                    }
+                })
+        })
+        .collect()
+}
+
+/// A stroke is drawn with one ink. Where compression made parts of a connected thin stroke look
+/// like different inks, or like a diluted one that exists nowhere else, the best supported ink
+/// that still explains the whole stroke wins.
+#[allow(clippy::too_many_arguments)]
+fn unify_strokes(
+    ink: &mut [u16], seed: &[u16], sure: &[bool], support: &[usize], fake: &[bool], touching: &[u64], base: &[(Near, f32)], vp: &[C3], vary: &[f32], cv: &[C3], w: usize, h: usize,
+    tol: f32, smeared: bool,
+) {
+    let mut seen = vec![false; ink.len()];
+    for s in 0..ink.len() {
+        if ink[s] == NONE || seen[s] {
+            continue;
+        }
+        let mut comp = vec![s];
+        seen[s] = true;
+        let mut used: Vec<(u16, usize)> = Vec::new();
+        let mut kin = 0u64;
+        let mut q = 0;
+        while q < comp.len() {
+            let i = comp[q];
+            q += 1;
+            match used.iter_mut().find(|u| u.0 == ink[i]) {
+                Some(u) => u.1 += 1,
+                None => used.push((ink[i], 1)),
+            }
+            let (x, y) = (i % w, i / w);
+            if q % 4 == 1 {
+                for (dx, dy) in [(4isize, 0isize), (-4, 0), (0, 4), (0, -4)] {
+                    let (xx, yy) = (x as isize + dx, y as isize + dy);
+                    if xx >= 0 && yy >= 0 && xx < w as isize && yy < h as isize {
+                        kin |= touching[yy as usize * w + xx as usize];
+                    }
+                }
+            }
+            for yy in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                for xx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                    let j = yy * w + xx;
+                    if ink[j] != NONE && !seen[j] {
+                        seen[j] = true;
+                        comp.push(j);
+                    }
+                }
+            }
+        }
+        // An ink measured from the stroke's cross-section is as good as one seen in a fill.
+        let measured = comp.iter().filter(|&&i| sure[i]).count() * 2 > comp.len();
+        let major = used.iter().max_by_key(|u| u.1).unwrap().0;
+        let weak = |k: u16| support[k as usize] < 30 && (fake[k as usize] || major != k);
+        let step = (comp.len() / 300).max(1);
+        let mut behind = Near::new();
+        for &i in comp.iter().step_by(step) {
+            near_labels(seed, w, h, i % w, i / w, 7, &mut behind);
+        }
+        // Pixels squeezed between two fills are most likely just their messy edge.
+        let mut fills = Near::new();
+        let mut two_sided = 0usize;
+        for &i in comp.iter().step_by(step) {
+            two_sided += (base[i].0.n > 1) as usize;
+            (0..base[i].0.n).for_each(|k| fills.add(base[i].0.l[k], 0.0));
+        }
+        // The strongest pixels: an ink they would show only faintly is not what was drawn.
+        let mut top: Vec<usize> = comp.iter().copied().step_by(step).collect();
+        top.sort_by(|&a, &b| base[b].1.total_cmp(&base[a].1));
+        top.truncate((top.len() / 5).clamp(1, 60));
+        let fit = |k: u16| ink_fit(comp.iter().copied().step_by(step), &top, cv[k as usize], &fills, base, vp, vary, cv, smeared).0;
+        let mixed = used.iter().map(|u| fit(u.0)).fold(f32::MAX, f32::min);
+        let thinned = used.iter().filter(|u| fake[u.0 as usize]).map(|u| u.1).sum::<usize>() * 3 > comp.len();
+        let mut cand: Vec<u16> = used.iter().map(|u| u.0).filter(|&k| !fake[k as usize]).collect();
+        cand.extend((0..cv.len().min(64) as u16).filter(|&k| !weak(k) && !used.iter().any(|u| u.0 == k)));
+        let edge = two_sided * 2 > comp.len().div_ceil(step);
+        let next_to = |k: u16| fills.l[..fills.n].contains(&k);
+        if edge {
+            (0..fills.n).filter(|&k| !cand.contains(&fills.l[k])).map(|k| fills.l[k]).collect::<Vec<_>>().into_iter().for_each(|k| cand.push(k));
+        }
+        // The fill the stroke lies on is what it is mixed with, not its ink.
+        let fill = {
+            let mut n = vec![0usize; cv.len()];
+            comp.iter().step_by(step).for_each(|&i| (0..base[i].0.n).for_each(|k| n[base[i].0.l[k] as usize] += 1));
+            (0..n.len()).max_by_key(|&k| n[k]).unwrap_or(0)
+        };
+        cand.retain(|&k| k as usize != fill);
+        let prior = |k: u16| {
+            if edge && !next_to(k) {
+                1.2 * tol
+            } else if support[k as usize] < 30 && !measured {
+                3.0
+            } else if behind.l[..behind.n].contains(&k) || kin >> k & 1 == 1 {
+                0.0
+            } else {
+                0.6
+            }
+        };
+        let fits: Vec<(f32, u16)> = cand.iter().map(|&k| (fit(k) + prior(k), k)).collect();
+        if std::env::var("VZ_STROKES").is_ok() && comp.len() > 60 {
+            // TUNING
+            let mut f = fits.clone();
+            f.sort_by(|a, b| a.0.total_cmp(&b.0));
+            eprintln!("stroke at {},{} n={} used={used:?} mixed={mixed:.1} fits={:?}", s % w, s / w, comp.len(), &f[..f.len().min(4)]);
+        }
+        // Among real inks that fit about equally well, the best fit counts.
+        let limit = if thinned { 0.7 * tol } else { (1.6 * mixed + 1.0).max(0.5 * tol) };
+        let mut good: Vec<(f32, u16)> = fits.iter().copied().filter(|f| f.0 < limit && !weak(f.1)).collect();
+        if good.is_empty() {
+            good = fits.iter().copied().filter(|f| f.0 < limit).collect();
+        }
+        if edge && good.is_empty() {
+            good = fits.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0)).into_iter().filter(|f| next_to(f.1)).collect();
+        }
+        let best = good.iter().map(|f| f.0).fold(f32::MAX, f32::min);
+        // Several inks in line with the fill explain a thinned stroke equally well: the one that
+        // assumes the least thinning is right.
+        let pick = good
+            .iter()
+            .filter(|f| f.0 < best + 0.8)
+            .min_by(|a, b| d2(cv[a.1 as usize], cv[fill]).total_cmp(&d2(cv[b.1 as usize], cv[fill])));
+        if let Some(&(_, k)) = pick {
+            // Parts that this ink cannot explain (a strip of fill beside a frame) keep their own.
+            let mut own = vec![k; cv.len()];
+            for &(u, n) in used.iter().filter(|u| u.0 != k && u.1 >= 40) {
+                let part: Vec<usize> = comp.iter().copied().filter(|&i| ink[i] == u).step_by((n / 200).max(1)).collect();
+                let f = |c: u16| ink_fit(part.iter().copied(), &[], cv[c as usize], &fills, base, vp, vary, cv, smeared).0;
+                let common = f(k);
+                if std::env::var("VZ_STROKES").is_ok() {
+                    eprintln!("part {u} n={n} common {k}={common:.2} {:?}", fits.iter().map(|x| (x.1, f(x.1))).filter(|x| x.1 < common + 3.0).collect::<Vec<_>>()); // TUNING
+                }
+                let by_fills = (0..fills.n).map(|n| f(fills.l[n])).fold(f32::MAX, f32::min);
+                if !next_to(u) && !next_to(k) && by_fills < common + 0.7 {
+                    // Just more of the fills around.
+                    own[u as usize] = NONE;
+                } else if let Some(b) = fits.iter().map(|x| (f(x.1), x.1)).min_by(|a, b| a.0.total_cmp(&b.0)) {
+                    if b.0 + 2.5 < common {
+                        own[u as usize] = b.1;
+                    }
+                }
+            }
+            for i in comp {
+                let was = ink[i];
+                let k = own[was as usize];
+                ink[i] = k;
+                if edge && next_to(was) && was as usize != fill {
+                    ink[i] = was;
+                } else if edge && k != NONE && next_to(k) {
+                    // Keep the thin parts of the drawing, leave the rest to the fills.
+                    let other = (0..fills.n).map(|n| fills.l[n]).filter(|&f| f as usize != fill);
+                    let share = |f: u16| (leftover(vp[i], cv[f as usize], cv[fill], smeared).0, f);
+                    ink[i] = other.map(share).max_by(|a, b| a.0.total_cmp(&b.0)).filter(|s| s.0 >= 0.35).map_or(NONE, |s| s.1);
+                }
+            }
+        } else if thinned && edge {
+            // Nothing drawn here, only a messy edge: the fills around decide.
+            for i in comp {
+                if fake[ink[i] as usize] {
+                    ink[i] = NONE;
+                }
+            }
+        }
+    }
+}
+
+/// Slivers between two fills whose colour is just a mixture of both are edge blur, not drawing:
+/// their pixels go to whichever side they show more of.
+fn dissolve_fringes(labels: &mut [u16], seed: &[u16], wp: &[C3], cw: &[C3], cv: &[C3], w: usize, h: usize, sigma: f32) {
+    for _ in 0..2 {
+        let old = labels.to_vec();
+        let mut seen = vec![false; labels.len()];
+        for s in 0..labels.len() {
+            if seen[s] {
+                continue;
+            }
+            let l = old[s];
+            let mut comp = vec![s];
+            seen[s] = true;
+            let (mut calm, mut rim) = (0usize, 0usize);
+            let mut around: Vec<(u16, usize)> = Vec::new();
+            let mut q = 0;
+            while q < comp.len() {
+                let i = comp[q];
+                q += 1;
+                calm += (seed[i] == l) as usize;
+                let (x, y) = (i % w, i / w);
+                for j in [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)]
+                    .into_iter()
+                    .flatten()
+                {
+                    if old[j] == l {
+                        if !seen[j] {
+                            seen[j] = true;
+                            comp.push(j);
+                        }
+                        continue;
+                    }
+                    rim += 1;
+                    match around.iter_mut().find(|a| a.0 == old[j]) {
+                        Some(a) => a.1 += 1,
+                        None => around.push((old[j], 1)),
+                    }
+                }
+            }
+            // Edge blur is only so wide.
+            let thick = 2.0 * comp.len() as f32 / rim.max(1) as f32;
+            if calm * 10 > comp.len() || around.is_empty() || thick > 1.6 + 2.0 * sigma {
+                continue;
+            }
+            around.sort_by_key(|a| std::cmp::Reverse(a.1));
+            let a = around[0].0 as usize;
+            // The other side: a second neighbour, or for the hole of a small letter the ink on
+            // the far side of the thin stroke around it.
+            let b = if around.len() > 1 && around[1].1 * 7 >= rim {
+                around[1].0 as usize
+            } else {
+                if comp.len() > 40 {
+                    continue;
+                }
+                let mut far: Vec<(u16, usize)> = Vec::new();
+                for &i in &comp {
+                    let (x, y) = ((i % w) as isize, (i / w) as isize);
+                    for (dx, dy) in [(5isize, 0isize), (-5, 0), (0, 5), (0, -5)] {
+                        let (xx, yy) = (x + dx, y + dy);
+                        if xx < 0 || yy < 0 || xx >= w as isize || yy >= h as isize {
+                            continue;
+                        }
+                        let o = old[yy as usize * w + xx as usize];
+                        if o != l && o as usize != a {
+                            match far.iter_mut().find(|f| f.0 == o) {
+                                Some(f) => f.1 += 1,
+                                None => far.push((o, 1)),
+                            }
+                        }
+                    }
+                }
+                match far.iter().max_by_key(|f| f.1) {
+                    Some(f) => f.0 as usize,
+                    None => continue,
+                }
+            };
+            let (_, e) = mix(cv[l as usize], cv[a], cv[b]);
+            if e < 10.0 + 0.16 * d2(cv[a], cv[b]).sqrt() {
+                for i in comp {
+                    labels[i] = if mix(wp[i], cw[a], cw[b]).0 >= 0.5 { a as u16 } else { b as u16 };
+                }
+            }
+        }
+    }
+}
+
+/// For every calm pixel: a bit set of the inks drawn on top of its connected region, i.e.
+/// bordering it without enclosing it.
+fn region_contacts(seed: &[u16], w: usize, h: usize) -> Vec<u64> {
+    let total = w * h;
+    let mut id = vec![u32::MAX; total];
+    let mut boxes: Vec<[usize; 4]> = Vec::new();
+    let mut stack = Vec::new();
+    for s in 0..total {
+        if seed[s] == NONE || id[s] != u32::MAX {
+            continue;
+        }
+        let r = boxes.len() as u32;
+        let mut b = [w, h, 0, 0];
+        id[s] = r;
+        stack.push(s);
+        while let Some(i) = stack.pop() {
+            let (x, y) = (i % w, i / w);
+            b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+            for j in [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)]
+                .into_iter()
+                .flatten()
+            {
+                if seed[j] == seed[i] && id[j] == u32::MAX {
+                    id[j] = r;
+                    stack.push(j);
+                }
+            }
+        }
+        boxes.push(b);
+    }
+    // Regions that face each other across an edge at most seven pixels wide.
+    let mut sets = vec![0u64; boxes.len()];
+    let mut link = |a: usize, b: usize| {
+        let (p, q) = (boxes[id[a] as usize], boxes[id[b] as usize]);
+        let encloses = |p: [usize; 4], q: [usize; 4]| p[0] <= q[0] && p[1] <= q[1] && p[2] >= q[2] && p[3] >= q[3];
+        let bit = |i: usize| 1u64.checked_shl(seed[i] as u32).unwrap_or(0);
+        if !encloses(q, p) {
+            sets[id[a] as usize] |= bit(b);
+        }
+        if !encloses(p, q) {
+            sets[id[b] as usize] |= bit(a);
+        }
+    };
+    for (lines, len, step, jump) in [(h, w, 1usize, w), (w, h, w, 1usize)] {
+        for l in 0..lines {
+            let mut last: Option<(usize, usize)> = None;
+            for k in 0..len {
+                let i = l * jump + k * step;
+                if seed[i] == NONE {
+                    continue;
+                }
+                if let Some((j, at)) = last {
+                    if seed[j] != seed[i] && k - at <= 7 {
+                        link(j, i);
+                    }
+                }
+                last = Some((i, k));
+            }
+        }
+    }
+    id.iter().map(|&r| if r == u32::MAX { 0 } else { sets[r as usize] }).collect()
+}
+
+/// Edge softness: the standard deviation of the blur, in pixels, from how the ink shares fall
+/// off across straight edges between calm areas. Returned for brightness and for colour, which
+/// JPEG stores at half resolution.
+fn measure_blur(px: &[C3], seed: &[u16], col: &[C3], w: usize, h: usize) -> (f64, f64) {
+    let split = |c: C3| {
+        let y = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+        (y, [c[2] - y, c[0] - y, 0.0])
+    };
+    let (mut luma, mut chroma) = (Vec::new(), Vec::new());
+    for (lines, len, jump, step) in [(h, w, w, 1usize), (w, h, 1usize, w)] {
+        for l in 2..lines.saturating_sub(2) {
+            let mut last: Option<usize> = None;
+            for k in 0..len {
+                let i = l * jump + k * step;
+                let s = seed[i];
+                if s == NONE {
+                    continue;
+                }
+                if let Some(q) = last {
+                    let j = l * jump + q * step;
+                    let straight = || [2 * jump as isize, -2 * jump as isize].iter().all(|&o| {
+                        seed[(i as isize + o) as usize] == s && seed[(j as isize + o) as usize] == seed[j]
+                    });
+                    if seed[j] != s && k - q <= 8 && straight() {
+                        let (a, b) = (split(col[seed[j] as usize]), split(col[s as usize]));
+                        let sum = |f: &dyn Fn(C3) -> f32| -> f64 {
+                            (q..=k)
+                                .map(|n| {
+                                    let t = f(px[l * jump + n * step]) as f64;
+                                    t * (1.0 - t)
+                                })
+                                .sum::<f64>()
+                                * std::f64::consts::PI.sqrt()
+                        };
+                        if (a.0 - b.0).abs() > 45.0 {
+                            luma.push(sum(&|c| ((split(c).0 - b.0) / (a.0 - b.0)).clamp(0.0, 1.0)));
+                        }
+                        if d2(a.1, b.1) > 45.0 * 45.0 {
+                            chroma.push(sum(&|c| mix(split(c).1, a.1, b.1).0));
+                        }
+                    }
+                }
+                last = Some(k);
+            }
+        }
+    }
+    let mid = |v: &mut Vec<f64>| -> Option<f64> {
+        if v.len() < 12 {
+            return None;
+        }
+        let m = v.len() / 2;
+        Some(*v.select_nth_unstable_by(m, f64::total_cmp).1)
+    };
+    let y = mid(&mut luma);
+    let c = mid(&mut chroma);
+    let blur = y.or(c).unwrap_or(0.45).clamp(0.29, 1.6);
+    (blur, c.unwrap_or(blur))
+}
+
+/// The true ink of a thin stroke. Blur dilutes it, but also widens the cross-section by a
+/// known amount: the excess width gives the real stroke width, and with it the undiluted colour.
+/// `None` when the stroke is too thin or too short for a reliable answer.
+fn stroke_ink(comp: &[usize], seed: &[u16], px: &[C3], fill: u16, peak: C3, col: &[C3], w: usize, h: usize, blur: f64) -> Option<C3> {
+    let f = col[fill as usize];
+    let dir: C3 = std::array::from_fn(|c| peak[c] - f[c]);
+    if dir.iter().map(|v| v * v).sum::<f32>() < 100.0 {
+        return None;
+    }
+    let mut on: crate::HashSet<_> = Default::default();
+    on.extend(comp.iter().copied());
+    // Width is measured on brightness where possible: colour may be smeared further.
+    let luma: C3 = [0.299, 0.587, 0.114];
+    let dy = (0..3).map(|c| dir[c] * luma[c]).sum::<f32>();
+    let axis: C3 = if dy.abs() > 10.0 { luma } else { dir };
+    let norm = (0..3).map(|c| axis[c] * dir[c]).sum::<f32>();
+    let share = |i: usize| ((0..3).map(|c| (px[i][c] - f[c]) * axis[c]).sum::<f32>() / norm) as f64;
+    let mut est = Vec::new();
+    let stride = (comp.len() / 1500).max(1);
+    for &i in comp.iter().step_by(stride) {
+        let (x, y) = (i % w, i / w);
+        let run = |step: usize, room: (usize, usize)| {
+            let a = (1..=room.0.min(24)).take_while(|k| on.contains(&(i - k * step))).count();
+            let b = (1..=room.1.min(24)).take_while(|k| on.contains(&(i + k * step))).count();
+            (a, b)
+        };
+        let (hx, hy) = (run(1, (x, w - 1 - x)), run(w, (y, h - 1 - y)));
+        let (lx, ly) = (hx.0 + hx.1 + 1, hy.0 + hy.1 + 1);
+        let (step, (a, b), pos, end) = if ly >= 14 && lx <= 5 {
+            (1usize, hx, x, w)
+        } else if lx >= 14 && ly <= 5 {
+            (w, hy, y, h)
+        } else {
+            continue;
+        };
+        // One sample per cross-section.
+        if a != 0 || pos < 5 || pos + b + 5 >= end {
+            continue;
+        }
+        let (mut m0, mut m1, mut m2) = (0.0, 0.0, 0.0);
+        let mut mass = [0f64; 3];
+        let mut clean = true;
+        let (from, to) = (-3isize, b as isize + 3);
+        for k in from..=to {
+            let j = (i as isize + k * step as isize) as usize;
+            if seed[j] != NONE && seed[j] != fill {
+                clean = false;
+                break;
+            }
+            let v = share(j);
+            m0 += v;
+            m1 += v * k as f64;
+            m2 += v * (k * k) as f64;
+            (0..3).for_each(|c| mass[c] += (px[j][c] - f[c]) as f64);
+        }
+        if clean && m0 > 0.2 {
+            let c = m1 / m0;
+            est.push([m2 / m0 - c * c, mass[0], mass[1], mass[2]]);
+        }
+    }
+    if est.len() < 12 {
+        return None;
+    }
+    let mid = |k: usize| {
+        let mut v: Vec<f64> = est.iter().map(|e| e[k]).collect();
+        let m = v.len() / 2;
+        *v.select_nth_unstable_by(m, f64::total_cmp).1
+    };
+    let width = (12.0 * (mid(0) - blur * blur)).max(0.0).sqrt();
+    if width < 1.1 {
+        return None;
+    }
+    // The total amount of ink across the stroke survives any smearing.
+    Some(std::array::from_fn(|c| {
+        let true_step = (mid(c + 1) / width) as f32;
+        (f[c] + true_step.clamp(-1.8 * dir[c].abs() - 4.0, 1.8 * dir[c].abs() + 4.0)).clamp(0.0, 255.0)
+    }))
+}
+
+/// Paper white and ink black pick up a unit or two of compression drift.
+fn snap_white_black(c: C3) -> C3 {
+    if c.iter().all(|&v| v >= 252.5) {
+        [255.0; 3]
+    } else if c.iter().all(|&v| v <= 2.5) {
+        [0.0; 3]
+    } else {
+        c
+    }
+}
+
+/// One bilateral pass (5x5): evens out compression noise inside fills, leaves edges alone.
+fn smooth_grain(img: &RasterImage) -> RasterImage {
+    let (w, h) = (img.width as usize, img.height as usize);
+    const S: f32 = 11.0;
+    let rows = crate::relations::parallel(h, |y| {
+        let mut out = img.rgba[y * w * 4..(y + 1) * w * 4].to_vec();
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            let c = &img.rgba[i..i + 3];
+            let (mut s, mut n) = ([0f32; 3], 0f32);
+            let mut busy = false;
+            for yy in y.saturating_sub(2)..=(y + 2).min(h - 1) {
+                for xx in x.saturating_sub(2)..=(x + 2).min(w - 1) {
+                    let j = (yy * w + xx) * 4;
+                    let q = &img.rgba[j..j + 3];
+                    let d: i32 = (0..3).map(|k| (c[k] as i32 - q[k] as i32).pow(2)).sum();
+                    if d == 0 {
+                        n += 1.0;
+                        (0..3).for_each(|k| s[k] += q[k] as f32);
+                    } else if d < 1500 {
+                        busy = true;
+                        let g = (-(d as f32) / (2.0 * S * S)).exp();
+                        n += g;
+                        (0..3).for_each(|k| s[k] += g * q[k] as f32);
+                    }
+                }
+            }
+            if busy {
+                (0..3).for_each(|k| out[x * 4 + k] = (s[k] / n).round() as u8);
+            }
+        }
+        out
+    });
+    RasterImage { width: img.width, height: img.height, rgba: rows.concat() }
+}
+
+fn nearest(l: Oklab, labs: &[Oklab]) -> usize {
+    let mut b = (f32::MAX, 0);
+    for (k, &c) in labs.iter().enumerate() {
+        let d = oklab_distance(l, c);
+        if d < b.0 {
+            b = (d, k);
+        }
+    }
+    b.1
+}
+
+/// Sub-pixel outline for a chain of cell borders of the reconstructed layout. Borders that run
+/// almost parallel to the measuring direction carry no information about the edge and are
+/// skipped.
+pub fn precise_points(steps: &[((usize, usize), (usize, usize))], closed: bool, f: &crate::refine::Fine) -> Vec<Point> {
+    let n = steps.len();
+    let gp = |v: (usize, usize)| Point::new(v.0 as f64, v.1 as f64);
+    let reach = f.scale + 1;
+    let mut pts = Vec::with_capacity(n + 2);
+    if !closed {
+        pts.push(gp(steps[0].0));
+    }
+    let short = n < 4 * reach;
+    for k in 0..n {
+        let (u, v) = steps[k];
+        let horizontal = u.1 == v.1;
+        if !short {
+            // Local direction of the outline.
+            let (i0, i1) = if closed {
+                ((k + n - reach) % n, (k + reach) % n)
+            } else {
+                (k.saturating_sub(reach), (k + reach).min(n - 1))
+            };
+            let (p, q) = (steps[i0].0, steps[i1].1);
+            let (ex, ey) = ((q.0 as f64 - p.0 as f64).abs(), (q.1 as f64 - p.1 as f64).abs());
+            if (horizontal && ey > 1.6 * ex) || (!horizontal && ex > 1.6 * ey) {
+                continue;
+            }
+        }
+        let edge = |i: usize, j: usize| f.offset(i, j, f.labels[i], f.labels[j]);
+        pts.push(if horizontal {
+            let (x, y) = (u.0.min(v.0), u.1);
+            let o = if y == 0 || y == f.height { 0.0 } else { edge((y - 1) * f.width + x, y * f.width + x) };
+            Point::new(x as f64 + 0.5, y as f64 + o)
+        } else {
+            let (x, y) = (u.0, u.1.min(v.1));
+            let o = if x == 0 || x == f.width { 0.0 } else { edge(y * f.width + x - 1, y * f.width + x) };
+            Point::new(x as f64 + o, y as f64 + 0.5)
+        });
+    }
+    if !closed {
+        pts.push(gp(steps[n - 1].1));
+    }
+    pts
+}

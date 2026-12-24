@@ -2,17 +2,18 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use clap::{Parser, Subcommand};
-use engines::{available_engines, create_engine, vectorize_engine_with_progress};
+use engines::{available_engines, create_engine, prepare_with_progress, Prepared};
 use ir::{EngineConfig, RasterImage, StructuralStats};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use svg_export::{export_dxf, export_pdf, export_svg};
+use svg_export::{export_dxf, export_pdf, export_svg, path_data};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 
 const INDEX_HTML: &str = include_str!("../../ui/index.html");
@@ -86,15 +87,6 @@ enum Commands {
 #[derive(Debug, Deserialize)]
 struct VectorizeRequestPayload {
     image_base64: String,
-    #[serde(default = "default_engine_name")]
-    engine: String,
-    #[serde(default)]
-    config: EngineConfig,
-}
-
-#[derive(Debug, Deserialize)]
-struct CompareRequestPayload {
-    image_base64: String,
     #[serde(default)]
     config: EngineConfig,
 }
@@ -102,8 +94,6 @@ struct CompareRequestPayload {
 #[derive(Debug, Deserialize)]
 struct ExportRequestPayload {
     image_base64: String,
-    #[serde(default = "default_engine_name")]
-    engine: String,
     #[serde(default)]
     config: EngineConfig,
     #[serde(default = "default_export_format")]
@@ -114,19 +104,27 @@ fn default_export_format() -> String {
     "svg".to_string()
 }
 
-fn default_engine_name() -> String {
-    "vector_graph_ai".to_string()
+/// One outline for the editor: its path, corners and what was recognised about it.
+#[derive(Debug, Clone, Serialize)]
+struct ContourPayload {
+    id: usize,
+    d: String,
+    fitted: bool,
+    axes: Vec<[f64; 4]>,
+    turn: bool,
+    group: Option<usize>,
+    corners: Vec<ir::ContourCorner>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct VectorizeResponsePayload {
-    engine: String,
     width: u32,
     height: u32,
     svg: String,
     stats: StructuralStats,
     svg_bytes: usize,
     runtime_ms: f64,
+    contours: Vec<ContourPayload>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -259,7 +257,6 @@ struct JobStartPayload {
 #[derive(Debug, Serialize)]
 struct HealthPayload {
     status: &'static str,
-    engines: &'static [&'static str],
 }
 
 #[derive(Debug, Serialize)]
@@ -323,33 +320,82 @@ fn encode_doc_format(doc: &ir::VectorDocument, fmt: &str) -> (&'static str, Vec<
     }
 }
 
-fn run_single_engine(
-    engine_name: &str,
-    raster: &RasterImage,
-    cfg: &EngineConfig,
-) -> Result<VectorizeResponsePayload> {
-    let eng = create_engine(engine_name).ok_or_else(|| {
-        anyhow!(
-            "unknown engine '{engine_name}' (available: {})",
-            available_engines().join(", ")
-        )
-    })?;
+/// Analysed images, newest last. Finding regions and edges takes most of the time; corner,
+/// symmetry and colour edits only draw the stored result again.
+static ANALYSED: Mutex<VecDeque<(u64, bool, Arc<Prepared>)>> = Mutex::new(VecDeque::new());
+const KEEP_ANALYSED: usize = 4;
+
+/// Everything that influences the analysis: the image and the settings not used while drawing.
+fn analysis_key(image_base64: &str, cfg: &EngineConfig) -> u64 {
+    let d = EngineConfig::default();
+    let analysis = EngineConfig {
+        symmetry: d.symmetry,
+        repeats: d.repeats,
+        corner_mode: d.corner_mode,
+        corner_sharpness: d.corner_sharpness,
+        corner_radius: d.corner_radius,
+        edits: d.edits,
+        preserve_primitives: d.preserve_primitives,
+        ..cfg.clone()
+    };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    image_base64.hash(&mut h);
+    format!("{analysis:?}").hash(&mut h);
+    h.finish()
+}
+
+fn draw_image(image_base64: &str, cfg: &EngineConfig, progress: ir::ProgressFn<'_>) -> Result<ir::VectorDocument> {
+    let key = analysis_key(image_base64, cfg);
+    let shapes = cfg.preserve_primitives;
+    let known = ANALYSED
+        .lock()
+        .unwrap()
+        .iter()
+        // Pixel art is drawn during the analysis, so there the shape setting counts too.
+        .find(|e| e.0 == key && (e.1 == shapes || matches!(*e.2, Prepared::Outlines(_))))
+        .map(|e| Arc::clone(&e.2));
+    let prepared = match known {
+        Some(p) => p,
+        None => {
+            let raster = decode_base64_image(image_base64)?;
+            let p = Arc::new(prepare_with_progress(&raster, cfg, progress).map_err(|e| anyhow!("{e}"))?);
+            let mut list = ANALYSED.lock().unwrap();
+            list.push_back((key, shapes, Arc::clone(&p)));
+            while list.len() > KEEP_ANALYSED {
+                list.pop_front();
+            }
+            p
+        }
+    };
+    progress("Drawing corners and curves", 92);
+    Ok(prepared.draw(cfg))
+}
+
+fn vectorize_payload(p: &VectorizeRequestPayload, progress: ir::ProgressFn<'_>) -> Result<VectorizeResponsePayload> {
     let t0 = Instant::now();
-    let doc = eng
-        .vectorize(raster, cfg)
-        .map_err(|e| anyhow!("vectorization failed: {e}"))?;
-    let runtime_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let stats = doc.structural_stats();
+    let doc = draw_image(&p.image_base64, &p.config, progress)?;
     let svg = export_svg(&doc);
-    let svg_bytes = svg.len();
+    let contours = doc
+        .contours
+        .iter()
+        .map(|c| ContourPayload {
+            id: c.id,
+            d: path_data(&c.segments),
+            fitted: c.fitted,
+            axes: c.axes.iter().map(|(a, b)| [a.x, a.y, b.x, b.y]).collect(),
+            turn: c.turn_symmetric,
+            group: c.group,
+            corners: c.corners.clone(),
+        })
+        .collect();
     Ok(VectorizeResponsePayload {
-        engine: eng.name().to_string(),
-        width: raster.width,
-        height: raster.height,
+        width: doc.width.round() as u32,
+        height: doc.height.round() as u32,
+        svg_bytes: svg.len(),
         svg,
-        stats,
-        svg_bytes,
-        runtime_ms,
+        stats: doc.structural_stats(),
+        runtime_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        contours,
     })
 }
 
@@ -401,7 +447,6 @@ fn handle_request(mut req: Request, store: &Arc<Mutex<JobStore>>) {
         (Method::Get, "/api/health") => {
             let payload = HealthPayload {
                 status: "ok",
-                engines: available_engines(),
             };
             json_response(200, &payload)
         }
@@ -414,29 +459,13 @@ fn handle_request(mut req: Request, store: &Arc<Mutex<JobStore>>) {
                     let worker_id = job_id.clone();
                     let store_bg = Arc::clone(store);
                     std::thread::spawn(move || {
-                        let res = decode_base64_image(&p.image_base64).and_then(|raster| {
-                            let t0 = Instant::now();
-                            let cb = |label: &str, pct: u8| {
-                                store_bg.lock().unwrap().update_stage(&worker_id, label, pct);
-                            };
-                            let (eng_name, doc) =
-                                vectorize_engine_with_progress(&p.engine, &raster, &p.config, &cb)
-                                    .map_err(|e| anyhow!("{e}"))?;
-                            store_bg.lock().unwrap().update_stage(&worker_id, "Generating SVG output", 97);
-                            let svg = export_svg(&doc);
-                            let stats = doc.structural_stats();
-                            let svg_bytes = svg.len();
-                            let runtime_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                            Ok(VectorizeResponsePayload {
-                                engine: eng_name.to_string(),
-                                width: raster.width,
-                                height: raster.height,
-                                svg,
-                                stats,
-                                svg_bytes,
-                                runtime_ms,
-                            })
-                        });
+                        let cb = |label: &str, pct: u8| {
+                            store_bg.lock().unwrap().update_stage(&worker_id, label, pct);
+                        };
+                        // A crash on one image must not leave the page waiting forever.
+                        let run = std::panic::AssertUnwindSafe(|| vectorize_payload(&p, &cb));
+                        let res = std::panic::catch_unwind(run)
+                            .unwrap_or_else(|_| Err(anyhow!("internal error while vectorizing this image")));
                         match res {
                             Ok(payload) => store_bg.lock().unwrap().finish_ok(&worker_id, payload),
                             Err(err) => store_bg.lock().unwrap().finish_err(&worker_id, err.to_string()),
@@ -447,48 +476,12 @@ fn handle_request(mut req: Request, store: &Arc<Mutex<JobStore>>) {
                 Err(err) => json_response(400, &ErrorPayload { error: err.to_string() }),
             }
         }
-        (Method::Post, "/api/vectorize") => {
-            match read_body_string(&mut req, 32 * 1024 * 1024)
-                .and_then(|s| serde_json::from_str::<VectorizeRequestPayload>(&s).map_err(Into::into))
-                .and_then(|p| {
-                    let raster = decode_base64_image(&p.image_base64)?;
-                    run_single_engine(&p.engine, &raster, &p.config)
-                }) {
-                Ok(out) => json_response(200, &out),
-                Err(err) => json_response(400, &ErrorPayload { error: err.to_string() }),
-            }
-        }
-        (Method::Post, "/api/compare") => {
-            match read_body_string(&mut req, 32 * 1024 * 1024)
-                .and_then(|s| serde_json::from_str::<CompareRequestPayload>(&s).map_err(Into::into))
-                .and_then(|p| {
-                    let raster = decode_base64_image(&p.image_base64)?;
-                    let mut results = Vec::new();
-                    for name in available_engines() {
-                        results.push(run_single_engine(name, &raster, &p.config)?);
-                    }
-                    Ok(results)
-                }) {
-                Ok(out) => json_response(200, &out),
-                Err(err) => json_response(400, &ErrorPayload { error: err.to_string() }),
-            }
-        }
         (Method::Post, "/api/export") => {
             match read_body_string(&mut req, 32 * 1024 * 1024)
                 .and_then(|s| serde_json::from_str::<ExportRequestPayload>(&s).map_err(Into::into))
                 .and_then(|p| {
                     let fmt = resolve_export_format(&p.format, None)?;
-                    let raster = decode_base64_image(&p.image_base64)?;
-                    let eng = create_engine(&p.engine).ok_or_else(|| {
-                        anyhow!(
-                            "unknown engine '{}' (available: {})",
-                            p.engine,
-                            available_engines().join(", ")
-                        )
-                    })?;
-                    let doc = eng
-                        .vectorize(&raster, &p.config)
-                        .map_err(|e| anyhow!("vectorization failed: {e}"))?;
+                    let doc = draw_image(&p.image_base64, &p.config, &|_, _| {})?;
                     Ok(encode_doc_format(&doc, fmt))
                 }) {
                 Ok((ct, bytes)) => {
@@ -528,7 +521,36 @@ fn serve_ui(host: &str, port: u16, no_open: bool) -> Result<()> {
     Ok(())
 }
 
+/// Windows moves programs without a visible window to its slow efficiency cores. Vectorizing is
+/// work the user is waiting for, so ask for normal speed.
+#[cfg(windows)]
+fn request_full_speed() {
+    #[repr(C)]
+    struct PowerThrottling {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessInformation(process: isize, class: i32, info: *const PowerThrottling, size: u32) -> i32;
+    }
+    const PROCESS_POWER_THROTTLING: i32 = 4;
+    const EXECUTION_SPEED: u32 = 1;
+    let info = PowerThrottling { version: 1, control_mask: EXECUTION_SPEED, state_mask: 0 };
+    // SAFETY: plain system call on the own process with a correctly sized structure. Failure
+    // (older Windows) only means the default speed.
+    unsafe {
+        SetProcessInformation(GetCurrentProcess(), PROCESS_POWER_THROTTLING, &info, std::mem::size_of_val(&info) as u32);
+    }
+}
+
+#[cfg(not(windows))]
+fn request_full_speed() {}
+
 fn main() -> Result<()> {
+    request_full_speed();
     let cli = Cli::parse();
     match cli.command {
         Some(Commands::Vectorize {
@@ -558,8 +580,8 @@ fn main() -> Result<()> {
                 tolerance,
                 filter_speckle: speckle,
                 cutout,
-                strip_background: false,
                 ai_preprocess: ai,
+                ..EngineConfig::default()
             };
             let eng = create_engine(&engine).ok_or_else(|| {
                 anyhow!(
@@ -661,9 +683,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_and_engine_wiring_smoke() {
-        let raster = RasterImage::new_rgba(16, 16, vec![200u8; 16 * 16 * 4]).unwrap();
-        let res = run_single_engine("vector_graph", &raster, &EngineConfig::default()).unwrap();
-        assert!(res.svg.starts_with("<svg"));
+    fn image_is_analysed_once_and_redrawn_with_edits() {
+        // Red square on white.
+        let mut px = vec![255u8; 64 * 64 * 4];
+        for y in 16..48 {
+            for x in 16..48 {
+                px[(y * 64 + x) * 4 + 1] = 30;
+                px[(y * 64 + x) * 4 + 2] = 30;
+            }
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_raw(64, 64, px).unwrap().write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let mut p = VectorizeRequestPayload { image_base64: BASE64.encode(png.into_inner()), config: EngineConfig::default() };
+        let first = vectorize_payload(&p, &|_, _| {}).unwrap();
+        assert!(first.svg.starts_with("<svg"));
+        let id = first.svg.split("id=\"").skip(1).map(|s| s.split('"').next().unwrap()).find(|s| s.starts_with("vg_")).unwrap().to_string();
+        p.config.edits.push(ir::Edit::Region { id, color: Some("#00ff00".into()) });
+        let stages = Mutex::new(Vec::new());
+        let second = vectorize_payload(&p, &|s, _| stages.lock().unwrap().push(s.to_string())).unwrap();
+        assert!(second.svg.contains("#00ff00"));
+        assert_eq!(stages.into_inner().unwrap(), ["Drawing corners and curves"]);
     }
 }

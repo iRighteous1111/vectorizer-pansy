@@ -135,5 +135,111 @@ pub fn denoise_for_vectorization(img: &RasterImage) -> Option<RasterImage> {
         return None;
     }
     let sigma_r = (sigma * 6.0).clamp(10.0, 30.0);
+    // Detailed drawings with print/film grain (posters, scans): the grain is texture, not
+    // content, and turns every surface into mottled specks. Flatten it harder.
+    if crate::style::get() == crate::style::Style::Anime && crate::style::monotone() && sigma >= 2.0 {
+        return Some(bilateral(img, (sigma * 9.0).clamp(24.0, 45.0), 4));
+    }
     Some(bilateral(img, sigma_r, 2))
+}
+
+/// 2x Catmull-Rom upsampling (RGBA). Vectorizing at twice the resolution gives fine print,
+/// hairlines and small glyph counters enough pixels to survive clustering and cleanup.
+pub fn upscale2x(img: &RasterImage) -> RasterImage {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let (w2, h2) = (w * 2, h * 2);
+    let cr = |t: f32| -> [f32; 4] {
+        let t2 = t * t;
+        let t3 = t2 * t;
+        [
+            -0.5 * t3 + t2 - 0.5 * t,
+            1.5 * t3 - 2.5 * t2 + 1.0,
+            -1.5 * t3 + 2.0 * t2 + 0.5 * t,
+            0.5 * t3 - 0.5 * t2,
+        ]
+    };
+    // Horizontal pass into f32 buffer.
+    let mut tmp = vec![0f32; w2 * h * 4];
+    for y in 0..h {
+        for x2 in 0..w2 {
+            let sx = (x2 as f32 + 0.5) / 2.0 - 0.5;
+            let x0 = sx.floor();
+            let wts = cr(sx - x0);
+            for c in 0..4 {
+                let mut acc = 0f32;
+                for k in 0..4 {
+                    let xi = (x0 as isize + k as isize - 1).clamp(0, w as isize - 1) as usize;
+                    acc += wts[k] * img.rgba[(y * w + xi) * 4 + c] as f32;
+                }
+                tmp[(y * w2 + x2) * 4 + c] = acc;
+            }
+        }
+    }
+    let mut out = vec![0u8; w2 * h2 * 4];
+    for y2 in 0..h2 {
+        let sy = (y2 as f32 + 0.5) / 2.0 - 0.5;
+        let y0 = sy.floor();
+        let wts = cr(sy - y0);
+        for x2 in 0..w2 {
+            for c in 0..4 {
+                let mut acc = 0f32;
+                for k in 0..4 {
+                    let yi = (y0 as isize + k as isize - 1).clamp(0, h as isize - 1) as usize;
+                    acc += wts[k] * tmp[(yi * w2 + x2) * 4 + c];
+                }
+                out[(y2 * w2 + x2) * 4 + c] = acc.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    RasterImage {
+        width: w2 as u32,
+        height: h2 as u32,
+        rgba: out,
+    }
+}
+
+/// Unsharp mask (Gaussian sigma ~1.2 at 2x scale). Upsampling softens edges; restoring their
+/// contrast separates tightly packed shapes (teeth, hair strands, glyph strokes) so the
+/// segmentation finds the gaps between them instead of merging them into one tone.
+pub fn unsharp(img: &RasterImage, amount: f32) -> RasterImage {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let k = [0.0702f32, 0.1311, 0.1907, 0.2160, 0.1907, 0.1311, 0.0702];
+    let mut tmp = vec![0f32; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..3 {
+                let mut acc = 0.0;
+                for (j, &kv) in k.iter().enumerate() {
+                    let xx = (x as isize + j as isize - 3).clamp(0, w as isize - 1) as usize;
+                    acc += kv * img.rgba[(y * w + xx) * 4 + c] as f32;
+                }
+                tmp[(y * w + x) * 3 + c] = acc;
+            }
+        }
+    }
+    let mut out = img.rgba.clone();
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            if img.rgba[i + 3] < 24 {
+                continue;
+            }
+            for c in 0..3 {
+                let mut blur = 0.0;
+                for (j, &kv) in k.iter().enumerate() {
+                    let yy = (y as isize + j as isize - 3).clamp(0, h as isize - 1) as usize;
+                    blur += kv * tmp[(yy * w + x) * 3 + c];
+                }
+                let v = img.rgba[i + c] as f32;
+                out[i + c] = (v + amount * (v - blur)).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    RasterImage {
+        width: img.width,
+        height: img.height,
+        rgba: out,
+    }
 }
