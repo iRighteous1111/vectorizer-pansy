@@ -550,7 +550,7 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, Lab
     let slide = slides as f64 / seeds.max(1) as f64;
 
     let raw_px: Vec<C3> = source.rgba.chunks_exact(4).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
-    let (blur, colour_blur) = measure_blur(&raw_px, &seed, &col, w, h);
+    let (blur, colour_blur) = measure_blur(&raw_px, &seed, &col, w, h, compressed);
     let chroma = if colour_blur > blur + 0.2 { 0.4 } else { 1.0 };
     if debug {
         eprintln!("blur={blur:.2} colour blur={colour_blur:.2}");
@@ -1275,7 +1275,7 @@ fn region_contacts(seed: &[u16], w: usize, h: usize) -> Vec<u64> {
 /// Edge softness: the standard deviation of the blur, in pixels, from how the ink shares fall
 /// off across straight edges between calm areas. Returned for brightness and for colour, which
 /// JPEG stores at half resolution.
-fn measure_blur(px: &[C3], seed: &[u16], col: &[C3], w: usize, h: usize) -> (f64, f64) {
+fn measure_blur(px: &[C3], seed: &[u16], col: &[C3], w: usize, h: usize, compressed: bool) -> (f64, f64) {
     let split = |c: C3| {
         let y = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
         (y, [c[2] - y, c[0] - y, 0.0])
@@ -1328,7 +1328,8 @@ fn measure_blur(px: &[C3], seed: &[u16], col: &[C3], w: usize, h: usize) -> (f64
     let y = mid(&mut luma);
     let c = mid(&mut chroma);
     let blur = y.or(c).unwrap_or(0.45).clamp(0.29, 1.6);
-    (blur, c.unwrap_or(blur))
+    // Without a straight colour edge to measure, expect what JPEG usually does.
+    (blur, c.unwrap_or(if compressed { blur + 0.8 } else { blur }))
 }
 
 /// The true ink of a thin stroke. Blur dilutes it, but also widens the cross-section by a
