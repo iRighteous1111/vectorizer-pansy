@@ -322,7 +322,7 @@ fn encode_doc_format(doc: &ir::VectorDocument, fmt: &str) -> (&'static str, Vec<
 
 /// Analysed images, newest last. Finding regions and edges takes most of the time; corner,
 /// symmetry and colour edits only draw the stored result again.
-static ANALYSED: Mutex<VecDeque<(u64, Arc<Prepared>)>> = Mutex::new(VecDeque::new());
+static ANALYSED: Mutex<VecDeque<(u64, bool, Arc<Prepared>)>> = Mutex::new(VecDeque::new());
 const KEEP_ANALYSED: usize = 4;
 
 /// Everything that influences the analysis: the image and the settings not used while drawing.
@@ -335,6 +335,7 @@ fn analysis_key(image_base64: &str, cfg: &EngineConfig) -> u64 {
         corner_sharpness: d.corner_sharpness,
         corner_radius: d.corner_radius,
         edits: d.edits,
+        preserve_primitives: d.preserve_primitives,
         ..cfg.clone()
     };
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -345,14 +346,21 @@ fn analysis_key(image_base64: &str, cfg: &EngineConfig) -> u64 {
 
 fn draw_image(image_base64: &str, cfg: &EngineConfig, progress: ir::ProgressFn<'_>) -> Result<ir::VectorDocument> {
     let key = analysis_key(image_base64, cfg);
-    let known = ANALYSED.lock().unwrap().iter().find(|e| e.0 == key).map(|e| Arc::clone(&e.1));
+    let shapes = cfg.preserve_primitives;
+    let known = ANALYSED
+        .lock()
+        .unwrap()
+        .iter()
+        // Pixel art is drawn during the analysis, so there the shape setting counts too.
+        .find(|e| e.0 == key && (e.1 == shapes || matches!(*e.2, Prepared::Outlines(_))))
+        .map(|e| Arc::clone(&e.2));
     let prepared = match known {
         Some(p) => p,
         None => {
             let raster = decode_base64_image(image_base64)?;
             let p = Arc::new(prepare_with_progress(&raster, cfg, progress).map_err(|e| anyhow!("{e}"))?);
             let mut list = ANALYSED.lock().unwrap();
-            list.push_back((key, Arc::clone(&p)));
+            list.push_back((key, shapes, Arc::clone(&p)));
             while list.len() > KEEP_ANALYSED {
                 list.pop_front();
             }
