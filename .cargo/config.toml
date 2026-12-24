@@ -1,0 +1,5 @@
+# Always link with the MinGW linker and libraries that ship with the Rust toolchain.
+# Without this, any other GCC on PATH (e.g. w64devkit) is picked up instead, and the build
+# fails with "cannot find -lgcc_eh". Has no effect on MSVC toolchains.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-self-contained=yes"]
