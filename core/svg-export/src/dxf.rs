@@ -47,6 +47,12 @@ fn sample_cubic(p0: Point, c1: Point, c2: Point, p3: Point, out: &mut Vec<Point>
     }
 }
 
+/// Seam underlays (`vg_N_seam`) are strokes that hide anti-aliasing gaps between neighbours on
+/// screen. They repeat an outline that is already there, so a cutter would follow it twice.
+fn is_seam_underlay(shape: &Shape) -> bool {
+    shape.fill.is_none() && shape.id.as_deref().is_some_and(|id| id.ends_with("_seam"))
+}
+
 /// Export a `VectorDocument` as CAD-compatible ASCII R12 DXF with Y-up coordinates.
 pub fn export_dxf(doc: &VectorDocument) -> String {
     let h = doc.height;
@@ -54,7 +60,7 @@ pub fn export_dxf(doc: &VectorDocument) -> String {
         "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n",
     );
 
-    for shape in &doc.shapes {
+    for shape in doc.shapes.iter().filter(|s| !is_seam_underlay(s)) {
         let color24 = true_color_i32(shape_color(shape));
         match &shape.primitive {
             Primitive::Circle { cx, cy, r } => {
