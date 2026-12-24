@@ -1803,3 +1803,148 @@ fn trace_line_skeletons(
     }
     (out_mask, runs)
 }
+
+/// Checks thin regions and strokes against the picture. Cleanup and line tracing can leave a sliver
+/// in a colour the source does not show there: the bright rim that sharpening or JPEG draws along
+/// a dark line, or a faint grey line continued in black. Such slivers get the colour that is there.
+pub fn verify_slivers(img: &RasterImage, lm: &mut LabelMap, palette: &Palette) {
+    let (w, h) = (lm.width, lm.height);
+    let scale = crate::style::raw_scale() as f32;
+    let col: Vec<[f32; 3]> = palette.colors.iter().map(|c| [c.r as f32, c.g as f32, c.b as f32]).collect();
+    let src = |i: usize| [img.rgba[i * 4] as f32, img.rgba[i * 4 + 1] as f32, img.rgba[i * 4 + 2] as f32];
+    let gap = |a: [f32; 3], b: [f32; 3]| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt();
+    let luma = |c: [f32; 3]| 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+    let nearest = |m: [f32; 3]| (0..col.len()).min_by(|&a, &b| gap(m, col[a]).total_cmp(&gap(m, col[b]))).unwrap_or(0);
+
+    // Two passes: a sliver may only touch its true neighbour once another sliver is gone.
+    for _ in 0..2 {
+        let mut seen = vec![false; w * h];
+        let mut changes: Vec<(Vec<usize>, u16)> = Vec::new();
+        for start in 0..w * h {
+            let own = lm.labels[start];
+            if seen[start] || own == TRANSPARENT_LABEL {
+                continue;
+            }
+            seen[start] = true;
+            let mut comp = vec![start];
+            let mut border: std::collections::BTreeMap<u16, usize> = Default::default();
+            let mut inner = 0usize;
+            let mut q = 0;
+            while q < comp.len() {
+                let (x, y) = (comp[q] % w, comp[q] / w);
+                q += 1;
+                let mut all = true;
+                for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                        continue;
+                    }
+                    let i = ny as usize * w + nx as usize;
+                    let l = lm.labels[i];
+                    if l == own {
+                        if !seen[i] {
+                            seen[i] = true;
+                            comp.push(i);
+                        }
+                    } else {
+                        all = false;
+                        if l != TRANSPARENT_LABEL {
+                            *border.entry(l).or_default() += 1;
+                        }
+                    }
+                }
+                inner += all as usize;
+            }
+            let edge: usize = border.values().sum();
+            // Average width of about two source pixels at most.
+            let width = 2.0 * comp.len() as f32 / edge.max(1) as f32;
+            if edge == 0 || width > 2.4 * scale || inner as f32 > 0.45 * comp.len() as f32 {
+                continue;
+            }
+            // The strongest third shows the ink best; the rest is blurred into the surroundings.
+            let ink = col[own as usize];
+            let mut px: Vec<[f32; 3]> = comp.iter().map(|&i| src(i)).collect();
+            px.sort_by(|a, b| gap(*a, ink).total_cmp(&gap(*b, ink)));
+            px.truncate((px.len() / 3).max(1));
+            let m = [0, 1, 2].map(|k| px.iter().map(|p| p[k]).sum::<f32>() / px.len() as f32);
+            let off = gap(m, ink);
+            if off < 18.0 {
+                continue;
+            }
+            // Share of the ink over each neighbour in the strongest pixels.
+            let share = |n: u16| {
+                let f = col[n as usize];
+                let d: f32 = (0..3).map(|k| (ink[k] - f[k]).powi(2)).sum();
+                (0..3).map(|k| (m[k] - f[k]) * (ink[k] - f[k])).sum::<f32>() / d.max(1.0)
+            };
+            let darkest = border.keys().map(|&n| luma(col[n as usize])).fold(f32::MAX, f32::min);
+            let real: Vec<(u16, usize)> = border.iter().map(|(&n, &c)| (n, c)).filter(|x| x.1 * 8 >= edge).collect();
+            let Some(&(fill, _)) = real.iter().min_by(|a, b| gap(m, col[a.0 as usize]).total_cmp(&gap(m, col[b.0 as usize]))) else {
+                continue;
+            };
+            let f = col[fill as usize];
+            // Overshoot: brighter than the fill, right beside something much darker.
+            let halo = luma(ink) > luma(f) && darkest < luma(f) - 60.0;
+            let best = nearest(m);
+            let limit = if halo {
+                0.62
+            } else if gap(m, col[best]) < 0.35 * off {
+                0.34
+            } else {
+                0.24
+            };
+            if share(fill) >= limit {
+                continue;
+            }
+            let to = if halo || gap(m, f) < 1.3 * gap(m, col[best]) + 4.0 { fill } else { best as u16 };
+            if to != own && gap(m, col[to as usize]) < 0.8 * off {
+                changes.push((comp, to));
+            }
+        }
+        if changes.is_empty() {
+            break;
+        }
+        for (comp, to) in changes {
+            for i in comp {
+                lm.labels[i] = to;
+            }
+        }
+    }
+
+    // Strokes: the ink that, blurred into the surroundings, gives the pixels along the centre line.
+    let median = |mut px: Vec<[f32; 3]>| {
+        let mid = px.len() / 2;
+        [0, 1, 2].map(|k| {
+            px.sort_by(|a, b| a[k].total_cmp(&b[k]));
+            px[mid][k]
+        })
+    };
+    let at = |x: f64, y: f64| src((y.max(0.0) as usize).min(h - 1) * w + (x.max(0.0) as usize).min(w - 1));
+    for run in &mut lm.line_runs {
+        if run.points.len() < 3 {
+            continue;
+        }
+        let m = median(run.points.iter().map(|p| at(p.x, p.y)).collect());
+        let away = run.width + 2.0 * scale as f64;
+        let beside = run
+            .points
+            .windows(3)
+            .flat_map(|p| {
+                let (dx, dy) = (p[2].x - p[0].x, p[2].y - p[0].y);
+                let l = dx.hypot(dy).max(1e-6);
+                [1.0, -1.0].map(|s| at(p[1].x - s * dy / l * away, p[1].y + s * dx / l * away))
+            })
+            .collect();
+        let f = median(beside);
+        let misfit = |c: [f32; 3]| {
+            let d: f32 = (0..3).map(|k| (c[k] - f[k]).powi(2)).sum();
+            let t = ((0..3).map(|k| (m[k] - f[k]) * (c[k] - f[k])).sum::<f32>() / d.max(1.0)).clamp(0.0, 1.0);
+            gap(m, [0, 1, 2].map(|k| f[k] + t * (c[k] - f[k]))) + 14.0 * (0.8 - t).max(0.0)
+        };
+        let now = misfit(col[run.label as usize]);
+        let (best, e) = (0..col.len()).map(|k| (k, misfit(col[k]))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+        if e + 3.0 < 0.7 * now {
+            run.label = best as u16;
+        }
+    }
+}

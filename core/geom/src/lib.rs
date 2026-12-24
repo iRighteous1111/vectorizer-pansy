@@ -325,6 +325,7 @@ fn solve_contours(
         sharpness: config.corner_sharpness.clamp(0.0, 1.0) as f64,
         radius: config.corner_radius.clamp(0.0, 6.0) as f64,
         overrides: Vec::new(),
+        tol: 0.0,
     };
     let reduce = o.reduce;
     // Corner edits of one outline. Edits without a contour id go to whatever lies there.
@@ -552,6 +553,7 @@ impl VectorGraphEngine {
             segment::smooth_tone_boundaries(&mut label_map, &palette, iters);
         }
         if !is_pixel_mode && !palette.exact {
+            segment::verify_slivers(image, &mut label_map, &palette);
             segment::refine_stroke_colours(image, &label_map, &mut palette);
         }
         report("Building shared-edge Vector Graph", 78);

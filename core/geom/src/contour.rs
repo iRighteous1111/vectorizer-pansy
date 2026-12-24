@@ -38,6 +38,8 @@ pub struct FitOptions {
     pub radius: f64,
     /// Manual corner choices: position (contour units) and whether it must be sharp.
     pub overrides: Vec<(Point, bool)>,
+    /// Distance from the samples that is not visible on this outline; set by the fitter.
+    pub tol: f64,
 }
 
 impl FitOptions {
@@ -89,6 +91,8 @@ struct Joint {
     tb: Point,
     /// Fillet radius to insert (0 = none).
     fillet: f64,
+    /// Change of direction between the two pieces before they were smoothed into each other.
+    bend: f64,
 }
 
 fn sub(a: Point, b: Point) -> Point {
@@ -594,7 +598,7 @@ fn build_sequence_dirs(s: &[Point], closed: bool, o: &FitOptions, step: f64, dir
         let (a, b) = (el[k], el[(k + 1) % n]);
         // After dropping a bridge the two ends are apart; meet in the middle.
         let node = mul(add(s[a.j], s[b.i]), 0.5);
-        let mut j = Joint { p: node, sharp: false, ta: tangent(a.prim, node), tb: tangent(b.prim, node), fillet: 0.0 };
+        let mut j = Joint { p: node, sharp: false, ta: tangent(a.prim, node), tb: tangent(b.prim, node), fillet: 0.0, bend: 0.0 };
         if n == 1 {
             // One primitive closing on itself (a circle).
             j.p = project(a.prim, node);
@@ -608,6 +612,7 @@ fn build_sequence_dirs(s: &[Point], closed: bool, o: &FitOptions, step: f64, dir
             limit += 0.14;
         }
         let turn = angle_between(j.ta, j.tb);
+        j.bend = turn;
         if turn > limit {
             j.sharp = true;
             if let Some(x) = intersect(a.prim, b.prim, node) {
@@ -681,11 +686,12 @@ fn fit_curve_run(s: &[Point], nodes: &[(usize, Point, Point)], trim: (usize, usi
     let n = nodes.len();
     let sig = o.sigma.max(0.09 * o.unit);
     let w = 0.6 * (step / (0.7 * o.unit)) / (sig * sig);
+    let lim = (4.5 * o.sigma.max(0.09 * o.unit)).max(0.4 * o.unit).min(1.2 * o.tol).max(0.75 * o.tol);
     let mut cost = vec![f64::INFINITY; n];
     let mut from: Vec<Option<(usize, Point, Point)>> = vec![None; n];
     cost[0] = 0.0;
     for a in 0..n - 1 {
-        for b in a + 1..n.min(a + 9) {
+        for b in a + 1..n.min(a + 17) {
             let (i0, p0, t0) = nodes[a];
             let (i1, p1, t1) = nodes[b];
             let lo = i0 + if a == 0 { trim.0 } else { 1 };
@@ -702,7 +708,6 @@ fn fit_curve_run(s: &[Point], nodes: &[(usize, Point, Point)], trim: (usize, usi
                 (add(p0, mul(t0, h)), sub(p1, mul(t1, h)), 0.0, 0.0)
             };
             let mut c = ss * w + 9.0;
-            let lim = (4.5 * sig).max(0.4 * o.unit);
             if mx > lim {
                 c += 200.0 * (mx / lim);
             }
@@ -732,9 +737,20 @@ fn emit(s: &[Point], closed: bool, seq: &Seq, ends: Option<(Joint, Joint)>, o: &
     let after = |k: usize| if k + 1 == n { end } else { seq.joints[k] };
     let elen = |e: &Elem| (e.j - e.i) as f64 * step;
     // Lines that carry the shape stay lines; tiny ones inside a smooth run join the curve.
+    // A stroke that leans against its smooth neighbours is a facet of a curve, unless it is long.
     let is_line = |k: usize| {
+        let (a, b) = (before(k), after(k));
+        let facet = |j: &Joint| !j.sharp && j.bend > 0.05;
+        let need = if facet(&a) && facet(&b) {
+            30.0
+        } else if facet(&a) || facet(&b) {
+            14.0
+        } else {
+            5.0
+        };
+        let smooth = |j: &Joint| !j.sharp;
         matches!(seq.el[k].prim, Prim::Line { .. })
-            && (before(k).sharp || after(k).sharp || elen(&seq.el[k]) > 5.0 * o.unit || n == 1)
+            && (n == 1 || elen(&seq.el[k]) > need * o.px || !(smooth(&a) || smooth(&b)) || (a.sharp || b.sharp) && need < 6.0)
     };
     let mut segs: Vec<FittedSegment> = Vec::new();
     // (segment index whose end is the corner, mark, fillet, turn)
@@ -929,6 +945,32 @@ fn rotate_loop(s: &[Point], at: usize) -> Vec<Point> {
 /// traced outline wins, so large shapes get the fewest nodes and small print keeps its shape.
 const LEVELS: [f64; 5] = [1.0, 0.7, 0.5, 0.36, 0.26];
 
+/// Slow wobble of an outline, a few pixels long, as compression and scaling leave it. It is
+/// invisible to [`contour_noise`]. Judged by the calmer part of the outline, so that corners do
+/// not count; short outlines have no calm part.
+fn waviness(pts: &[Point], closed: bool, px: f64) -> f64 {
+    let s = resample(pts, closed, 0.5 * px);
+    let calm = |gap: usize| {
+        let mut v: Vec<f64> = s
+            .windows(3 * gap + 1)
+            .map(|w| {
+                let (a, b, c, d) = (w[0], w[gap], w[2 * gap], w[3 * gap]);
+                let e = Point::new(d.x - 3.0 * c.x + 3.0 * b.x - a.x, d.y - 3.0 * c.y + 3.0 * b.y - a.y);
+                cross(e, unit_vec(sub(d, a))).abs()
+            })
+            .collect();
+        let k = v.len() * 3 / 10;
+        *v.select_nth_unstable_by(k, f64::total_cmp).1 / (0.3853 * 20f64.sqrt())
+    };
+    if s.len() < 84 {
+        return 0.0;
+    }
+    // The outline's own changes of curvature grow eightfold at twice the distance, wobble does not.
+    let (near, far) = (calm(4), calm(8));
+    let own = (far * far - near * near).max(0.0) / 63.0;
+    (near * near - own).max(0.0).sqrt()
+}
+
 fn by_level(pts: &[Point], closed: bool, o: &FitOptions, f: impl Fn(&FitOptions) -> Option<(ContourFit, Vec<Point>)>) -> Option<ContourFit> {
     let mut v = Vec::new();
     contour_noise(pts, closed, 0.7 * o.px, &mut v);
@@ -937,7 +979,8 @@ fn by_level(pts: &[Point], closed: bool, o: &FitOptions, f: impl Fn(&FitOptions)
         let m = v.len() / 2;
         own = *v.select_nth_unstable_by(m, f64::total_cmp).1;
     }
-    let base = FitOptions { sigma: o.sigma.max(own.min(0.25 * o.px)), ..o.clone() };
+    let wave = waviness(pts, closed, o.px);
+    let base = FitOptions { sigma: o.sigma.max(own.min(0.25 * o.px)).max(wave.min(0.3 * o.px)), ..o.clone() };
     // A third of a pixel is nothing on a large shape but a lot on a hairline: the tolerance
     // follows the stroke width (area over half the outline length).
     let mut lim = 0.2 * o.px + 2.2 * base.sigma + 0.1 * o.blur;
@@ -950,6 +993,7 @@ fn by_level(pts: &[Point], closed: bool, o: &FitOptions, f: impl Fn(&FitOptions)
         }
         lim = lim.min((0.14 * area.abs() / len.max(1e-9)).max(0.09 * o.px));
     }
+    let base = FitOptions { tol: lim, ..base };
     let mut best: Option<(f64, ContourFit)> = None;
     for l in LEVELS {
         let at = FitOptions { unit: l * o.px, ..base.clone() };
@@ -1070,8 +1114,8 @@ fn fit_open_at(pts: &[Point], o: &FitOptions, dirs: Option<(Point, Point)>) -> O
     }
     // A shared end point is fixed; a mirror-axis end may slide along the axis.
     let slide = |k: usize, p: Point| if dirs.is_some() { axis_hit(seq.el[k].prim, p, dirs.unwrap().0) } else { p };
-    let ja = Joint { p: slide(0, a), sharp: true, ta, tb: ta, fillet: 0.0 };
-    let jb = Joint { p: slide(n - 1, b), sharp: true, ta: tb, tb, fillet: 0.0 };
+    let ja = Joint { p: slide(0, a), sharp: true, ta, tb: ta, fillet: 0.0, bend: 0.0 };
+    let jb = Joint { p: slide(n - 1, b), sharp: true, ta: tb, tb, fillet: 0.0, bend: 0.0 };
     let (edge, marks) = emit(&s, false, &seq, Some((ja, jb)), o, step);
     Some((finish(edge, marks, false), s))
 }
