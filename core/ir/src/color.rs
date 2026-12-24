@@ -18,6 +18,15 @@ impl Rgba8 {
         Self { r, g, b, a: 255 }
     }
 
+    pub fn from_hex(s: &str) -> Option<Self> {
+        let s = s.trim().strip_prefix('#')?;
+        if s.len() != 6 {
+            return None;
+        }
+        let v = u32::from_str_radix(s, 16).ok()?;
+        Some(Self::rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
+    }
+
     pub fn to_hex_rgb(self) -> String {
         format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
     }

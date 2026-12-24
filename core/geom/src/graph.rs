@@ -147,6 +147,11 @@ fn cracks_to_isoline_points(
         return pts;
     }
 
+    if let Some(fine) = &lm.fine {
+        let st: Vec<_> = steps.iter().map(|&(u, v)| (coords(u, w1), coords(v, w1))).collect();
+        return crate::flat::precise_points(&st, is_closed, fine);
+    }
+
     let m = steps.len();
     let mut mids = Vec::with_capacity(m);
     let mut crisps = Vec::with_capacity(m);

@@ -10,6 +10,22 @@ pub struct LabelMap {
     pub width: usize,
     pub height: usize,
     pub labels: Vec<u16>,
+    /// Pixels of traced drawing lines; their boundaries never move inward (minimum width),
+    /// so thin strokes cannot pinch to zero and break into dashes.
+    pub line_mask: Vec<bool>,
+    /// Centre lines of traced drawing strokes: (label, ordered points, width in px).
+    pub line_runs: Vec<LineRun>,
+    /// Edge softness of the image (standard deviation in pixels), when measured.
+    pub blur: f64,
+    /// Exact layout behind the labels (flat artwork).
+    pub fine: Option<crate::refine::Fine>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LineRun {
+    pub label: u16,
+    pub points: Vec<Point>,
+    pub width: f64,
 }
 
 impl LabelMap {
@@ -355,16 +371,31 @@ pub fn segment_image(img: &RasterImage, palette: &Palette, cfg: &EngineConfig) -
         }
     }
 
+    let mut line_mask: Vec<bool> = Vec::new();
+    let mut line_runs: Vec<LineRun> = Vec::new();
     if cfg.profile != "pixel" && !palette.exact && palette.colors.len() > 2 {
         unify_ink_lines(&mut labels, &flat_rgb, w, h, palette);
         bridge_line_ridges(&mut labels, &flat_rgb, w, h, palette);
-        merge_minor_regions(&mut labels, &flat_rgb, w, h, palette);
+        let (line_px, runs) = trace_line_skeletons(&mut labels, &flat_rgb, w, h, palette);
+        line_runs = runs;
+        merge_minor_regions(&mut labels, &flat_rgb, w, h, palette, &line_px);
+        line_mask = line_px;
+        // Keep only mask pixels that still carry a line label after cleanup.
+        for i in 0..w * h {
+            if line_mask[i] && labels[i] == TRANSPARENT_LABEL {
+                line_mask[i] = false;
+            }
+        }
     }
 
     LabelMap {
         width: w,
         height: h,
         labels,
+        line_mask,
+        line_runs,
+        blur: 0.5,
+        fine: None,
     }
 }
 
@@ -385,8 +416,9 @@ pub fn refine_stroke_colours(img: &RasterImage, lm: &LabelMap, palette: &mut Pal
     let mut samples: Vec<Vec<(f32, Rgba8)>> = vec![Vec::new(); k];
     let mut interior = vec![0usize; k];
     let mut total = vec![0usize; k];
-    for y in 1..h.saturating_sub(1) {
-        for x in 1..w.saturating_sub(1) {
+    let r = crate::style::scale();
+    for y in r..h.saturating_sub(r) {
+        for x in r..w.saturating_sub(r) {
             let i = y * w + x;
             let l = lm.labels[i];
             if l == TRANSPARENT_LABEL {
@@ -395,9 +427,9 @@ pub fn refine_stroke_colours(img: &RasterImage, lm: &LabelMap, palette: &mut Pal
             total[l as usize] += 1;
             let mut others: [u16; 8] = [u16::MAX; 8];
             let mut no = 0usize;
-            for dy in 0..3 {
-                for dx in 0..3 {
-                    let nl = lm.labels[(y + dy - 1) * w + x + dx - 1];
+            for dy in 0..2 * r + 1 {
+                for dx in 0..2 * r + 1 {
+                    let nl = lm.labels[(y + dy - r) * w + x + dx - r];
                     if nl != l && nl != TRANSPARENT_LABEL && !others[..no].contains(&nl) && no < 8 {
                         others[no] = nl;
                         no += 1;
@@ -459,7 +491,14 @@ pub fn refine_stroke_colours(img: &RasterImage, lm: &LabelMap, palette: &mut Pal
 /// stains and "watercolour" mottling. Small, low-contrast islands are absorbed into their most
 /// similar neighbour; small islands that contrast strongly with everything around them (pupils,
 /// highlights, dots, rivets) are real detail and stay.
-fn merge_minor_regions(labels: &mut [u16], flat_rgb: &[Rgba8], w: usize, h: usize, palette: &Palette) {
+fn merge_minor_regions(
+    labels: &mut [u16],
+    flat_rgb: &[Rgba8],
+    w: usize,
+    h: usize,
+    palette: &Palette,
+    protected: &[bool],
+) {
     let n = w * h;
     let mut comp = vec![u32::MAX; n];
     let mut queue: VecDeque<usize> = VecDeque::new();
@@ -507,34 +546,47 @@ fn merge_minor_regions(labels: &mut [u16], flat_rgb: &[Rgba8], w: usize, h: usiz
             areas.push(area);
             interior.push(inner);
             comp_label.push(lab);
+            let _ = id;
         }
-        // "Deep" pixels: the whole 7x7 window carries the same label. Components with almost no
-        // deep pixels are bands at most ~6px wide (soft glows, gradient transitions).
-        let mut hrun = vec![false; n];
-        for y in 0..h {
-            for x in 0..w {
-                let i = y * w + x;
-                if x < 3 || x + 3 >= w {
-                    continue;
-                }
-                let l = labels[i];
-                hrun[i] = (1..=3).all(|d| labels[i - d] == l && labels[i + d] == l);
-            }
-        }
-        let mut deep_cnt = vec![0u32; areas.len()];
-        for y in 3..h.saturating_sub(3) {
-            for x in 0..w {
-                let i = y * w + x;
-                if !hrun[i] || comp[i] == u32::MAX {
-                    continue;
-                }
-                let l = labels[i];
-                if (1..=3).all(|d| hrun[i - d * w] && hrun[i + d * w] && labels[i - d * w] == l && labels[i + d * w] == l) {
-                    deep_cnt[comp[i] as usize] += 1;
+        // Same-label window counts per component. "Deep" pixels have a whole (6s+1)^2 window of
+        // their own label: components with almost none are bands at most ~6 source px wide
+        // (soft glows, gradient transitions). At 2x the 1px interior test also widens.
+        let window_counts = |r: usize| -> Vec<u32> {
+            let mut hrun = vec![false; n];
+            for y in 0..h {
+                for x in r..w.saturating_sub(r) {
+                    let i = y * w + x;
+                    let l = labels[i];
+                    hrun[i] = (1..=r).all(|d| labels[i - d] == l && labels[i + d] == l);
                 }
             }
+            let mut cnt = vec![0u32; areas.len()];
+            for y in r..h.saturating_sub(r) {
+                for x in 0..w {
+                    let i = y * w + x;
+                    if !hrun[i] || comp[i] == u32::MAX {
+                        continue;
+                    }
+                    let l = labels[i];
+                    if (1..=r).all(|d| hrun[i - d * w] && hrun[i + d * w] && labels[i - d * w] == l && labels[i + d * w] == l) {
+                        cnt[comp[i] as usize] += 1;
+                    }
+                }
+            }
+            cnt
+        };
+        let px_scale = crate::style::scale();
+        let deep_cnt = window_counts(3 * px_scale);
+        if px_scale > 1 {
+            interior = window_counts(px_scale);
         }
         let band = |c: usize| deep_cnt[c] * 12 < areas[c];
+        let mut prot_cnt = vec![0u32; areas.len()];
+        for i in 0..n {
+            if protected[i] && comp[i] != u32::MAX {
+                prot_cnt[comp[i] as usize] += 1;
+            }
+        }
         // Border lengths between components (only for small ones, which are the candidates).
         let small_max = 3000u32;
         let mut borders: std::collections::HashMap<(u32, u32), u32> = std::collections::HashMap::new();
@@ -569,6 +621,11 @@ fn merge_minor_regions(labels: &mut [u16], flat_rgb: &[Rgba8], w: usize, h: usiz
         let mut changed = false;
         for c in 0..areas.len() {
             let area = areas[c];
+            let area_eq = area;
+            // Traced drawing lines are structure, never cleanup material.
+            if prot_cnt[c] * 2 >= area {
+                continue;
+            }
             let thin = interior[c] * 5 < area;
             let is_band = band(c);
             if (area > small_max && !is_band) || nbrs[c].is_empty() {
@@ -637,8 +694,91 @@ fn merge_minor_regions(labels: &mut [u16], flat_rgb: &[Rgba8], w: usize, h: usiz
                 let o = palette.oklab[lab as usize];
                 (o.a * o.a + o.b * o.b).sqrt()
             };
-            let crumb = area < 20 && interior[c] * 6 < area;
-            if thin && area <= 1500 && chroma > 0.06 && !crumb && area <= small_max {
+            let crumb = area_eq < 20 && interior[c] * 6 < area;
+            // Cartoons: thin white keylines (rings around stickers, skull outlines, eye glints)
+            // read as cream/grey where they mix with the colour beside them. Recover the white.
+            if crate::style::get() == crate::style::Style::Cartoon && interior[c] * 4 < area && area_eq <= 4000 {
+                let ot = palette.oklab[lab as usize];
+                let mut best: Option<(u16, f32)> = None;
+                for (pi, op) in palette.oklab.iter().enumerate() {
+                    let pi = pi as u16;
+                    let p_ch = (op.a * op.a + op.b * op.b).sqrt();
+                    if pi == lab || op.l < 0.93 || p_ch > 0.03 || op.l < ot.l + 0.04 {
+                        continue;
+                    }
+                    for &(nb, _) in &nbrs[c] {
+                        let bgl = comp_label[nb as usize];
+                        if bgl == pi || palette.oklab[bgl as usize].l > ot.l {
+                            continue;
+                        }
+                        if let Some(t) = gamma_blend_t_tol(palette.colors[lab as usize], palette.colors[pi as usize], palette.colors[bgl as usize], 24.0) {
+                            if t >= 0.45 && best.map_or(true, |(_, bt)| t > bt) {
+                                best = Some((pi, t));
+                            }
+                        }
+                    }
+                }
+                if let Some((pi, _)) = best {
+                    target[c] = Some(pi);
+                    changed = true;
+                    continue;
+                }
+            }
+            // Small dark glyph/stroke seen at partial coverage (fine print, hatching): grey
+            // that is really a darker ink mixed with the lighter surface around it. Give it
+            // the ink so text stays legible instead of fading to grey crumbs.
+            if area_eq <= 1500 && interior[c] * 3 < area {
+                let mut bl: Vec<(u16, u32)> = Vec::new();
+                for &(nb, len) in &nbrs[c] {
+                    let l = comp_label[nb as usize];
+                    match bl.iter_mut().find(|e| e.0 == l) {
+                        Some(e) => e.1 += len,
+                        None => bl.push((l, len)),
+                    }
+                }
+                bl.sort_by(|a, b| b.1.cmp(&a.1));
+                let bg = bl[0].0;
+                let ot = palette.oklab[lab as usize];
+                let ob = palette.oklab[bg as usize];
+                // Print on a light ground (paper, labels, white panels) only; photographic
+                // grey strokes on mid-tone skin keep their tone.
+                if ob.l > ot.l + 0.1 && ob.l > 0.85 {
+                    let ct = palette.colors[lab as usize];
+                    let cbg = palette.colors[bg as usize];
+                    let mut ink: Option<(u16, f32)> = None;
+                    for (pi, &cp) in palette.colors.iter().enumerate() {
+                        let pi = pi as u16;
+                        if pi == lab || pi == bg || palette.oklab[pi as usize].l > ot.l - 0.1 {
+                            continue;
+                        }
+                        let v = [cbg.r as f32 - cp.r as f32, cbg.g as f32 - cp.g as f32, cbg.b as f32 - cp.b as f32];
+                        let pv = [ct.r as f32 - cp.r as f32, ct.g as f32 - cp.g as f32, ct.b as f32 - cp.b as f32];
+                        let vv = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                        if vv < 1.0 {
+                            continue;
+                        }
+                        let s_ = ((pv[0] * v[0] + pv[1] * v[1] + pv[2] * v[2]) / vv).clamp(0.0, 1.0);
+                        let e = (0..3).map(|k| (pv[k] - s_ * v[k]).powi(2)).sum::<f32>().sqrt();
+                        let cov = 1.0 - s_;
+                        // Same ink family only: grey print on paper, or the same hue darker.
+                        let op = palette.oklab[pi as usize];
+                        let ct_ch = (ot.a * ot.a + ot.b * ot.b).sqrt();
+                        let p_ch = (op.a * op.a + op.b * op.b).sqrt();
+                        // Grey fine print only: a coloured thin line (blush swirl, glow) at the
+                        // same hue is usually that colour on purpose, not a darker ink faded.
+                        let hue_ok = ct_ch < 0.035 && p_ch < 0.06;
+                        if hue_ok && cov >= 0.3 && e <= 22.0 * 1.732 && ink.map_or(true, |(_, be)| e < be) {
+                            ink = Some((pi, e));
+                        }
+                    }
+                    if let Some((pi, _)) = ink {
+                        target[c] = Some(pi);
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            if thin && area_eq <= 1500 && chroma > 0.06 && !crumb && area <= small_max {
                 let mut bl: Vec<(u16, u32)> = Vec::new();
                 for &(nb, len) in &nbrs[c] {
                     let l = comp_label[nb as usize];
@@ -680,14 +820,14 @@ fn merge_minor_regions(labels: &mut [u16], flat_rgb: &[Rgba8], w: usize, h: usiz
                     continue;
                 }
             }
-            if area > 400 {
+            if area_eq > 400 {
                 continue;
             }
-            let mut tol = if area < 12 {
+            let mut tol = if area_eq < 12 {
                 0.16
-            } else if area < 40 {
+            } else if area_eq < 40 {
                 0.11
-            } else if area < 120 {
+            } else if area_eq < 120 {
                 0.08
             } else {
                 0.055
@@ -697,7 +837,7 @@ fn merge_minor_regions(labels: &mut [u16], flat_rgb: &[Rgba8], w: usize, h: usiz
             }
             // Small, coreless crumbs (ringing / grain beside strong edges): only a genuinely
             // bright-on-dark or dark-on-bright dot survives.
-            if area < 20 && interior[c] * 6 < area {
+            if area_eq < 20 && interior[c] * 6 < area {
                 if min_d > 0.6 {
                     continue;
                 }
@@ -707,7 +847,7 @@ fn merge_minor_regions(labels: &mut [u16], flat_rgb: &[Rgba8], w: usize, h: usiz
             }
             // Strong contrast to every neighbour: deliberate detail, keep it (tiny specks need
             // more contrast: grey JPEG ringing beside dark ink is not a highlight).
-            if area >= 3 && min_d > if area < 12 { 0.45 } else { 0.3 } {
+            if area_eq >= 3 && min_d > if area_eq < 12 { 0.45 } else { 0.3 } {
                 continue;
             }
             if d <= tol {
@@ -858,7 +998,9 @@ pub fn crack_isoline_point(
             return (Point::new(x as f64 + 0.5, y as f64), true);
         }
         let is_crisp = f_up >= 0.96 && f_dn <= 0.04;
-        let offset = (f_up + f_dn - 1.0).clamp(-0.48, 0.48);
+        let mut offset = (f_up + f_dn - 1.0).clamp(-0.48, 0.48);
+        // Positive offset moves the boundary down (grows the upper pixel's region).
+        offset = min_width_clamp(lm, x, y - 1, x, y, offset);
         (Point::new(x as f64 + 0.5, y as f64 + offset), is_crisp)
     } else {
         // Vertical crack on x = vx0, spanning [y, y+1]
@@ -878,8 +1020,24 @@ pub fn crack_isoline_point(
             return (Point::new(x as f64, y as f64 + 0.5), true);
         }
         let is_crisp = f_lt >= 0.96 && f_rt <= 0.04;
-        let offset = (f_lt + f_rt - 1.0).clamp(-0.48, 0.48);
+        let mut offset = (f_lt + f_rt - 1.0).clamp(-0.48, 0.48);
+        offset = min_width_clamp(lm, x - 1, y, x, y, offset);
         (Point::new(x as f64 + offset, y as f64 + 0.5), is_crisp)
+    }
+}
+
+/// Offset convention: positive grows the first pixel's region into the second. A traced line
+/// pixel may grow but never shrink.
+fn min_width_clamp(lm: &LabelMap, x1: usize, y1: usize, x2: usize, y2: usize, offset: f64) -> f64 {
+    if lm.line_mask.is_empty() {
+        return offset;
+    }
+    let a = lm.line_mask[y1 * lm.width + x1];
+    let b = lm.line_mask[y2 * lm.width + x2];
+    match (a, b) {
+        (true, false) => offset.max(0.0),
+        (false, true) => offset.min(0.0),
+        _ => offset,
     }
 }
 
@@ -1009,8 +1167,9 @@ fn unify_ink_lines(labels: &mut [u16], flat_rgb: &[Rgba8], w: usize, h: usize, p
         let x = i % w;
         let y = i / w;
         let l = labels[i];
-        for ny in y.saturating_sub(2)..(y + 3).min(h) {
-            for nx in x.saturating_sub(2)..(x + 3).min(w) {
+        let r = 2 * crate::style::scale();
+        for ny in y.saturating_sub(r)..(y + r + 1).min(h) {
+            for nx in x.saturating_sub(r)..(x + r + 1).min(w) {
                 if labels[ny * w + nx] != l {
                     return true;
                 }
@@ -1117,12 +1276,17 @@ fn bridge_line_ridges(labels: &mut [u16], flat_rgb: &[Rgba8], w: usize, h: usize
         .collect();
     // Separable [1 4 6 4 1]/16 blur (sigma ~1).
     let k = [1.0f32, 4.0, 6.0, 4.0, 1.0];
+    // Kernel taps and derivative steps follow the internal resolution (2x run: same
+    // source-pixel scale).
+    let sc = crate::style::scale() as isize;
+    let su = sc as usize;
+    let scf = sc as f32;
     let mut tmp = vec![0f32; n];
     for y in 0..h {
         for x in 0..w {
             let mut acc = 0.0;
             for (j, &kv) in k.iter().enumerate() {
-                let xx = (x as isize + j as isize - 2).clamp(0, w as isize - 1) as usize;
+                let xx = (x as isize + (j as isize - 2) * sc).clamp(0, w as isize - 1) as usize;
                 acc += kv * lum[y * w + xx];
             }
             tmp[y * w + x] = acc / 16.0;
@@ -1132,7 +1296,7 @@ fn bridge_line_ridges(labels: &mut [u16], flat_rgb: &[Rgba8], w: usize, h: usize
         for x in 0..w {
             let mut acc = 0.0;
             for (j, &kv) in k.iter().enumerate() {
-                let yy = (y as isize + j as isize - 2).clamp(0, h as isize - 1) as usize;
+                let yy = (y as isize + (j as isize - 2) * sc).clamp(0, h as isize - 1) as usize;
                 acc += kv * tmp[yy * w + x];
             }
             lum[y * w + x] = acc / 16.0;
@@ -1147,9 +1311,10 @@ fn bridge_line_ridges(labels: &mut [u16], flat_rgb: &[Rgba8], w: usize, h: usize
             if cur == TRANSPARENT_LABEL {
                 continue;
             }
-            let ixx = lum[i - 1] - 2.0 * lum[i] + lum[i + 1];
-            let iyy = lum[i - w] - 2.0 * lum[i] + lum[i + w];
-            let ixy = 0.25 * (lum[i + w + 1] - lum[i + w - 1] - lum[i - w + 1] + lum[i - w - 1]);
+            let ixx = lum[i - su] - 2.0 * lum[i] + lum[i + su];
+            let iyy = lum[i - su * w] - 2.0 * lum[i] + lum[i + su * w];
+            let ixy = 0.25
+                * (lum[i + su * w + su] - lum[i + su * w - su] - lum[i - su * w + su] + lum[i - su * w - su]);
             let tr = 0.5 * (ixx + iyy);
             let disc = (0.25 * (ixx - iyy) * (ixx - iyy) + ixy * ixy).sqrt();
             let lmax = tr + disc;
@@ -1177,7 +1342,7 @@ fn bridge_line_ridges(labels: &mut [u16], flat_rgb: &[Rgba8], w: usize, h: usize
             };
             let mut ahead: Option<u16> = None;
             let mut behind: Option<u16> = None;
-            for t in [1.5f32, 2.5, 3.0] {
+            for t in [1.5f32 * scf, 2.5 * scf, 3.0 * scf] {
                 let a = sample(t);
                 let b = sample(-t);
                 if a != TRANSPARENT_LABEL && lab_l(a) + 0.04 < lab_l(cur) {
@@ -1205,4 +1370,436 @@ fn bridge_line_ridges(labels: &mut [u16], flat_rgb: &[Rgba8], w: usize, h: usize
             }
         }
     }
+}
+
+/// Line tracing. Finds the centre lines of drawn strokes (luminance valleys, via the Hessian
+/// of a lightly blurred image, thinned by non-maximum suppression across the stroke), links
+/// them into chains, and repaints each chain with a single line colour: the dominant label
+/// on the chain that is darker than the surfaces on both sides. Chains are made 4-connected
+/// so diagonal runs do not split into dashes. Returns the mask of traced pixels so later
+/// cleanup leaves them alone.
+fn trace_line_skeletons(
+    labels: &mut [u16],
+    flat_rgb: &[Rgba8],
+    w: usize,
+    h: usize,
+    palette: &Palette,
+) -> (Vec<bool>, Vec<LineRun>) {
+    let n = w * h;
+    let mut out_mask = vec![false; n];
+    if w < 9 || h < 9 {
+        return (out_mask, Vec::new());
+    }
+    let mut lum: Vec<f32> = flat_rgb
+        .iter()
+        .map(|c| 0.2126 * c.r as f32 + 0.7152 * c.g as f32 + 0.0722 * c.b as f32)
+        .collect();
+    let raw_lum = lum.clone();
+    let k = [1.0f32, 4.0, 6.0, 4.0, 1.0];
+    // Kernel taps and derivative steps follow the internal resolution (2x run: same
+    // source-pixel scale).
+    let sc = crate::style::scale() as isize;
+    let su = sc as usize;
+    let scf = sc as f32;
+    let mut tmp = vec![0f32; n];
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = 0.0;
+            for (j, &kv) in k.iter().enumerate() {
+                let xx = (x as isize + (j as isize - 2) * sc).clamp(0, w as isize - 1) as usize;
+                acc += kv * lum[y * w + xx];
+            }
+            tmp[y * w + x] = acc / 16.0;
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = 0.0;
+            for (j, &kv) in k.iter().enumerate() {
+                let yy = (y as isize + (j as isize - 2) * sc).clamp(0, h as isize - 1) as usize;
+                acc += kv * tmp[yy * w + x];
+            }
+            lum[y * w + x] = acc / 16.0;
+        }
+    }
+    // Valley strength and across-direction.
+    let mut strength = vec![0f32; n];
+    let mut nrm = vec![(0f32, 0f32); n];
+    for y in su..h - su {
+        for x in su..w - su {
+            let i = y * w + x;
+            if labels[i] == TRANSPARENT_LABEL {
+                continue;
+            }
+            let ixx = lum[i - su] - 2.0 * lum[i] + lum[i + su];
+            let iyy = lum[i - su * w] - 2.0 * lum[i] + lum[i + su * w];
+            let ixy = 0.25
+                * (lum[i + su * w + su] - lum[i + su * w - su] - lum[i - su * w + su] + lum[i - su * w - su]);
+            let tr = 0.5 * (ixx + iyy);
+            let disc = (0.25 * (ixx - iyy) * (ixx - iyy) + ixy * ixy).sqrt();
+            let lmax = tr + disc;
+            let lmin = tr - disc;
+            if lmax < 5.0 || lmin.abs() > 0.6 * lmax {
+                continue;
+            }
+            // Eigenvector of lmax = across the stroke.
+            let (mut nx, mut ny) = if ixy.abs() > 1e-4 {
+                (lmax - iyy, ixy)
+            } else if ixx > iyy {
+                (1.0, 0.0)
+            } else {
+                (0.0, 1.0)
+            };
+            let l = (nx * nx + ny * ny).sqrt().max(1e-6);
+            nx /= l;
+            ny /= l;
+            strength[i] = lmax;
+            nrm[i] = (nx, ny);
+        }
+    }
+    // Non-maximum suppression across the stroke + side-contrast check.
+    let at = |v: &Vec<f32>, x: f32, y: f32| -> f32 {
+        let xi = (x.round() as isize).clamp(0, w as isize - 1) as usize;
+        let yi = (y.round() as isize).clamp(0, h as isize - 1) as usize;
+        v[yi * w + xi]
+    };
+    let mut skel = vec![false; n];
+    for y in 2..h - 2 {
+        for x in 2..w - 2 {
+            let i = y * w + x;
+            let s0 = strength[i];
+            if s0 <= 0.0 {
+                continue;
+            }
+            let (nx, ny) = nrm[i];
+            let (xf, yf) = (x as f32, y as f32);
+            if at(&strength, xf + nx, yf + ny) > s0 || at(&strength, xf - nx, yf - ny) > s0 {
+                continue;
+            }
+            let side_a = at(&raw_lum, xf + 2.5 * scf * nx, yf + 2.5 * scf * ny);
+            let side_b = at(&raw_lum, xf - 2.5 * scf * nx, yf - 2.5 * scf * ny);
+            let side_min = if crate::style::get() == crate::style::Style::Cartoon { 10.0 } else { 18.0 };
+            if side_a.min(side_b) - raw_lum[i] < side_min {
+                continue;
+            }
+            skel[i] = true;
+        }
+    }
+    // Per skeleton pixel: its own label if that label is darker than both sides.
+    let lab_l = |l: u16| palette.oklab[l as usize].l;
+    let mut qlab = vec![u16::MAX; n];
+    for p in 0..n {
+        if !skel[p] {
+            continue;
+        }
+        let l = labels[p];
+        if l == TRANSPARENT_LABEL {
+            continue;
+        }
+        let (nx, ny) = nrm[p];
+        let (xf, yf) = ((p % w) as f32, (p / w) as f32);
+        let sx = |d: f32| (((xf + d * nx).round() as isize).clamp(0, w as isize - 1)) as usize;
+        let sy = |d: f32| (((yf + d * ny).round() as isize).clamp(0, h as isize - 1)) as usize;
+        let la = labels[sy(2.5 * scf) * w + sx(2.5 * scf)];
+        let lb = labels[sy(-2.5 * scf) * w + sx(-2.5 * scf)];
+        if la == TRANSPARENT_LABEL || lb == TRANSPARENT_LABEL {
+            continue;
+        }
+        if lab_l(l) + 0.05 < lab_l(la).min(lab_l(lb)) {
+            qlab[p] = l;
+        }
+    }
+    // Local line colour = majority of qualifying labels on skeleton pixels within 4px, so a
+    // line keeps one colour along its run while different lines keep their own colours.
+    let mut choice = vec![u16::MAX; n];
+    let mut counts: Vec<u16> = vec![0; palette.colors.len()];
+    for p in 0..n {
+        if !skel[p] {
+            continue;
+        }
+        let x = p % w;
+        let y = p / w;
+        counts.fill(0);
+        let (mut skel_n, mut q_n) = (0u32, 0u32);
+        for yy in y.saturating_sub(4)..(y + 5).min(h) {
+            for xx in x.saturating_sub(4)..(x + 5).min(w) {
+                let q = yy * w + xx;
+                if skel[q] {
+                    skel_n += 1;
+                    if qlab[q] != u16::MAX {
+                        counts[qlab[q] as usize] += 1;
+                        q_n += 1;
+                    }
+                }
+            }
+        }
+        if q_n * 3 < skel_n {
+            continue; // not a darker stroke here (shading edge)
+        }
+        let (best, _) = counts.iter().enumerate().max_by_key(|(_, &c)| c).unwrap();
+        choice[p] = best as u16;
+    }
+    // Segment-level colour: split the skeleton at junctions; every junction-free run takes
+    // the majority colour of its pixels, so one drawn line is one colour from end to end.
+    {
+        let deg = |p: usize| -> u32 {
+            let x = p % w;
+            let y = p / w;
+            let mut d = 0;
+            for yy in y.saturating_sub(1)..(y + 2).min(h) {
+                for xx in x.saturating_sub(1)..(x + 2).min(w) {
+                    let q = yy * w + xx;
+                    if q != p && skel[q] {
+                        d += 1;
+                    }
+                }
+            }
+            d
+        };
+        let mut seg_seen = vec![false; n];
+        let mut stack: Vec<usize> = Vec::new();
+        let mut run: Vec<usize> = Vec::new();
+        for start in 0..n {
+            if !skel[start] || seg_seen[start] || deg(start) >= 3 {
+                continue;
+            }
+            run.clear();
+            seg_seen[start] = true;
+            stack.push(start);
+            while let Some(p) = stack.pop() {
+                run.push(p);
+                let x = p % w;
+                let y = p / w;
+                for yy in y.saturating_sub(1)..(y + 2).min(h) {
+                    for xx in x.saturating_sub(1)..(x + 2).min(w) {
+                        let q = yy * w + xx;
+                        if skel[q] && !seg_seen[q] && deg(q) < 3 {
+                            seg_seen[q] = true;
+                            stack.push(q);
+                        }
+                    }
+                }
+            }
+            counts.fill(0);
+            let mut tot = 0u32;
+            for &p in &run {
+                if choice[p] != u16::MAX {
+                    counts[choice[p] as usize] += 1;
+                    tot += 1;
+                }
+            }
+            if tot == 0 {
+                continue;
+            }
+            let (best, &bc) = counts.iter().enumerate().max_by_key(|(_, &c)| c).unwrap();
+            if (bc as usize) * 2 < tot as usize {
+                continue;
+            }
+            for &p in &run {
+                if choice[p] != u16::MAX {
+                    choice[p] = best as u16;
+                }
+            }
+        }
+    }
+    // Second, wider pass: a line keeps one colour along its run (no gray/navy alternation).
+    let mut choice2 = choice.clone();
+    for p in 0..n {
+        if choice[p] == u16::MAX {
+            continue;
+        }
+        let x = p % w;
+        let y = p / w;
+        counts.fill(0);
+        for yy in y.saturating_sub(7)..(y + 8).min(h) {
+            for xx in x.saturating_sub(7)..(x + 8).min(w) {
+                let c = choice[yy * w + xx];
+                if c != u16::MAX && merge_dist(palette, c, choice[p]) < 0.25 {
+                    counts[c as usize] += 1;
+                }
+            }
+        }
+        let (best, _) = counts.iter().enumerate().max_by_key(|(_, &c)| c).unwrap();
+        choice2[p] = best as u16;
+    }
+    let choice = choice2;
+    for p in 0..n {
+        let line = choice[p];
+        if line == u16::MAX {
+            continue;
+        }
+        let cur = labels[p];
+        if cur == TRANSPARENT_LABEL {
+            continue;
+        }
+        if cur != line && gamma_project(flat_rgb[p], palette.colors[line as usize], palette.colors[cur as usize]) < 0.2 {
+            continue;
+        }
+        labels[p] = line;
+        out_mask[p] = true;
+    }
+    // 4-connect diagonal steps with the darker of the two bridging pixels.
+    for p in 0..n {
+        if !out_mask[p] {
+            continue;
+        }
+        let line = labels[p];
+        let x = p % w;
+        let y = p / w;
+        for (dx, dy) in [(1isize, 1isize), (1, -1)] {
+            let qx = x as isize + dx;
+            let qy = y as isize + dy;
+            if qx < 0 || qy < 0 || qx >= w as isize || qy >= h as isize {
+                continue;
+            }
+            let q = qy as usize * w + qx as usize;
+            if !out_mask[q] || labels[q] != line {
+                continue;
+            }
+            let a = y * w + qx as usize;
+            let b = qy as usize * w + x;
+            if labels[a] == line || labels[b] == line {
+                continue;
+            }
+            let pick = if raw_lum[a] <= raw_lum[b] { a } else { b };
+            if labels[pick] != TRANSPARENT_LABEL {
+                labels[pick] = line;
+                out_mask[pick] = true;
+            }
+        }
+    }
+
+    // Centre-line runs for stroke rendering: junction-free skeleton runs with one colour and
+    // clear contrast on both sides (drawn ink, not photographic texture).
+    let deg = |p: usize| -> u32 {
+        let x = p % w;
+        let y = p / w;
+        let mut d = 0;
+        for yy in y.saturating_sub(1)..(y + 2).min(h) {
+            for xx in x.saturating_sub(1)..(x + 2).min(w) {
+                let q = yy * w + xx;
+                if q != p && skel[q] && choice[q] != u16::MAX {
+                    d += 1;
+                }
+            }
+        }
+        d
+    };
+    let mut runs: Vec<LineRun> = Vec::new();
+    let mut visited = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut members: Vec<usize> = Vec::new();
+    for start in 0..n {
+        if !skel[start] || visited[start] || choice[start] == u16::MAX || deg(start) >= 3 {
+            continue;
+        }
+        let line = choice[start];
+        members.clear();
+        visited[start] = true;
+        stack.push(start);
+        while let Some(p) = stack.pop() {
+            members.push(p);
+            let x = p % w;
+            let y = p / w;
+            for yy in y.saturating_sub(1)..(y + 2).min(h) {
+                for xx in x.saturating_sub(1)..(x + 2).min(w) {
+                    let q = yy * w + xx;
+                    if skel[q] && !visited[q] && choice[q] == line && deg(q) < 3 {
+                        visited[q] = true;
+                        stack.push(q);
+                    }
+                }
+            }
+        }
+        if members.len() < 24 * su {
+            continue;
+        }
+        // Contrast gate.
+        let mut contrast = 0f32;
+        for &p in &members {
+            let (nx, ny) = nrm[p];
+            let (xf, yf) = ((p % w) as f32, (p / w) as f32);
+            let side = at(&raw_lum, xf + 2.5 * scf * nx, yf + 2.5 * scf * ny)
+                .min(at(&raw_lum, xf - 2.5 * scf * nx, yf - 2.5 * scf * ny));
+            contrast += side - raw_lum[p];
+        }
+        contrast /= members.len() as f32;
+        // Cartoons: faint but deliberate lines (light-grey sticker borders) also become strokes.
+        let min_contrast = if crate::style::get() == crate::style::Style::Cartoon { 14.0 } else { 35.0 };
+        if contrast < min_contrast {
+            continue;
+        }
+        // Order the run: start from an end (one neighbour inside the run) and walk.
+        let in_run: std::collections::HashSet<usize> = members.iter().copied().collect();
+        let nbrs = |p: usize| -> Vec<usize> {
+            let x = p % w;
+            let y = p / w;
+            let mut v = Vec::new();
+            for yy in y.saturating_sub(1)..(y + 2).min(h) {
+                for xx in x.saturating_sub(1)..(x + 2).min(w) {
+                    let q = yy * w + xx;
+                    if q != p && in_run.contains(&q) {
+                        v.push(q);
+                    }
+                }
+            }
+            v
+        };
+        let first = members.iter().copied().find(|&p| nbrs(p).len() <= 1).unwrap_or(members[0]);
+        let mut order = vec![first];
+        let mut used: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        used.insert(first);
+        let mut cur = first;
+        loop {
+            let cx = (cur % w) as isize;
+            let cy = (cur / w) as isize;
+            let next = nbrs(cur)
+                .into_iter()
+                .filter(|q| !used.contains(q))
+                .min_by_key(|&q| ((q % w) as isize - cx).abs() + ((q / w) as isize - cy).abs());
+            match next {
+                Some(q) => {
+                    used.insert(q);
+                    order.push(q);
+                    cur = q;
+                }
+                None => break,
+            }
+        }
+        if order.len() < 24 * su {
+            continue;
+        }
+        // Width: line-labelled pixels across the stroke, measured along the normal.
+        let mut wsum = 0f32;
+        for &p in &order {
+            let (nx, ny) = nrm[p];
+            let (xf, yf) = ((p % w) as f32, (p / w) as f32);
+            let mut cnt = 0f32;
+            for t in [-2.0f32 * scf, -1.5 * scf, -1.0 * scf, -0.5 * scf, 0.0, 0.5 * scf, 1.0 * scf, 1.5 * scf, 2.0 * scf] {
+                let xi = ((xf + t * nx).round() as isize).clamp(0, w as isize - 1) as usize;
+                let yi = ((yf + t * ny).round() as isize).clamp(0, h as isize - 1) as usize;
+                if labels[yi * w + xi] == line {
+                    cnt += 1.0;
+                }
+            }
+            wsum += cnt;
+        }
+        // Samples every half source pixel across the stroke: count/2 = width in source px,
+        // times the internal scale for internal-pixel units.
+        let mean_w = wsum / order.len() as f32 * 0.5 * scf;
+        // Only hairlines need a stroke: they are what pinches into dashes as a filled region.
+        // Thicker strokes (lettering, bold outlines) are already exact as fills, and a round-capped
+        // centre line would only blunt their square ends into drips.
+        let sc = crate::style::scale() as f32;
+        if mean_w > 2.3 * sc {
+            continue;
+        }
+        let width = mean_w.clamp(1.0 * sc, 2.3 * sc) as f64;
+        runs.push(LineRun {
+            label: line,
+            points: order.iter().map(|&p| Point::new((p % w) as f64 + 0.5, (p / w) as f64 + 0.5)).collect(),
+            width,
+        });
+    }
+    (out_mask, runs)
 }

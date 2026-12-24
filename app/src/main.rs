@@ -528,7 +528,36 @@ fn serve_ui(host: &str, port: u16, no_open: bool) -> Result<()> {
     Ok(())
 }
 
+/// Windows moves programs without a visible window to its slow efficiency cores. Vectorizing is
+/// work the user is waiting for, so ask for normal speed.
+#[cfg(windows)]
+fn request_full_speed() {
+    #[repr(C)]
+    struct PowerThrottling {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessInformation(process: isize, class: i32, info: *const PowerThrottling, size: u32) -> i32;
+    }
+    const PROCESS_POWER_THROTTLING: i32 = 4;
+    const EXECUTION_SPEED: u32 = 1;
+    let info = PowerThrottling { version: 1, control_mask: EXECUTION_SPEED, state_mask: 0 };
+    // SAFETY: plain system call on the own process with a correctly sized structure. Failure
+    // (older Windows) only means the default speed.
+    unsafe {
+        SetProcessInformation(GetCurrentProcess(), PROCESS_POWER_THROTTLING, &info, std::mem::size_of_val(&info) as u32);
+    }
+}
+
+#[cfg(not(windows))]
+fn request_full_speed() {}
+
 fn main() -> Result<()> {
+    request_full_speed();
     let cli = Cli::parse();
     match cli.command {
         Some(Commands::Vectorize {
@@ -558,8 +587,8 @@ fn main() -> Result<()> {
                 tolerance,
                 filter_speckle: speckle,
                 cutout,
-                strip_background: false,
                 ai_preprocess: ai,
+                ..EngineConfig::default()
             };
             let eng = create_engine(&engine).ok_or_else(|| {
                 anyhow!(
