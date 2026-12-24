@@ -217,14 +217,14 @@ fn compute_primitive_match_score(cand: &StructuralStats, gt: &StructuralStats) -
     let gt_counts = [
         gt.circle_count,
         gt.ellipse_count,
-        gt.rect_count,
+        gt.rect_count - gt.rounded_rect_count,
         gt.rounded_rect_count,
         gt.polygon_count,
     ];
     let cand_counts = [
         cand.circle_count,
         cand.ellipse_count,
-        cand.rect_count,
+        cand.rect_count - cand.rounded_rect_count,
         cand.rounded_rect_count,
         cand.polygon_count,
     ];

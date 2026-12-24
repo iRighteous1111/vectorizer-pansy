@@ -12,7 +12,7 @@ use config::BenchConfig;
 use engines::run_oracle_ir;
 use ir::{EngineConfig, RasterImage, StructuralStats, VectorDocument, VectorizerEngine};
 use metrics::compute_metrics;
-use raster::{load_raster, render_svg_to_rgba, save_jpeg, save_png};
+use raster::{cut_out, load_raster, render_svg_to_rgba, save_jpeg, save_png, small_jpeg};
 use report::{
     build_category_summaries, build_summaries, write_reports, BaselineSnapshot, BenchReportData,
     CaseEvalRecord, EngineEvalRecord,
@@ -81,6 +81,9 @@ struct RealCase {
     id: String,
     category: String,
     path: String,
+    /// The clean original of a damaged picture. Results are judged against it: whoever
+    /// reproduces the damage faithfully must not win.
+    truth: Option<String>,
     #[allow(dead_code)]
     source_url: String,
     license: String,
@@ -178,42 +181,45 @@ fn run_bench(
         if real_manifest_path.exists() {
             let raw = fs::read_to_string(&real_manifest_path)?;
             let manifest: RealManifest = serde_json::from_str(&raw)?;
+            let load = |file: &str| {
+                let direct = Path::new(file);
+                let resolved = if direct.exists() { direct.to_path_buf() } else { cfg.real_dir.join(file) };
+                load_raster(&resolved, cfg.matte_rgb)
+            };
             for item in manifest.cases {
-                let img_path = Path::new(&item.path);
-                let resolved = if img_path.exists() {
-                    img_path.to_path_buf()
-                } else {
-                    cfg.real_dir.join(&item.path)
-                };
-                let reference = load_raster(&resolved, cfg.matte_rgb)?;
-                let ref_rel = format!("assets/real/{}/reference.png", item.id);
-                save_png(&reference, &out_dir.join(&ref_rel))?;
-
-                let mut evals = Vec::new();
-                for eng in &engines {
-                    let t0 = Instant::now();
-                    let doc = eng.vectorize(&reference, &engine_cfg)?;
-                    let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
-                    evals.push(evaluate_doc(
-                        "real",
-                        &item.id,
-                        eng.name(),
-                        &doc,
-                        &reference,
-                        None,
-                        elapsed,
-                        &out_dir,
-                        cfg,
-                    )?);
+                let input = load(&item.path)?;
+                let truth = item.truth.as_deref().map(load).transpose()?;
+                // Clean pictures are also tried small and compressed, and as cut-outs.
+                let mut variants = Vec::new();
+                if truth.is_none() {
+                    variants.push(("_jpeg", "small_jpeg".to_string(), small_jpeg(&input, 128, 45)?));
+                    if let Some(cut) = cut_out(&input) {
+                        variants.push(("_cutout", "transparent".to_string(), cut));
+                    }
                 }
-                cases.push(CaseEvalRecord {
-                    tier: "real".to_string(),
-                    id: item.id,
-                    category: item.category,
-                    license: item.license,
-                    reference_png_rel: ref_rel,
-                    evaluations: evals,
-                });
+                let truth = truth.unwrap_or_else(|| input.clone());
+                variants.insert(0, ("", item.category.clone(), input));
+                for (suffix, category, input) in variants {
+                    let id = format!("{}{suffix}", item.id);
+                    let ref_rel = format!("assets/real/{id}/reference.png");
+                    save_png(&truth, &out_dir.join(&ref_rel))?;
+                    save_png(&input, &out_dir.join(format!("assets/real/{id}/input.png")))?;
+                    let mut evals = Vec::new();
+                    for eng in &engines {
+                        let t0 = Instant::now();
+                        let doc = eng.vectorize(&input, &engine_cfg)?;
+                        let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+                        evals.push(evaluate_doc("real", &id, eng.name(), &doc, &truth, None, elapsed, &out_dir, cfg)?);
+                    }
+                    cases.push(CaseEvalRecord {
+                        tier: "real".to_string(),
+                        id,
+                        category,
+                        license: item.license.clone(),
+                        reference_png_rel: ref_rel,
+                        evaluations: evals,
+                    });
+                }
             }
         } else {
             eprintln!(
@@ -239,12 +245,18 @@ fn run_bench(
             let ir_path = cfg.synthetic_dir.join(&item.ir_file);
             let reference = load_raster(&raster_path, cfg.matte_rgb)?;
             let ref_rel = format!("assets/synthetic/{}/reference.png", item.id);
-            save_png(&reference, &out_dir.join(&ref_rel))?;
 
             let oracle_t0 = Instant::now();
             let oracle_doc = run_oracle_ir(&ir_path)?;
             let oracle_ms = oracle_t0.elapsed().as_secs_f64() * 1000.0;
             let gt_stats = oracle_doc.structural_stats();
+            let input = reference;
+            let reference = if item.category == "degraded_jpeg" {
+                render_svg_to_rgba(&export_svg(&oracle_doc), input.width, input.height, cfg.matte_rgb)?
+            } else {
+                input.clone()
+            };
+            save_png(&reference, &out_dir.join(&ref_rel))?;
 
             let mut evals = Vec::new();
             evals.push(evaluate_doc(
@@ -261,7 +273,7 @@ fn run_bench(
 
             for eng in &engines {
                 let t0 = Instant::now();
-                let doc = eng.vectorize(&reference, &engine_cfg)?;
+                let doc = eng.vectorize(&input, &engine_cfg)?;
                 let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
                 evals.push(evaluate_doc(
                     "synthetic",

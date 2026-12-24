@@ -130,6 +130,7 @@
       "id": "hero_bolt_lowres_q35",
       "category": "lowres_jpeg",
       "path": "hero_bolt_lowres_q35.jpg",
+      "truth": "hero_bolt.png",
       "source_url": "https://raw.githubusercontent.com/tailwindlabs/heroicons/master/optimized/24/solid/bolt.svg",
       "license": "MIT"
     },
@@ -137,6 +138,7 @@
       "id": "hero_globe_alt_lowres_q35",
       "category": "lowres_jpeg",
       "path": "hero_globe_alt_lowres_q35.jpg",
+      "truth": "hero_globe_alt.png",
       "source_url": "https://raw.githubusercontent.com/tailwindlabs/heroicons/master/optimized/24/solid/globe-alt.svg",
       "license": "MIT"
     },
@@ -144,6 +146,7 @@
       "id": "fluent_rocket_lowres_q35",
       "category": "lowres_jpeg",
       "path": "fluent_rocket_lowres_q35.jpg",
+      "truth": "fluent_rocket.png",
       "source_url": "https://raw.githubusercontent.com/microsoft/fluentui-emoji/main/assets/Rocket/Flat/rocket_flat.svg",
       "license": "MIT"
     },
@@ -151,6 +154,7 @@
       "id": "fluent_trophy_lowres_q35",
       "category": "lowres_jpeg",
       "path": "fluent_trophy_lowres_q35.jpg",
+      "truth": "fluent_trophy.png",
       "source_url": "https://raw.githubusercontent.com/microsoft/fluentui-emoji/main/assets/Trophy/Flat/trophy_flat.svg",
       "license": "MIT"
     }
