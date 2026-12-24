@@ -67,12 +67,6 @@ fn arc_steps(r: f64, angle: f64) -> usize {
     (angle / (2.0 * (1.0 - FLATNESS / r).acos())).ceil().clamp(1.0, 1024.0) as usize
 }
 
-/// Seam underlays (`vg_N_seam`) are strokes that hide anti-aliasing gaps between neighbours on
-/// screen. They repeat an outline that is already there, so a cutter would follow it twice.
-fn is_seam_underlay(shape: &Shape) -> bool {
-    shape.fill.is_none() && shape.id.as_deref().is_some_and(|id| id.ends_with("_seam"))
-}
-
 /// Export a `VectorDocument` as CAD-compatible ASCII R12 DXF with Y-up coordinates.
 pub fn export_dxf(doc: &VectorDocument) -> String {
     let h = doc.height;
@@ -80,7 +74,8 @@ pub fn export_dxf(doc: &VectorDocument) -> String {
         "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n",
     );
 
-    for shape in doc.shapes.iter().filter(|s| !is_seam_underlay(s)) {
+    // A cutter would follow a seam underlay as a second pass along the same edge.
+    for shape in doc.shapes.iter().filter(|s| !s.is_seam_underlay()) {
         let color24 = true_color_i32(shape_color(shape));
         match &shape.primitive {
             Primitive::Circle { cx, cy, r } => {

@@ -218,6 +218,14 @@ fn scale_segments(segments: &mut [PathSegment], s: f64) {
     }
 }
 
+impl Shape {
+    /// Seam underlays (`vg_N_seam`) are strokes that hide anti-aliasing gaps between neighbours
+    /// on screen. They repeat an outline that is already there: no part of the drawing.
+    pub fn is_seam_underlay(&self) -> bool {
+        self.fill.is_none() && self.id.as_deref().is_some_and(|id| id.ends_with("_seam"))
+    }
+}
+
 impl VectorDocument {
     /// Uniformly scales every coordinate, size and stroke width (used when the image was
     /// vectorized at a higher internal resolution).
@@ -284,7 +292,7 @@ impl VectorDocument {
 
     pub fn structural_stats(&self) -> StructuralStats {
         let mut stats = StructuralStats::default();
-        for shape in &self.shapes {
+        for shape in self.shapes.iter().filter(|s| !s.is_seam_underlay()) {
             stats.shape_count += 1;
             match &shape.primitive {
                 Primitive::Circle { .. } => {
