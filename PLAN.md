@@ -39,9 +39,11 @@ Bunları yalnızca A değiştirir; değişiklik ayrı commit olur ve başlığı
 - `ir`: `VectorDocument`, `Shape`, `ContourInfo`, `ContourCorner`, `Edit`, `Relation`, `EngineConfig`
 
 **HTTP** (B'nin alanı, veri yapıları `core/ir`'den gelir)
-- `POST /api/jobs/vectorize` `{image_base64, config}` → `{job_id}`
+- `POST /api/images` gövde: dosyanın kendisi → `{image_id, width, height}`; aynı dosya aynı kimliği alır, son 4 dosya saklanır
+- `POST /api/jobs/vectorize` `{image_id, config}` → `{job_id}`; kimlik bilinmiyorsa 404, sayfa görseli yeniden yükler
 - `GET /api/jobs/{id}` → `{status: running|done|error, stage, percent, result, error}`
-- `POST /api/export` `{image_base64, config, format: svg|pdf|dxf}` → dosya
+- `POST /api/export` `{image_id, config, format: svg|pdf|dxf}` → dosya
+- İkisi de `image_id` yerine `image_base64` kabul eder. Hatalar `{error}` ile 400, 404 ya da 413 döner
 - `result`: `width, height, svg, svg_bytes, runtime_ms, stats, contours[]`
 - `contours[]`: `{id, d, fitted, axes: [[x0,y0,x1,y1]], turn, group, corners: [{x, y, sharp, radius}]}`
 
@@ -66,21 +68,14 @@ Shapes, Symmetry, Repeats, Regions).
 4. Referans görsellerle ölçüm ve benchmark.
 
 ### B: Uygulama işleri (bu sırayla)
-1. **Arayüzü gerçek görsellerle sına:** logo, yazılı etiket, çizgi film, fotoğraf, saydam PNG, piksel art,
-   çok küçük ve çok büyük görsel. Bulunan arayüz hatalarını düzelt.
-2. **Büyük sonuçlarda akıcılık:** fotoğraflar 15-20 bin şekil ve 200 binden fazla düğüm üretebiliyor.
-   Kaydırma, yakınlaştırma, Inspect merceği ve Regions seçimi takılmamalı.
-3. **Düğüm görünümü:** sığdırılmış görünümde düğümler yazıyı kapatıyor; uzaktan seyrek ve küçük,
-   yaklaşınca tam görünsün. Split'te hiçbir zaman özgün fotoğraf gösterilmez.
-4. **API:** her düzenlemede görseli yeniden göndermek yerine bir kez yükleyip kimlikle kullan. Yeni görsel
-   gelince eski işin sonucu yok sayılsın, hatalar anlaşılır yazılsın. Uç noktalara test ekle.
-5. **Düzenleme rahatlığı:** ileri al (Ctrl+Y), klavye ile sekme geçişi, birden çok bölge seçme, aynı
-   renkteki bölgeleri birlikte seçme.
-6. **Dışa aktarma:** PDF ve DXF'in delikli şekil, çizgi (stroke), elips ve düzenlenmiş sonuçta SVG ile aynı
-   göründüğünü sına. DXF dosyaları gereğinden büyük (örnek etikette SVG 165 KB, DXF 816 KB). EPS ve
-   saydam PNG çıktısı ekle.
-7. **Çalıştırma:** 3000 portu doluysa anlaşılır mesaj ya da boş porta geçme. README ve ekran görüntüleri
-   yeni arayüze göre güncellensin.
+Bitti: arayüzün logo, saydam PNG, fotoğraf, piksel art, çok küçük ve çok büyük görselle sınanması; büyük
+sonuçlarda akıcılık; düğüm görünümü; görseli bir kez yükleyen, testli API; ileri al, sekme tuşları (1-8),
+Shift ile ve renge göre çoklu bölge seçimi; dolu portta boş porta geçme; DXF boyutu ve eğri hassasiyeti;
+her dalda ve PR'da çalışan CI (derlenen `.exe` 14 gün saklanır).
+
+1. EPS ve saydam PNG çıktısı.
+2. DXF: bitişik şekillerin ortak kenarı iki kez yazılıyor; kesim için tek çizgi seçeneği.
+3. README ve ekran görüntüleri yeni arayüze göre güncellensin.
 
 Arayüz kuralları: tek renk, siyaha yakın zemin, köşeleri yuvarlatılmamış dikdörtgenler, İngilizce
 etiketler, gereksiz düğme yok. Fit/100%/200%/400% düğmeleri, motor seçimi ve palet seçimi geri gelmeyecek.
