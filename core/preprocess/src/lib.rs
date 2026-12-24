@@ -1,13 +1,11 @@
 pub mod gate;
 pub mod net;
-pub mod struct_net;
 
 use std::borrow::Cow;
 
 use gate::{analyze_degradation, DegradationMetrics};
-use ir::{EngineConfig, RasterImage, StructureHints};
+use ir::{EngineConfig, RasterImage};
 use net::VectorCleanNet;
-use struct_net::StructureHintNet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreprocessMode {
@@ -199,19 +197,48 @@ fn guard_color_shift(orig: &RasterImage, mut cleaned: RasterImage) -> RasterImag
             }
         }
     }
+    limit_tint(orig, &mut cleaned);
     cleaned
 }
 
-/// Predict structural sharp-corner and straight-vs-curved boundary maps (`StructureHints`)
-/// for geometry fitting. Disabled when `ai_preprocess == "off"` or in pixel/photo profiles.
-pub fn predict_structure_hints(img: &RasterImage, cfg: &EngineConfig) -> Option<StructureHints> {
-    if PreprocessMode::from_config(cfg) == PreprocessMode::Off
-        || cfg.profile == "pixel"
-        || cfg.profile == "photo"
-    {
-        return None;
+/// Cleaning may move a tint but not invent one: the colour differences of every pixel stay within
+/// what the original shows around it. A grey line must not come back lilac.
+fn limit_tint(orig: &RasterImage, cleaned: &mut RasterImage) {
+    let (w, h) = (orig.width as usize, orig.height as usize);
+    let tint = |p: &[u8]| [p[0] as i16 - p[1] as i16, p[2] as i16 - p[1] as i16];
+    let mut lo: Vec<[i16; 2]> = orig.rgba.chunks_exact(4).map(tint).collect();
+    let mut hi = lo.clone();
+    // Range over a 5x5 window, rows first, then columns.
+    for (dx, dy) in [(1usize, 0usize), (0, 1)] {
+        let (l0, h0) = (lo.clone(), hi.clone());
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                for ny in y.saturating_sub(2 * dy)..=(y + 2 * dy).min(h - 1) {
+                    for nx in x.saturating_sub(2 * dx)..=(x + 2 * dx).min(w - 1) {
+                        let j = ny * w + nx;
+                        for k in 0..2 {
+                            lo[i][k] = lo[i][k].min(l0[j][k]);
+                            hi[i][k] = hi[i][k].max(h0[j][k]);
+                        }
+                    }
+                }
+            }
+        }
     }
-    Some(StructureHintNet::global().predict_hints(img))
+    for (i, p) in cleaned.rgba.chunks_exact_mut(4).enumerate() {
+        let t = tint(p);
+        let u = [t[0].clamp(lo[i][0], hi[i][0]), t[1].clamp(lo[i][1], hi[i][1])];
+        if u == t {
+            continue;
+        }
+        // Same brightness, allowed tint.
+        let y = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+        let g = y - 0.299 * u[0] as f32 - 0.114 * u[1] as f32;
+        p[0] = (g + u[0] as f32).round().clamp(0.0, 255.0) as u8;
+        p[1] = g.round().clamp(0.0, 255.0) as u8;
+        p[2] = (g + u[1] as f32).round().clamp(0.0, 255.0) as u8;
+    }
 }
 
 #[cfg(test)]
@@ -245,28 +272,6 @@ mod tests {
         assert!(
             max_abs_diff < 1e-4,
             "Rust vs ONNX Runtime max_abs_diff={max_abs_diff} exceeded 1e-4"
-        );
-    }
-
-    #[test]
-    fn rust_struct_net_matches_onnx_parity_fixture() {
-        let json = include_str!("../../../models/struct_parity_fixture.json");
-        let fixture: ParityFixture =
-            serde_json::from_str(json).expect("valid structure parity fixture JSON");
-        let net = StructureHintNet::global();
-        let rust_out = net.forward_chw(&fixture.input_chw, fixture.height, fixture.width);
-        assert_eq!(rust_out.len(), fixture.output_chw.len());
-
-        let mut max_abs_diff = 0.0f32;
-        for (a, b) in rust_out.iter().zip(fixture.output_chw.iter()) {
-            let d = (a - b).abs();
-            if d > max_abs_diff {
-                max_abs_diff = d;
-            }
-        }
-        assert!(
-            max_abs_diff < 1e-4,
-            "StructureHintNet Rust vs ONNX Runtime max_abs_diff={max_abs_diff} exceeded 1e-4"
         );
     }
 

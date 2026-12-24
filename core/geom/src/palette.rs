@@ -584,6 +584,9 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
         if crate::style::get() == crate::style::Style::Cartoon {
             prune_edge_blends(&flat_rgb, &is_transparent, w, h, &mut final_colors, &mut final_labs);
         }
+        if cfg.profile != "photo" {
+            split_flat_twins(&flat_rgb, &is_transparent, w, h, &mut final_colors, &mut final_labs, cap);
+        }
     }
 
     let background_idx =
@@ -612,6 +615,68 @@ pub fn perceptual_dist(x: Oklab, y: Oklab) -> f32 {
     let lm = 0.5 * (x.l + y.l);
     let k = 4.0 * ((lm / 0.45) * (lm / 0.45)).clamp(0.15, 1.0);
     (dl * dl + k * (da * da + db * db)).sqrt()
+}
+
+/// Two large flat areas a hair apart, such as a white sticker on an off-white page, are two inks.
+/// Unlike noise or a gradient they give two narrow peaks with next to nothing in between.
+fn split_flat_twins(
+    flat: &[Rgba8],
+    trans: &[bool],
+    w: usize,
+    h: usize,
+    colors: &mut Vec<Rgba8>,
+    labs: &mut Vec<Oklab>,
+    cap: usize,
+) {
+    let level = |c: Rgba8| (c.r as usize + c.g as usize + c.b as usize + 1) / 3;
+    let mut hist = vec![[0u32; 256]; colors.len()];
+    let mut own = vec![u16::MAX; flat.len()];
+    for y in 2..h.saturating_sub(2) {
+        for x in 2..w.saturating_sub(2) {
+            let i = y * w + x;
+            let near = [i - 2, i + 2, i - 2 * w, i + 2 * w];
+            if trans[i] || near.iter().any(|&q| trans[q] || srgb_linf(flat[q], flat[i]) > 2) {
+                continue;
+            }
+            let lab = srgb_to_oklab(flat[i]);
+            let k = (0..labs.len()).min_by(|&a, &b| oklab_distance(lab, labs[a]).total_cmp(&oklab_distance(lab, labs[b])));
+            let Some(k) = k else { return };
+            own[i] = k as u16;
+            hist[k][level(flat[i])] += 1;
+        }
+    }
+    let least = (w * h / 200) as u32;
+    for k in 0..hist.len() {
+        if colors.len() >= cap {
+            break;
+        }
+        let hk = &hist[k];
+        let peak = |l: usize| hk[l.saturating_sub(1)..(l + 2).min(256)].iter().sum::<u32>();
+        let a = (0..256).max_by_key(|&l| (peak(l), hk[l])).unwrap_or(0);
+        let Some(b) = (0..256usize).filter(|l| l.abs_diff(a) >= 5).max_by_key(|&l| (peak(l), hk[l])) else { continue };
+        let (lo, hi) = (a.min(b), a.max(b));
+        let small = peak(a).min(peak(b));
+        let between: u32 = hk[(lo + 2).min(hi)..hi.saturating_sub(1).max(lo + 2).min(256)].iter().sum();
+        if small < least || between * 5 > small {
+            continue;
+        }
+        let mean = |l: usize| {
+            let (mut s, mut n) = ([0u64; 3], 0u64);
+            for (i, c) in flat.iter().enumerate() {
+                if own[i] as usize == k && level(*c).abs_diff(l) <= 1 {
+                    s = [s[0] + c.r as u64, s[1] + c.g as u64, s[2] + c.b as u64];
+                    n += 1;
+                }
+            }
+            let v = s.map(|v| ((v + n / 2) / n.max(1)) as u8);
+            Rgba8::rgb(v[0], v[1], v[2])
+        };
+        let (ca, cb) = (mean(a), mean(b));
+        colors[k] = ca;
+        labs[k] = srgb_to_oklab(ca);
+        colors.push(cb);
+        labs.push(srgb_to_oklab(cb));
+    }
 }
 
 /// Cartoon palettes: inks are flat. A palette colour that owns almost no solid interior and

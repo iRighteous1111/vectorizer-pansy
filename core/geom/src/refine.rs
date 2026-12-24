@@ -558,15 +558,7 @@ pub fn reconstruct(task: &Task, scale: usize, iterations: usize) -> Fine {
     };
     let tiles = crate::relations::parallel(nx * ny, |k| {
         let (_, _, t) = tile_of(k);
-        let c = std::time::Instant::now();
-        let r = solve(task, &t, scale, &ap, iterations);
-        if std::env::var("VZ_TILES").is_ok() {
-            let mut l = r.0.clone();
-            l.sort_unstable();
-            l.dedup();
-            eprintln!("tile {k} {} {}", l.len(), c.elapsed().as_millis());
-        }
-        r
+        solve(task, &t, scale, &ap, iterations)
     });
     let (fw, fh) = (w * scale, h * scale);
     let mut f = Fine {
@@ -589,29 +581,6 @@ pub fn reconstruct(task: &Task, scale: usize, iterations: usize) -> Fine {
             f.share[b..b + cw].copy_from_slice(&sh[a..a + cw]);
         }
     }
-    f
-}
-
-pub fn cached(task: &Task, scale: usize, iterations: usize) -> Fine { // TUNING
-    let Ok(path) = std::env::var("VZ_CACHE") else { return reconstruct(task, scale, iterations) };
-    if let Ok(b) = std::fs::read(&path) {
-        let n = b.len() / 6;
-        let g = |k: usize| u16::from_le_bytes([b[k], b[k + 1]]);
-        return Fine {
-            width: task.width * scale, height: task.height * scale, scale,
-            labels: (0..n).map(|i| g(i * 6)).collect(),
-            second: (0..n).map(|i| g(i * 6 + 2)).collect(),
-            share: (0..n).map(|i| [b[i * 6 + 4], b[i * 6 + 5]]).collect(),
-        };
-    }
-    let f = reconstruct(task, scale, iterations);
-    let mut b = Vec::with_capacity(f.labels.len() * 6);
-    for i in 0..f.labels.len() {
-        b.extend_from_slice(&f.labels[i].to_le_bytes());
-        b.extend_from_slice(&f.second[i].to_le_bytes());
-        b.extend_from_slice(&f.share[i]);
-    }
-    let _ = std::fs::write(path, b);
     f
 }
 

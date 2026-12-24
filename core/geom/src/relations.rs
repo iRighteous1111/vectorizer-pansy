@@ -250,7 +250,9 @@ fn move_primitive(p: &Primitive, m: &Motion) -> Primitive {
                 ry: if quarter { *rx } else { *ry },
             }
         }
-        other => other.clone(),
+        Primitive::Polygon { points } => Primitive::Polygon { points: points.iter().map(|p| m.apply(*p)).collect() },
+        // Outlines are never handed over as paths.
+        Primitive::Path { .. } => p.clone(),
     }
 }
 
@@ -495,7 +497,22 @@ fn solve_one(sh: &Shape, o: &FitOptions, sw: &Switches, tol_prim: f64) -> Solved
         };
         fit = Some(ContourFit { edge: e, corners });
     }
+    if primitive.is_none() && sw.primitives {
+        primitive = fit.as_ref().and_then(as_polygon);
+    }
     Solved { fit, primitive, axes: ends, turn_symmetric: turn.is_some(), group: None }
+}
+
+/// Only straight strokes and sharp corners.
+fn as_polygon(f: &ContourFit) -> Option<Primitive> {
+    if f.edge.segments.len() < 3 || f.corners.iter().any(|c| !c.sharp) {
+        return None;
+    }
+    let line = |s: &FittedSegment| match s {
+        FittedSegment::Line { to } => Some(*to),
+        _ => None,
+    };
+    Some(Primitive::Polygon { points: f.edge.segments.iter().map(line).collect::<Option<_>>()? })
 }
 
 fn as_rect(f: &ContourFit) -> Option<Primitive> {
@@ -626,7 +643,7 @@ mod tests {
     use crate::contour::CornerMode;
 
     fn opts() -> FitOptions {
-        FitOptions { px: 1.0, unit: 1.0, sigma: 0.08, blur: 0.45, mode: CornerMode::Auto, sharpness: 0.5, radius: 1.0, overrides: Vec::new() }
+        FitOptions { px: 1.0, unit: 1.0, sigma: 0.08, blur: 0.45, mode: CornerMode::Auto, sharpness: 0.5, radius: 1.0, overrides: Vec::new(), tol: 0.0 }
     }
 
     fn all_on() -> Switches {
@@ -717,6 +734,12 @@ mod tests {
         assert!(s[3].group.is_none());
         let n: Vec<usize> = s[..3].iter().map(|s| s.fit.as_ref().unwrap().edge.segments.len()).collect();
         assert!(n[0] == n[1] && n[1] == n[2]);
+        // Every copy is drawn in its own place.
+        for (s, first) in s[..3].iter().zip([k[0], moved[0], turned[0]]) {
+            let Some(Primitive::Polygon { points }) = &s.primitive else { panic!("{:?}", s.primitive) };
+            assert_eq!(points.len(), 12);
+            assert!(points.iter().any(|p| (p.x - first.0).hypot(p.y - first.1) < 0.5));
+        }
     }
 
     #[test]
