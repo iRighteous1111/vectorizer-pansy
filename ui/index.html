@@ -751,15 +751,32 @@ function draw() {
   }
 }
 
+/** Reads a gradient of the SVG into what a canvas needs. */
+function gradientOf(paint) {
+  const el = sheet.querySelector(paint.slice(4, -1));
+  const v = k => Number(el.getAttribute(k));
+  return {
+    at: el.tagName === "linearGradient" ? ["x1", "y1", "x2", "y2"].map(v) : [v("cx"), v("cy"), 0, v("cx"), v("cy"), v("r")],
+    stops: [...el.children].map(s => [Number(s.getAttribute("offset")), s.getAttribute("stop-color")]),
+  };
+}
+
+function canvasPaint(g, fill) {
+  if (typeof fill === "string") return fill;
+  const paint = fill.at.length === 4 ? g.createLinearGradient(...fill.at) : g.createRadialGradient(...fill.at);
+  for (const [t, colour] of fill.stops) paint.addColorStop(t, colour);
+  return paint;
+}
+
 /** The shapes of the result, bottom to top, ready for drawing and for finding them by position. */
 function shapesOf(svg) {
-  return [...svg.children].map(el => {
+  return [...svg.children].filter(el => el.tagName !== "defs").map(el => {
     const v = k => el.getAttribute(k), b = el.getBBox();
     // A turned ellipse reports its box before the turn.
     const grow = (v("transform") ? Math.max(b.width, b.height) : 0) + Number(v("stroke-width") || 0);
     return {
       id: el.id, path: elementPath(el), rule: v("fill-rule") || "nonzero",
-      fill: v("fill") !== "none" && v("fill"), alpha: Number(v("fill-opacity") ?? 1),
+      fill: v("fill") !== "none" && (v("fill").startsWith("url(") ? gradientOf(v("fill")) : v("fill")), alpha: Number(v("fill-opacity") ?? 1),
       stroke: v("stroke"), width: Number(v("stroke-width") || 0),
       box: [b.x - grow, b.y - grow, b.x + b.width + grow, b.y + b.height + grow],
     };
@@ -774,7 +791,7 @@ function picture(g, c, w, h) {
     for (const s of doc.shapes) {
       if (s.box[2] < x0 || s.box[0] > x1 || s.box[3] < y0 || s.box[1] > y1) continue;
       g.globalAlpha = s.alpha;
-      if (s.fill) { g.fillStyle = s.fill; g.fill(s.path, s.rule); }
+      if (s.fill) { g.fillStyle = canvasPaint(g, s.fill); g.fill(s.path, s.rule); }
       if (s.stroke) { g.strokeStyle = s.stroke; g.lineWidth = s.width; g.stroke(s.path); }
     }
   });
@@ -788,6 +805,11 @@ function regionElement(id) {
 
 function regionColour(el) {
   const own = el.getAttribute("fill");
+  if (own?.startsWith("url(")) {
+    // The colour in the middle stands for the whole gradient.
+    const stops = gradientOf(own).stops;
+    return stops[stops.length >> 1][1];
+  }
   return own && own !== "none" ? own : el.getAttribute("stroke") || "#000000";
 }
 
@@ -938,8 +960,8 @@ $("#copy").onclick = async () => {
 };
 $("#regionSame").onclick = () => {
   const colours = new Set([...picked].map(regionElement).filter(Boolean).map(regionColour));
-  for (const el of sheet.querySelectorAll("[id]")) {
-    if (!el.id.endsWith("_seam") && colours.has(regionColour(el))) picked.add(el.id);
+  for (const el of sheet.firstElementChild.children) {
+    if (el.id && !el.id.endsWith("_seam") && colours.has(regionColour(el))) picked.add(el.id);
   }
   syncPanel();
   paint(false);

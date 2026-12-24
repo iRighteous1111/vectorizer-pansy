@@ -21,7 +21,7 @@ If Windows says *"Windows protected your PC"*, click **More info**, then **Run a
 | Small or compressed JPEGs of logos | Usable, but very small print can be lost |
 | Cartoons and line art | Continuous outlines, thin lines as strokes |
 | Photos | A posterised look with thousands of shapes |
-| Gradients | Steps of flat colour; real gradients are not supported yet |
+| Gradients | Linear and radial ones stay real gradients; free-form shading becomes steps of flat colour |
 
 A larger, cleaner original always gives a better result.
 
