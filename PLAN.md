@@ -60,10 +60,21 @@ tekrar bulma, düzenleme API'si ve bellekte saklama, yeni arayüz (Result, Split
 Shapes, Symmetry, Repeats, Regions).
 
 ### A: Motor işleri
-1. Çizgi filmlerde soluk kontur ve ince çizgilerin kopması, çizgi kenarında beyaz/renkli kırıntılar.
-2. Harflerde iç köşelerin yuvarlanması (ör. "k"), genel yolda fazla düğüm.
-3. Eski çizim kodunun ve `VZ_*` deneme anahtarlarının temizlenmesi.
-4. Referans görsellerle ölçüm ve benchmark.
+
+Bitti: soluk konturların kopması ve yanlış renge dönmesi, siyah/beyaz kırıntılar, birbirine çok yakın iki
+düz rengin (çıkartma beyazı ile kırık beyaz zemin) birleşmesi, büyük alanların kendi rengini alması,
+gürültülü kenarlarda fazla düğüm, deneme anahtarları ve kullanılmayan yapı ağının silinmesi
+(yalnızca tanı çıktısı veren `VZ_DEBUG` kaldı).
+
+Kalan:
+1. Genel yolda (çizgi film, fotoğraf) harflerin iç köşeleri, ör. "k", hâlâ yuvarlanabiliyor.
+2. Çok ince ve sık çizgiler (gitar telleri, sap parçaları) parçalı çıkabiliyor.
+3. Düşük çözünürlüklü ve bozuk JPEG'lerde kalan fazla düğüm (ör. `fluent_rocket_lowres_q35`: 480 düğüm).
+4. Eski çizici (`fit.rs`, `optimize.rs`) yalnızca piksel art ve tam paletli görsellerde kullanılıyor; bunlar da
+   yeni çiziciye geçince silinecek.
+
+Son ölçüm (`bench`, önceki sürüm → şimdi): kapsama hatası gerçek 0.0037 → 0.0029, sentetik 0.0016 → 0.0011;
+şekil tanıma 0.584 → 0.618; ortalama düğüm gerçek 46 → 84, sentetik 17 → 20.
 
 ### B: Uygulama işleri (bu sırayla)
 1. **Arayüzü gerçek görsellerle sına:** logo, yazılı etiket, çizgi film, fotoğraf, saydam PNG, piksel art,
