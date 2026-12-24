@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use svg_export::{export_dxf, export_pdf, export_svg, path_data};
+use svg_export::{export_dxf, export_eps, export_pdf, export_svg, path_data};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 
 const INDEX_HTML: &str = include_str!("../../ui/index.html");
@@ -169,8 +169,15 @@ struct JobStore {
     jobs: HashMap<String, JobEntry>,
 }
 
+/// Analyses running at the same time. Each one already uses every core.
+const MAX_RUNNING: usize = 4;
+
 impl JobStore {
-    fn create_job(&mut self) -> String {
+    /// Registers a job, or refuses while too many are still running.
+    fn create_job(&mut self) -> Option<String> {
+        if self.jobs.values().filter(|j| j.payload.status == "running").count() >= MAX_RUNNING {
+            return None;
+        }
         self.next_id += 1;
         let id = format!("job_{}", self.next_id);
         let payload = JobStatusPayload {
@@ -195,12 +202,13 @@ impl JobStore {
             },
         );
         self.order.push_back(id.clone());
+        // Old results go, running jobs stay until someone can read them.
         while self.order.len() > 16 {
-            if let Some(old_id) = self.order.pop_front() {
-                self.jobs.remove(&old_id);
-            }
+            let done = self.order.iter().position(|id| self.jobs.get(id).is_none_or(|j| j.payload.status != "running"));
+            let Some(old_id) = done.and_then(|k| self.order.remove(k)) else { break };
+            self.jobs.remove(&old_id);
         }
-        id
+        Some(id)
     }
 
     fn update_stage(&mut self, id: &str, label: &str, percent: u8) {
@@ -382,16 +390,37 @@ fn resolve_export_format(fmt_arg: &str, out_path: Option<&Path>) -> Result<&'sta
         "svg" => Ok("svg"),
         "pdf" => Ok("pdf"),
         "dxf" => Ok("dxf"),
-        other => bail!("unsupported export format '{other}' (expected svg, pdf, or dxf)"),
+        "eps" => Ok("eps"),
+        "png" => Ok("png"),
+        other => bail!("unsupported export format '{other}' (expected svg, pdf, eps, dxf or png)"),
     }
 }
 
-fn encode_doc_format(doc: &ir::VectorDocument, fmt: &str) -> (&'static str, Vec<u8>) {
-    match fmt {
+/// Longest side of an exported PNG: enough for print and screens, whatever the source size.
+const PNG_SIDE: f32 = 2048.0;
+
+/// The result as a clean, large picture. Without a background it stays transparent.
+fn export_png(doc: &ir::VectorDocument) -> Result<Vec<u8>> {
+    use resvg::{tiny_skia, usvg};
+    let tree = usvg::Tree::from_str(&export_svg(doc), &usvg::Options::default()).context("cannot draw the result")?;
+    let size = tree.size();
+    let k = (PNG_SIDE / size.width().max(size.height())).max(1.0);
+    let side = |v: f32| (v * k).round().max(1.0) as u32;
+    let (w, h) = (side(size.width()), side(size.height()));
+    let mut map = tiny_skia::Pixmap::new(w, h).context("the result is too large for a PNG")?;
+    let scale = tiny_skia::Transform::from_scale(w as f32 / size.width(), h as f32 / size.height());
+    resvg::render(&tree, scale, &mut map.as_mut());
+    map.encode_png().context("cannot write the PNG")
+}
+
+fn encode_doc_format(doc: &ir::VectorDocument, fmt: &str) -> Result<(&'static str, Vec<u8>)> {
+    Ok(match fmt {
+        "png" => ("image/png", export_png(doc)?),
+        "eps" => ("application/postscript", export_eps(doc).into_bytes()),
         "pdf" => ("application/pdf", export_pdf(doc)),
         "dxf" => ("application/dxf; charset=utf-8", export_dxf(doc).into_bytes()),
         _ => ("image/svg+xml; charset=utf-8", export_svg(doc).into_bytes()),
-    }
+    })
 }
 
 /// Analysed images, newest last. Finding regions and edges takes most of the time; corner,
@@ -506,7 +535,11 @@ fn upload_image(req: &mut Request) -> Result<UploadPayload, ApiError> {
 fn start_job(req: &mut Request, store: &Arc<Mutex<JobStore>>) -> Result<JobStartPayload, ApiError> {
     let p: VectorizeRequestPayload = read_json(req)?;
     let image = p.image.bytes()?;
-    let job_id = store.lock().unwrap().create_job();
+    let job_id = store
+        .lock()
+        .unwrap()
+        .create_job()
+        .ok_or_else(|| ApiError(429, "Still busy with earlier images. Try again in a moment.".to_string()))?;
     let worker_id = job_id.clone();
     let store = Arc::clone(store);
     std::thread::spawn(move || {
@@ -532,7 +565,7 @@ fn export_image(req: &mut Request) -> Result<(&'static str, Vec<u8>), ApiError> 
     let run = std::panic::AssertUnwindSafe(|| draw_image(&image, &p.config, &|_, _| {}));
     let doc = std::panic::catch_unwind(run)
         .unwrap_or_else(|_| Err(anyhow!("internal error while exporting this image")))?;
-    Ok(encode_doc_format(&doc, fmt))
+    Ok(encode_doc_format(&doc, fmt)?)
 }
 
 fn answer<T: Serialize>(result: Result<T, ApiError>) -> Response<std::io::Cursor<Vec<u8>>> {
@@ -542,7 +575,22 @@ fn answer<T: Serialize>(result: Result<T, ApiError>) -> Response<std::io::Cursor
     }
 }
 
-fn handle_request(mut req: Request, store: &Arc<Mutex<JobStore>>) {
+/// Whether a request comes from our own page. Any website can make a browser send requests to
+/// this computer; those name another origin, or reach us under a foreign host name.
+fn is_own_request(req: &Request, local_only: bool) -> bool {
+    let header = |name: &'static str| req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str());
+    let host = header("Host").unwrap_or_default();
+    let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+    (!local_only || matches!(name, "127.0.0.1" | "localhost" | "[::1]"))
+        && header("Origin").is_none_or(|o| o.strip_prefix("http://") == Some(host))
+}
+
+fn handle_request(mut req: Request, store: &Arc<Mutex<JobStore>>, local_only: bool) {
+    if !is_own_request(&req, local_only) {
+        let refused = ErrorPayload { error: "Only the Vectorizer page may use this address".to_string() };
+        let _ = req.respond(json_response(403, &refused));
+        return;
+    }
     let method = req.method().clone();
     let url = req.url().split('?').next().unwrap_or("/").to_string();
 
@@ -624,10 +672,11 @@ fn bind_server(host: &str, port: Option<u16>) -> Result<(tiny_http::Server, u16)
 
 fn run_server(server: tiny_http::Server) {
     let store = Arc::new(Mutex::new(JobStore::default()));
+    let local_only = server.server_addr().to_ip().is_some_and(|a| a.ip().is_loopback());
     for req in server.incoming_requests() {
         // An export can take as long as a whole analysis; the page must still get its answers.
         let store = Arc::clone(&store);
-        std::thread::spawn(move || handle_request(req, &store));
+        std::thread::spawn(move || handle_request(req, &store, local_only));
     }
 }
 
@@ -717,7 +766,7 @@ fn main() -> Result<()> {
                 .map_err(|e| anyhow!("vectorization failed: {e}"))?;
             let runtime_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let stats = doc.structural_stats();
-            let (_ct, out_bytes) = encode_doc_format(&doc, fmt);
+            let (_ct, out_bytes) = encode_doc_format(&doc, fmt)?;
             if let Some(parent) = output.parent() {
                 if !parent.as_os_str().is_empty() {
                     fs::create_dir_all(parent)?;
@@ -777,7 +826,7 @@ fn main() -> Result<()> {
                 let doc = eng
                     .vectorize(&raster, &cfg)
                     .map_err(|e| anyhow!("vectorization failed on {}: {e}", src_path.display()))?;
-                let (_ct, out_bytes) = encode_doc_format(&doc, fmt);
+                let (_ct, out_bytes) = encode_doc_format(&doc, fmt)?;
                 let stem = src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
                 let dst_path = output_dir.join(format!("{stem}.{fmt}"));
                 fs::write(&dst_path, &out_bytes)?;
@@ -858,9 +907,13 @@ mod tests {
     }
 
     fn call(port: u16, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
+        call_with(port, method, path, body, &format!("Host: 127.0.0.1:{port}"))
+    }
+
+    fn call_with(port: u16, method: &str, path: &str, body: &[u8], headers: &str) -> (u16, Vec<u8>) {
         use std::io::Write;
         let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        write!(s, "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+        write!(s, "{method} {path} HTTP/1.0\r\n{headers}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
         s.write_all(body).unwrap();
         let mut all = Vec::new();
         s.read_to_end(&mut all).unwrap();
@@ -888,6 +941,9 @@ mod tests {
         let size: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!((size["width"].as_u64(), size["height"].as_u64()), (Some(16), Some(24)));
         let id = text(&body, "image_id");
+        // A later upload must not take its place.
+        let (_, other) = call(port, "POST", "/api/images", &png(40, 16, [20, 20, 200, 255]));
+        assert_ne!(text(&other, "image_id"), id);
 
         let (status, body) = call(port, "POST", "/api/jobs/vectorize", format!("{{\"image_id\":\"{id}\"}}").as_bytes());
         assert_eq!(status, 200);
@@ -900,13 +956,22 @@ mod tests {
         });
         let v: serde_json::Value = serde_json::from_slice(&done.expect("job finishes")).unwrap();
         assert!(v["result"]["svg"].as_str().unwrap().starts_with("<svg"));
+        assert_eq!(v["result"]["width"].as_u64(), Some(16));
 
-        for (format, start) in [("svg", "<svg"), ("pdf", "%PDF"), ("dxf", "0\nSECTION")] {
+        for (format, start) in [("svg", "<svg"), ("pdf", "%PDF"), ("eps", "%!PS-Adobe-3.0 EPSF-3.0"), ("dxf", "0\nSECTION")] {
             let ask = format!("{{\"image_id\":\"{id}\",\"format\":\"{format}\"}}");
             let (status, file) = call(port, "POST", "/api/export", ask.as_bytes());
             assert_eq!(status, 200, "{format}");
             assert!(file.starts_with(start.as_bytes()), "{format}");
         }
+        let ask = format!("{{\"image_id\":\"{id}\",\"format\":\"png\",\"config\":{{\"strip_background\":true}}}}");
+        let (status, file) = call(port, "POST", "/api/export", ask.as_bytes());
+        assert_eq!(status, 200);
+        let png = image::load_from_memory(&file).unwrap().to_rgba8();
+        assert_eq!(png.height(), 2048);
+        assert_eq!(png.get_pixel(2, 2)[3], 0, "no background");
+        let ink = png.get_pixel(png.width() / 2, png.height() / 3);
+        assert!(ink[3] == 255 && ink[0] > 150 && ink[1] < 60, "{ink:?}");
     }
 
     #[test]
@@ -919,6 +984,31 @@ mod tests {
         assert_eq!(call(port, "POST", "/api/jobs/vectorize", b"{}").0, 400);
         assert_eq!(call(port, "POST", "/api/export", b"not json").0, 400);
         assert_eq!(call(port, "GET", "/api/jobs/job_99", b"").0, 404);
+    }
+
+    #[test]
+    fn other_websites_cannot_use_the_server() {
+        let port = test_server();
+        let image = png(16, 16, [200, 20, 20, 255]);
+        let send = |headers: String| call_with(port, "POST", "/api/images", &image, &headers).0;
+        assert_eq!(send(format!("Host: localhost:{port}\r\nOrigin: http://localhost:{port}")), 200);
+        assert_eq!(send(format!("Host: 127.0.0.1:{port}\r\nOrigin: https://example.com")), 403);
+        assert_eq!(send(format!("Host: 127.0.0.1:{port}\r\nOrigin: null")), 403);
+        assert_eq!(send(format!("Host: example.com:{port}")), 403);
+    }
+
+    #[test]
+    fn running_jobs_are_limited_and_never_forgotten() {
+        let mut store = JobStore::default();
+        let running: Vec<String> = (0..MAX_RUNNING).map(|_| store.create_job().unwrap()).collect();
+        assert!(store.create_job().is_none());
+        store.finish_err(&running[1], "x".into());
+        for _ in 0..40 {
+            let id = store.create_job().unwrap();
+            store.finish_err(&id, "x".into());
+        }
+        assert!(store.jobs.len() <= 17);
+        assert!([0, 2, 3].iter().all(|&k| store.snapshot(&running[k]).is_some()));
     }
 
     #[test]

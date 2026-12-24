@@ -111,7 +111,9 @@
     <button id="copy" disabled>Copy SVG</button>
     <button data-save="svg" disabled>SVG</button>
     <button data-save="pdf" disabled>PDF</button>
+    <button data-save="eps" disabled>EPS</button>
     <button data-save="dxf" disabled>DXF</button>
+    <button data-save="png" disabled>PNG</button>
   </div>
 </header>
 
@@ -240,6 +242,7 @@ let tab = "result";
 let cam = { x: 0, y: 0, z: 1 };
 let split = 0.5, cursor = null, held = false, hover = null;
 let picked = new Set();    // selected regions
+let renumbered = false;    // a new analysis is under way that numbers regions anew
 
 // ---------------------------------------------------------------- server
 
@@ -257,11 +260,14 @@ async function answer(path, options) {
   throw Object.assign(new Error(body.error || "Request failed (" + reply.status + ")"), { code: reply.status });
 }
 
-/** Sends a request about the open image. The file itself is only sent when the server does not have it. */
+/**
+ * Sends a request about the open image and its settings as they are now; opening another image
+ * meanwhile changes nothing. The file itself is only sent when the server does not have it.
+ */
 async function ask(path, extra) {
-  const file = image;
+  const file = image, config = structuredClone(cfg);
+  let id = imageId;
   for (let retry = true; ; retry = false) {
-    let id = imageId;
     if (!id) {
       id = (await (await answer("/api/images", { method: "POST", body: file })).json()).image_id;
       if (image === file) imageId = id;
@@ -270,11 +276,11 @@ async function ask(path, extra) {
       return await answer(path, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ image_id: id, config: cfg, ...extra }),
+        body: JSON.stringify({ image_id: id, config, ...extra }),
       });
     } catch (e) {
       if (e.code !== 404 || !retry) throw e;
-      if (image === file) imageId = null;
+      id = null;
     }
   }
 }
@@ -329,7 +335,7 @@ function open(file) {
   imageId = null;
   name = (file.name || "image").replace(/\.[^.]+$/, "");
   run++;
-  doc = null; hover = null; held = false; history = []; future = [];
+  doc = null; hover = null; held = false; renumbered = false; history = []; future = [];
   picked.clear();
   cfg.edits = [];
   sheet.hidden = true;
@@ -345,6 +351,7 @@ function open(file) {
 function show(result) {
   const first = !doc;
   doc = result;
+  renumbered = false;
   for (const c of doc.contours) {
     c.path = new Path2D(c.d);
     c.closed = c.d.endsWith("Z");
@@ -383,12 +390,13 @@ function show(result) {
 }
 
 async function save(format) {
+  const target = name + "." + format;
   $("#status").textContent = "Exporting " + format.toUpperCase();
   try {
     const file = await (await ask("/api/export", { format })).blob();
     const a = document.createElement("a");
     a.href = URL.createObjectURL(file);
-    a.download = name + "." + format;
+    a.download = target;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 10000);
     $("#status").textContent = "Saved " + a.download;
@@ -408,10 +416,21 @@ function change(update) {
   redraw();
 }
 
+/** Settings that make the server look at the image again. Its regions and outlines get new ids. */
+const analysis = c => c.profile + c.strip_background;
+
+function renumber() {
+  renumbered = true;
+  picked.clear();
+  hover = null;
+}
+
 function step(from, to) {
   if (!from.length) return;
   to.push(JSON.stringify(cfg));
+  const before = analysis(cfg);
   cfg = JSON.parse(from.pop());
+  if (analysis(cfg) !== before) renumber();
   syncPanel();
   redraw();
 }
@@ -788,12 +807,12 @@ function elementPath(el) {
 const tester = document.createElement("canvas").getContext("2d");
 
 function pick(p) {
-  if (!doc) return null;
+  if (!doc || renumbered) return null;
   const x = (p.x - cam.x) / cam.z, y = (p.y - cam.y) / cam.z;
   if (tab === "regions") {
     for (let k = doc.shapes.length - 1; k >= 0; k--) {
       const s = doc.shapes[k];
-      if (!s.id || !within(s, x, y, 0)) continue;
+      if (!s.id || !within(s, x, y, 2 / cam.z)) continue;
       tester.lineWidth = Math.max(s.width, 4 / cam.z);
       if ((s.fill && tester.isPointInPath(s.path, x, y, s.rule)) || (!s.fill && tester.isPointInStroke(s.path, x, y))) {
         return { region: s.id.replace(/_seam$/, "") };
@@ -902,7 +921,7 @@ for (const el of $$("[data-cfg]")) {
     if (el.dataset.cfg === "profile" || el.dataset.cfg === "strip_background") {
       // A new analysis numbers its regions and outlines anew.
       cfg.edits = [];
-      picked.clear();
+      renumber();
     }
   });
 }
