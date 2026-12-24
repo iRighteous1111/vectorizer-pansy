@@ -31,29 +31,41 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Vectorizes a raster image (PNG/JPG/WEBP) into an SVG file.
+    /// Turns an image (PNG, JPG, WEBP) into SVG, PDF, EPS, DXF or a clean PNG.
     Vectorize {
+        /// Image to read.
         input: PathBuf,
+        /// File to write; its ending chooses the format.
         #[arg(short, long)]
         output: PathBuf,
+        /// vector_graph_ai, vector_graph, open_vectorizer, vtracer_stacked or vtracer_cutout.
         #[arg(long, default_value = "vector_graph_ai")]
         engine: String,
+        /// auto, logo, poster, photo, pixel or bw.
         #[arg(long, default_value = "auto")]
         profile: String,
+        /// Cleanup of damaged images: auto, on or off.
         #[arg(long, default_value = "auto")]
         ai: String,
+        /// Most colours to use, 2 to 64.
         #[arg(long)]
         colors: Option<usize>,
+        /// Fine detail, 0 to 1. Only for the open_vectorizer engine.
         #[arg(long, default_value_t = 0.6)]
         detail: f32,
+        /// Smoothing of outlines in pixel art and exact-colour images, 0 to 1.
         #[arg(long, default_value_t = 0.5)]
         smoothness: f32,
+        /// How far simple shapes may leave the outline in such images, in pixels.
         #[arg(long, default_value_t = 1.5)]
         tolerance: f32,
+        /// Drop spots smaller than this many pixels.
         #[arg(long, default_value_t = 4)]
         speckle: usize,
+        /// Shapes side by side instead of stacked. Only for the vtracer engines.
         #[arg(long)]
         cutout: bool,
+        /// svg, pdf, eps, dxf, png, or auto to follow the file name.
         #[arg(long, default_value = "auto")]
         format: String,
     },
@@ -62,14 +74,19 @@ enum Commands {
         input_dir: PathBuf,
         #[arg(short, long)]
         output_dir: PathBuf,
+        /// svg, pdf, eps, dxf, png, or auto to follow the file name.
         #[arg(long, default_value = "svg")]
         format: String,
+        /// vector_graph_ai, vector_graph, open_vectorizer, vtracer_stacked or vtracer_cutout.
         #[arg(long, default_value = "vector_graph_ai")]
         engine: String,
+        /// auto, logo, poster, photo, pixel or bw.
         #[arg(long, default_value = "auto")]
         profile: String,
+        /// Cleanup of damaged images: auto, on or off.
         #[arg(long, default_value = "auto")]
         ai: String,
+        /// Most colours to use, 2 to 64.
         #[arg(long)]
         colors: Option<usize>,
     },
