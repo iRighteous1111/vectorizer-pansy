@@ -583,6 +583,7 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
         final_labs = keep_l;
         if crate::style::get() == crate::style::Style::Cartoon {
             prune_edge_blends(&flat_rgb, &is_transparent, w, h, &mut final_colors, &mut final_labs);
+            add_line_inks(&flat_rgb, &is_transparent, w, h, &mut final_colors, &mut final_labs, cap);
         }
         if cfg.profile != "photo" {
             split_flat_twins(&flat_rgb, &is_transparent, w, h, &mut final_colors, &mut final_labs, cap);
@@ -615,6 +616,72 @@ pub fn perceptual_dist(x: Oklab, y: Oklab) -> f32 {
     let lm = 0.5 * (x.l + y.l);
     let k = 4.0 * ((lm / 0.45) * (lm / 0.45)).clamp(0.15, 1.0);
     (dl * dl + k * (da * da + db * db)).sqrt()
+}
+
+/// Inks of thin, faint lines. Such a line is too narrow to form a flat area and lies between the shades
+/// beside it, so clustering takes it for a blurred edge; painted in the nearest other ink, a faint
+/// grey line turns pink. The middle of a line, lighter on both sides, shows its true colour.
+fn add_line_inks(
+    flat: &[Rgba8],
+    trans: &[bool],
+    w: usize,
+    h: usize,
+    colors: &mut Vec<Rgba8>,
+    labs: &mut Vec<Oklab>,
+    cap: usize,
+) {
+    let reach = 8usize;
+    if w <= 2 * reach || h <= 2 * reach {
+        return;
+    }
+    let lum: Vec<i32> = flat.iter().map(|c| (30 * c.r as i32 + 59 * c.g as i32 + 11 * c.b as i32) / 100).collect();
+    let mut middle: Vec<(Rgba8, Oklab)> = Vec::new();
+    for y in reach..h - reach {
+        for x in reach..w - reach {
+            let i = y * w + x;
+            if trans[i] || lum[i] < 128 {
+                continue;
+            }
+            let valley = [1usize, w].iter().any(|&s| {
+                let side = |f: &dyn Fn(usize) -> usize| (3..=reach).map(|d| f(d)).map(|j| if trans[j] { 0 } else { lum[j] }).max().unwrap_or(0);
+                let lowest = (1..=2).all(|d| lum[i - d * s] >= lum[i] && lum[i + d * s] >= lum[i]);
+                // Faint lines only: the grey middle of a fine black line is not an ink.
+                lowest && (14..=60).contains(&(side(&|d| i - d * s).min(side(&|d| i + d * s)) - lum[i]))
+            });
+            if valley {
+                middle.push((flat[i], srgb_to_oklab(flat[i])));
+            }
+        }
+    }
+    let least = ((w + h) / 4).max(100);
+    for _ in 0..4 {
+        middle.retain(|m| labs.iter().all(|&l| perceptual_dist(l, m.1) > 0.045));
+        if middle.len() < least || colors.len() >= cap {
+            return;
+        }
+        // The most common shade among them.
+        let mut hist: std::collections::BTreeMap<[u8; 3], u32> = Default::default();
+        middle.iter().for_each(|(c, _)| *hist.entry([c.r >> 3, c.g >> 3, c.b >> 3]).or_default() += 1);
+        let Some((k, _)) = hist.iter().max_by_key(|e| *e.1) else { return };
+        let mut c = Rgba8::rgb(k[0] << 3 | 4, k[1] << 3 | 4, k[2] << 3 | 4);
+        let mut members = 0;
+        for _ in 0..3 {
+            let lab = srgb_to_oklab(c);
+            let near: Vec<Rgba8> = middle.iter().filter(|m| perceptual_dist(m.1, lab) < 0.04).map(|m| m.0).collect();
+            members = near.len();
+            if members == 0 {
+                return;
+            }
+            let mean = |f: fn(&Rgba8) -> u8| (near.iter().map(|c| f(c) as usize).sum::<usize>() / members) as u8;
+            c = Rgba8::rgb(mean(|c| c.r), mean(|c| c.g), mean(|c| c.b));
+        }
+        let lab = srgb_to_oklab(c);
+        if members < least || labs.iter().any(|&l| perceptual_dist(l, lab) < 0.03) {
+            return;
+        }
+        colors.push(c);
+        labs.push(lab);
+    }
 }
 
 /// Two large flat areas a hair apart, such as a white sticker on an off-white page, are two inks.
