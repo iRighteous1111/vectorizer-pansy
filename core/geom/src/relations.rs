@@ -36,10 +36,12 @@ pub struct Solved {
 pub fn parallel<T: Send, F: Fn(usize) -> T + Sync>(n: usize, f: F) -> Vec<T> {
     let threads = std::thread::available_parallelism().map_or(4, |c| c.get()).min(12).min(n.max(1));
     let next = AtomicUsize::new(0);
+    let settings = crate::style::settings();
     let mut parts: Vec<Vec<(usize, T)>> = std::thread::scope(|s| {
         let hs: Vec<_> = (0..threads)
             .map(|_| {
                 s.spawn(|| {
+                    crate::style::apply(settings);
                     let mut v = Vec::new();
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
@@ -640,6 +642,16 @@ pub fn solve_closed(contours: &[&[Point]], o: &FitOptions, switches: &[Switches]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helpers_work_with_the_style_of_their_caller() {
+        use crate::style::{self, Style};
+        style::set(Style::Cartoon);
+        style::set_scale(2);
+        assert!(parallel(32, |_| (style::get(), style::scale())).iter().all(|s| *s == (Style::Cartoon, 2)));
+        style::set(Style::Generic);
+        style::set_scale(1);
+    }
     use crate::contour::CornerMode;
 
     fn opts() -> FitOptions {

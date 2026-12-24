@@ -196,6 +196,9 @@ fn describe_edges(fitted: &[FittedEdge], vg: &VectorGraph) -> Vec<ContourInfo> {
 /// Flat artwork: exact inks, corner-first contours, symmetry and repeated shapes.
 fn prepare_flat(image: &RasterImage, config: &EngineConfig, report: &dyn Fn(&str, u8)) -> Option<Prepared> {
     report("Finding inks and regions", 15);
+    style::set(style::Style::Generic);
+    style::set_scale(1);
+    style::clear_monotone();
     let (palette, labels) = flat::segment_flat(image, config)?;
     report("Tracing shared edges", 60);
     let vg = build_vector_graph(image, &labels, &palette, config);
@@ -205,6 +208,7 @@ fn prepare_flat(image: &RasterImage, config: &EngineConfig, report: &dyn Fn(&str
         blur: labels.blur,
         reduce: labels.fine.as_ref().map_or(1, |f| f.scale) as f64,
         lines: Vec::new(),
+        style: style::settings(),
         vg,
         palette,
     }))
@@ -229,6 +233,8 @@ pub struct Outlines {
     reduce: f64,
     /// Hairlines drawn as strokes on top.
     lines: Vec<segment::LineRun>,
+    /// What the analysis ran with. Later drawings may happen on another thread.
+    style: style::Settings,
 }
 
 impl Prepared {
@@ -236,6 +242,7 @@ impl Prepared {
     pub fn draw(&self, config: &EngineConfig) -> VectorDocument {
         let mut doc = match self {
             Prepared::Outlines(o) => {
+                style::apply(o.style);
                 let mut doc = solve_contours(&o.vg, &o.palette, config, o);
                 doc.scale(1.0 / o.reduce);
                 doc
@@ -563,6 +570,7 @@ impl VectorGraphEngine {
                 blur: 0.7,
                 reduce: 1.0,
                 lines: label_map.line_runs,
+                style: style::settings(),
                 vg,
                 palette,
             }));
