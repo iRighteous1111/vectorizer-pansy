@@ -22,17 +22,29 @@ fn write_polyline(out: &mut String, pts: &[Point], closed: bool, h: f64, color24
     let flags = if closed { 1 } else { 0 };
     let _ = writeln!(out, "0\nPOLYLINE\n8\n0\n62\n7\n420\n{color24}\n66\n1\n70\n{flags}");
     for p in pts {
-        let _ = writeln!(out, "0\nVERTEX\n8\n0\n10\n{:.4}\n20\n{:.4}\n30\n0.0", p.x, h - p.y);
+        let _ = writeln!(out, "0\nVERTEX\n8\n0\n10\n{}\n20\n{}\n30\n0.0", num(p.x), num(h - p.y));
     }
     out.push_str("0\nSEQEND\n8\n0\n");
 }
 
+/// DXF R12 has no curves, so they become short lines. They leave the curve by at most this much
+/// (in pixels): far less than any cutter or printer shows, without points nobody needs.
+const FLATNESS: f64 = 0.05;
+
+/// Coordinates to a thousandth of a pixel. Keeps one decimal, as some readers expect a real number.
+fn num(v: f64) -> String {
+    let s = format!("{v:.3}");
+    let s = s.trim_end_matches('0');
+    let s = if s.ends_with('.') { format!("{s}0") } else { s.to_string() };
+    if s == "-0.0" { "0.0".to_string() } else { s }
+}
+
 fn sample_cubic(p0: Point, c1: Point, c2: Point, p3: Point, out: &mut Vec<Point>) {
-    let chord = (p3.x - p0.x).hypot(p3.y - p0.y);
-    let ctrl_len = (c1.x - p0.x).hypot(c1.y - p0.y)
-        + (c2.x - c1.x).hypot(c2.y - c1.y)
-        + (p3.x - c2.x).hypot(p3.y - c2.y);
-    let steps = ((ctrl_len + chord) * 0.4).ceil().clamp(6.0, 48.0) as usize;
+    // n equal steps stay within max|B''| / (8 n^2), and |B''| is at most 6 times the larger bend
+    // of the control polygon.
+    let bend = |a: Point, b: Point, c: Point| (a.x - 2.0 * b.x + c.x).hypot(a.y - 2.0 * b.y + c.y);
+    let m = bend(p0, c1, c2).max(bend(c1, c2, p3));
+    let steps = (6.0 * m / (8.0 * FLATNESS)).sqrt().ceil().clamp(1.0, 256.0) as usize;
     for k in 1..=steps {
         let t = k as f64 / steps as f64;
         let mt = 1.0 - t;
@@ -45,6 +57,14 @@ fn sample_cubic(p0: Point, c1: Point, c2: Point, p3: Point, out: &mut Vec<Point>
             p0.y * a + c1.y * b + c2.y * c + p3.y * d,
         ));
     }
+}
+
+/// Steps for a part of an ellipse with the larger radius `r`.
+fn arc_steps(r: f64, angle: f64) -> usize {
+    if r <= FLATNESS {
+        return 1;
+    }
+    (angle / (2.0 * (1.0 - FLATNESS / r).acos())).ceil().clamp(1.0, 1024.0) as usize
 }
 
 /// Seam underlays (`vg_N_seam`) are strokes that hide anti-aliasing gaps between neighbours on
@@ -66,10 +86,10 @@ pub fn export_dxf(doc: &VectorDocument) -> String {
             Primitive::Circle { cx, cy, r } => {
                 let _ = writeln!(
                     out,
-                    "0\nCIRCLE\n8\n0\n62\n7\n420\n{color24}\n10\n{:.4}\n20\n{:.4}\n30\n0.0\n40\n{:.4}",
-                    cx,
-                    h - cy,
-                    r
+                    "0\nCIRCLE\n8\n0\n62\n7\n420\n{color24}\n10\n{}\n20\n{}\n30\n0.0\n40\n{}",
+                    num(*cx),
+                    num(h - cy),
+                    num(*r)
                 );
             }
             Primitive::Ellipse {
@@ -81,7 +101,7 @@ pub fn export_dxf(doc: &VectorDocument) -> String {
             } => {
                 let th = rotation_deg.to_radians();
                 let (ct, st) = (th.cos(), th.sin());
-                let steps = 64usize;
+                let steps = arc_steps(rx.max(*ry), 2.0 * std::f64::consts::PI).max(8);
                 let mut pts = Vec::with_capacity(steps);
                 for i in 0..steps {
                     let a = 2.0 * std::f64::consts::PI * (i as f64) / (steps as f64);
@@ -118,8 +138,9 @@ pub fn export_dxf(doc: &VectorDocument) -> String {
                         (x + r_x, y + r_y, std::f64::consts::PI, 1.5 * std::f64::consts::PI),
                     ];
                     for (cx, cy, a0, a1) in corners {
-                        for k in 0..=6 {
-                            let a = a0 + (a1 - a0) * (k as f64 / 6.0);
+                        let steps = arc_steps(r_x.max(r_y), a1 - a0);
+                        for k in 0..=steps {
+                            let a = a0 + (a1 - a0) * (k as f64 / steps as f64);
                             pts.push(Point::new(cx + r_x * a.cos(), cy + r_y * a.sin()));
                         }
                     }
@@ -149,14 +170,8 @@ pub fn export_dxf(doc: &VectorDocument) -> String {
                             cur = to;
                         }
                         PathSegment::QuadTo { ctrl, to } => {
-                            for k in 1..=8 {
-                                let t = k as f64 / 8.0;
-                                let mt = 1.0 - t;
-                                cur_pts.push(Point::new(
-                                    mt * mt * cur.x + 2.0 * mt * t * ctrl.x + t * t * to.x,
-                                    mt * mt * cur.y + 2.0 * mt * t * ctrl.y + t * t * to.y,
-                                ));
-                            }
+                            let third = |a: Point| Point::new(a.x + (ctrl.x - a.x) * 2.0 / 3.0, a.y + (ctrl.y - a.y) * 2.0 / 3.0);
+                            sample_cubic(cur, third(cur), third(to), to, &mut cur_pts);
                             cur = to;
                         }
                         PathSegment::CubicTo { ctrl1, ctrl2, to } => {

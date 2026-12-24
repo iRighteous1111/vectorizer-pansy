@@ -418,7 +418,55 @@ mod tests {
 
         let dxf = export_dxf(&doc);
         assert_eq!(dxf.matches("0\nPOLYLINE\n").count(), 3, "two squares and one drawn line");
-        assert!(dxf.contains("10\n5.0000\n"), "the drawn line must stay");
+        assert!(dxf.contains("10\n5.0\n"), "the drawn line must stay");
         assert!(export_svg(&doc).contains("vg_0_seam"), "the SVG still needs the underlay");
+    }
+
+    /// Points of the only polyline in a DXF, with Y down again.
+    fn dxf_points(doc: &VectorDocument) -> Vec<Point> {
+        let dxf = export_dxf(doc);
+        assert_eq!(dxf.matches("0\nPOLYLINE\n").count(), 1);
+        dxf.split("0\nVERTEX\n")
+            .skip(1)
+            .map(|v| {
+                let f: Vec<&str> = v.lines().collect();
+                Point::new(f[3].parse().unwrap(), doc.height - f[5].parse::<f64>().unwrap())
+            })
+            .collect()
+    }
+
+    /// Curves become as many lines as they need: one when straight, enough when large.
+    #[test]
+    fn dxf_lines_follow_curves_closely_without_waste() {
+        let one = |primitive| {
+            let mut doc = VectorDocument::new(1000.0, 1000.0);
+            doc.shapes.push(Shape::solid(None, primitive, Rgba8::rgb(0, 0, 0)));
+            dxf_points(&doc)
+        };
+        let cubic = |c1: Point, c2: Point, to: Point| {
+            let from = Point::new(100.0, 100.0);
+            one(Primitive::Path {
+                segments: vec![PathSegment::MoveTo { to: from }, PathSegment::CubicTo { ctrl1: c1, ctrl2: c2, to }],
+            })
+        };
+        assert_eq!(cubic(Point::new(200.0, 100.0), Point::new(300.0, 100.0), Point::new(400.0, 100.0)).len(), 2);
+
+        // Middle of every line against the shape it stands for.
+        let off = |pts: &[Point], centre: Point, r: f64| {
+            pts.windows(2)
+                .map(|w| (r - (0.5 * (w[0].x + w[1].x) - centre.x).hypot(0.5 * (w[0].y + w[1].y) - centre.y)).abs())
+                .fold(0.0, f64::max)
+        };
+        let k = 0.5522847 * 400.0;
+        let quarter = cubic(Point::new(100.0 + k, 100.0), Point::new(500.0, 500.0 - k), Point::new(500.0, 500.0));
+        // The cubic itself is 0.03% of the radius away from a true circle.
+        assert!(off(&quarter, Point::new(100.0, 500.0), 400.0) < 0.05 + 0.0003 * 400.0 + 0.002);
+
+        let ring = one(Primitive::Ellipse { cx: 500.0, cy: 500.0, rx: 400.0, ry: 400.0, rotation_deg: 0.0 });
+        assert!(off(&ring, Point::new(500.0, 500.0), 400.0) < 0.052);
+
+        let card = one(Primitive::Rect { x: 0.0, y: 0.0, width: 800.0, height: 800.0, rx: 200.0, ry: 200.0 });
+        let corner: Vec<Point> = card.into_iter().filter(|p| p.x <= 200.001 && p.y <= 200.001).collect();
+        assert!(corner.len() > 8 && off(&corner, Point::new(200.0, 200.0), 200.0) < 0.052);
     }
 }
