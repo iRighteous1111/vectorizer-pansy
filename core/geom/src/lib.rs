@@ -60,9 +60,6 @@ fn should_supersample(image: &RasterImage, config: &EngineConfig) -> bool {
     if config.profile == "pixel" || image.exact_palette_size(64).is_some() {
         return false;
     }
-    if let Ok(v) = std::env::var("VZ_UPSCALE") {
-        return v == "2";
-    }
     let (w, h) = (image.width as u64, image.height as u64);
     if w.max(h) > 1200 || w * h > 1_200_000 || w < 8 || h < 8 {
         return false;
@@ -371,7 +368,7 @@ fn solve_contours(
         };
         match fit {
             Some(f) => (f.edge, f.corners),
-            None => (fit_graph_edge(e, config, unit > 1.0, None, false), Vec::new()),
+            None => (fit_graph_edge(e, config, unit > 1.0, false), Vec::new()),
         }
     });
 
@@ -493,11 +490,8 @@ impl VectorGraphEngine {
                 // restores edge contrast lost to upsampling.
                 // Cartoons: flat inks need no edge boost, and the overshoot would invent
                 // tinted halo colours (grey parts turning lilac/green).
-                let default_amount = if style::get() == style::Style::Cartoon { 0.0 } else { 0.45 };
-                let amount: f32 =
-                    std::env::var("VZ_SHARP").ok().and_then(|v| v.parse().ok()).unwrap_or(default_amount);
-                if amount > 0.0 {
-                    up = smooth::unsharp(&up, amount);
+                if style::get() != style::Style::Cartoon {
+                    up = smooth::unsharp(&up, 0.45);
                 }
             }
             style::set_scale(2);
@@ -580,7 +574,7 @@ impl VectorGraphEngine {
         let mut fitted_edges: Vec<FittedEdge> = vg
             .edges
             .iter()
-            .map(|e| fit_graph_edge(e, config, is_noisy, None, palette.exact))
+            .map(|e| fit_graph_edge(e, config, is_noisy, palette.exact))
             .collect();
         report("Optimizing sub-pixel edge coverage", 93);
         optimize_fitted_edges(image, &vg.edges, &mut fitted_edges, &palette, is_pixel_mode);
@@ -1081,7 +1075,7 @@ mod tests {
         let mut fitted: Vec<FittedEdge> = vg
             .edges
             .iter()
-            .map(|e| fit_graph_edge(e, &cfg, false, None, false))
+            .map(|e| fit_graph_edge(e, &cfg, false, false))
             .collect();
         let before = fitted.clone();
         optimize_fitted_edges(&img, &vg.edges, &mut fitted, &palette, false);

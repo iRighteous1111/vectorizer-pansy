@@ -694,9 +694,6 @@ pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, L
         );
     }
     if !flat {
-        if std::env::var("VZ_GUESS").is_ok() {
-            std::process::exit(0); // TUNING
-        }
         return None;
     }
 
@@ -739,16 +736,6 @@ pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, L
 
     dissolve_fringes(&mut labels, &seed, &wp, &cw, &cv, w, h, sigma);
 
-    if let Ok(f) = std::env::var("VZ_GUESS") {
-        // TUNING
-        let mut o = format!("P6 {w} {h} 255\n").into_bytes();
-        labels.iter().for_each(|&l| {
-            let c = rgb8(col[l as usize]);
-            o.extend([c.r, c.g, c.b])
-        });
-        std::fs::write(f, o).ok();
-        std::process::exit(0);
-    }
     // 6. Exact layout on a finer grid.
     let raw: Vec<C3> = raw_px.iter().map(|&c| work(c)).collect();
     // Grain, judged away from clipped black and white where it cannot show.
@@ -769,7 +756,7 @@ pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, L
     }
     let task = crate::refine::Task { width: w, height: h, image: &raw, inks: &cw, guess: &labels, blur, noise };
     let clock = std::time::Instant::now();
-    let mut fine = crate::refine::cached(&task, scale, 300); // TUNING
+    let mut fine = crate::refine::reconstruct(&task, scale, 300);
     if debug {
         eprintln!("layout {:.1}s", clock.elapsed().as_secs_f32());
     }
@@ -937,12 +924,6 @@ fn unify_strokes(
             }
         };
         let fits: Vec<(f32, u16)> = cand.iter().map(|&k| (fit(k) + prior(k), k)).collect();
-        if std::env::var("VZ_STROKES").is_ok() && comp.len() > 60 {
-            // TUNING
-            let mut f = fits.clone();
-            f.sort_by(|a, b| a.0.total_cmp(&b.0));
-            eprintln!("stroke at {},{} n={} used={used:?} mixed={mixed:.1} fits={:?}", s % w, s / w, comp.len(), &f[..f.len().min(4)]);
-        }
         // Among real inks that fit about equally well, the best fit counts.
         let limit = if thinned { 0.7 * tol } else { (1.6 * mixed + 1.0).max(0.5 * tol) };
         let mut good: Vec<(f32, u16)> = fits.iter().copied().filter(|f| f.0 < limit && !weak(f.1)).collect();
@@ -966,9 +947,6 @@ fn unify_strokes(
                 let part: Vec<usize> = comp.iter().copied().filter(|&i| ink[i] == u).step_by((n / 200).max(1)).collect();
                 let f = |c: u16| ink_fit(part.iter().copied(), &[], cv[c as usize], &fills, base, vp, vary, cv, smeared).0;
                 let common = f(k);
-                if std::env::var("VZ_STROKES").is_ok() {
-                    eprintln!("part {u} n={n} common {k}={common:.2} {:?}", fits.iter().map(|x| (x.1, f(x.1))).filter(|x| x.1 < common + 3.0).collect::<Vec<_>>()); // TUNING
-                }
                 let by_fills = (0..fills.n).map(|n| f(fills.l[n])).fold(f32::MAX, f32::min);
                 if !next_to(u) && !next_to(k) && by_fills < common + 0.7 {
                     // Just more of the fills around.

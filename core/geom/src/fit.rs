@@ -1,5 +1,5 @@
 use crate::graph::GraphEdge;
-use ir::{EngineConfig, PathSegment, Point, StructureHints};
+use ir::{EngineConfig, PathSegment, Point};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FittedSegment {
@@ -210,12 +210,11 @@ fn walk_arc(pts: &[Point], start: usize, dir: isize, target_dist: f64, is_closed
     None
 }
 
-/// Curvature-excess multi-scale arc-length corner detector combining sub-pixel geometry with AI hints.
+/// Curvature-excess multi-scale arc-length corner detector on sub-pixel geometry.
 fn detect_corners(
     pts: &[Point],
     is_closed: bool,
     smoothness: f32,
-    hints: Option<&StructureHints>,
     thresh_offset: f64,
 ) -> Vec<usize> {
     let n = pts.len();
@@ -335,14 +334,6 @@ fn detect_corners(
         let mut score = (raw_angs[i] - base_curv * 0.75).max(0.0);
         if fine_angs[i] >= 65.0 && mid_angles[i] >= 55.0 {
             score = score.max(mid_angles[i] * 0.95);
-        }
-        if let Some(h) = hints {
-            let c_prob = h.sample_corner(pts[i].x, pts[i].y);
-            if c_prob > 0.45 && raw_angs[i] >= 24.0 {
-                score += (c_prob as f64 - 0.35) * 28.0;
-            } else if c_prob < 0.12 {
-                score *= 0.85;
-            }
         }
         scores[i] = score;
     }
@@ -747,25 +738,6 @@ pub(crate) fn reparameterize(pts: &[Point], u: &mut [f64], bez: (Point, Point, P
     }
 }
 
-fn mean_straight_prob(pts: &[Point], hints: Option<&StructureHints>) -> Option<f32> {
-    let h = hints?;
-    if pts.is_empty() {
-        return None;
-    }
-    let idxs = [
-        0,
-        pts.len() / 4,
-        pts.len() / 2,
-        (3 * pts.len()) / 4,
-        pts.len() - 1,
-    ];
-    let sum: f32 = idxs
-        .iter()
-        .map(|&i| h.sample_straight(pts[i].x, pts[i].y))
-        .sum();
-    Some(sum / idxs.len() as f32)
-}
-
 fn estimate_start_tangent(pts: &[Point]) -> Point {
     let base = normalize(sub(pts[1], pts[0]));
     let weights = [1.0, 0.8, 0.6, 0.4];
@@ -819,7 +791,6 @@ fn fit_cubic_span(
     t_hat2: Point,
     tol: f64,
     depth: usize,
-    hints: Option<&StructureHints>,
     hard_edged: bool,
     out: &mut Vec<FittedSegment>,
 ) {
@@ -844,11 +815,7 @@ fn fit_cubic_span(
     // Noise scatters both sides of a straight edge; a gentle arc sits consistently on one side.
     let mean_bias = (signed_sum / (n - 2).max(1) as f64).abs();
     let span_turn = dot(t_hat1, scale(t_hat2, -1.0)).clamp(-1.0, 1.0).acos().to_degrees();
-    let line_factor = match mean_straight_prob(pts, hints) {
-        Some(p) if p > 0.75 => 0.58,
-        Some(p) if p < 0.30 => 0.30,
-        _ => 0.42,
-    };
+    let line_factor = 0.42;
     // Straight runs must come out as true lines: a sub-0.2px threshold lets compression
     // noise turn every straight stroke into a chain of slightly bent cubics (visible wobble).
     let line_thresh = if depth == 0 && hard_edged {
@@ -942,7 +909,6 @@ fn fit_cubic_span(
         t_center_rev,
         tol,
         depth + 1,
-        hints,
         hard_edged,
         out,
     );
@@ -952,7 +918,6 @@ fn fit_cubic_span(
         t_hat2,
         tol,
         depth + 1,
-        hints,
         hard_edged,
         out,
     );
@@ -1240,7 +1205,6 @@ fn fit_closed_single(
     max_fair_disp: f64,
     fair_iters: usize,
     tol: f64,
-    hints: Option<&StructureHints>,
     hard_edged: bool,
 ) -> FittedEdge {
     let n = pts.len();
@@ -1262,7 +1226,7 @@ fn fit_closed_single(
         }
     };
     let mut segments = Vec::new();
-    fit_cubic_span(&loop_pts, t1, t2, tol, 0, hints, hard_edged, &mut segments);
+    fit_cubic_span(&loop_pts, t1, t2, tol, 0, hard_edged, &mut segments);
     let start = loop_pts[0];
     let simplified = simplify_segments(start, segments, tol);
     FittedEdge {
@@ -1272,12 +1236,11 @@ fn fit_closed_single(
 }
 
 /// Fits a `GraphEdge` (either an open junction-to-junction span or a closed loop)
-/// into crisp lines and G1-continuous cubic Béziers, guided by optional AI structure hints.
+/// into crisp lines and G1-continuous cubic Béziers.
 pub fn fit_graph_edge(
     edge: &GraphEdge,
     cfg: &EngineConfig,
     is_noisy: bool,
-    hints: Option<&StructureHints>,
     hard_edged: bool,
 ) -> FittedEdge {
     if cfg.profile == "pixel" {
@@ -1335,14 +1298,14 @@ pub fn fit_graph_edge(
 
     // Weak candidates (lower threshold) catch obtuse corners beside curved edges; they are kept
     // only if the leg-based reconstruction below confirms them.
-    let strong = detect_corners(pts, edge.is_closed, cfg.smoothness, hints, 0.0);
+    let strong = detect_corners(pts, edge.is_closed, cfg.smoothness, 0.0);
     // Cartoons: only clearly drawn corners survive; weak candidates on wobbly curves are what
     // makes outlines look bumpy.
     let weak_offset = match crate::style::get() {
         crate::style::Style::Cartoon | crate::style::Style::Anime => -4.0,
         _ => -13.0,
     };
-    let corners = detect_corners(pts, edge.is_closed, cfg.smoothness, hints, weak_offset);
+    let corners = detect_corners(pts, edge.is_closed, cfg.smoothness, weak_offset);
     let n = pts.len();
     let is_strong = |c: usize| -> bool {
         strong.iter().any(|&sc| {
@@ -1352,7 +1315,7 @@ pub fn fit_graph_edge(
     };
 
     if edge.is_closed && corners.len() == 1 && !edge.touches_border && n >= 10 {
-        return fit_closed_single(pts, corners[0], max_fair_disp, fair_iters, tol, hints, hard_edged);
+        return fit_closed_single(pts, corners[0], max_fair_disp, fair_iters, tol, hard_edged);
     }
 
     // Arc-length bookkeeping so each corner knows how much room its legs have.
@@ -1482,7 +1445,7 @@ pub fn fit_graph_edge(
             fillets.push(1.3);
         }
         if edge.is_closed && corners.len() == 1 {
-            return fit_closed_single(pts, corners[0], max_fair_disp, fair_iters, tol, hints, hard_edged);
+            return fit_closed_single(pts, corners[0], max_fair_disp, fair_iters, tol, hard_edged);
         }
     }
 
@@ -1557,7 +1520,7 @@ pub fn fit_graph_edge(
         };
         let t1 = infos[k].map(|ci| ci.fwd).unwrap_or_else(|| leg_tangent(&faired, false));
         let t2 = infos[k1].map(|ci| ci.back).unwrap_or_else(|| leg_tangent(&faired, true));
-        fit_cubic_span(&faired, t1, t2, tol, 0, hints, hard_edged, &mut segments);
+        fit_cubic_span(&faired, t1, t2, tol, 0, hard_edged, &mut segments);
     }
 
     let start = corner_pt(0);
