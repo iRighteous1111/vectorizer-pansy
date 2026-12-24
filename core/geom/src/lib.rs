@@ -1363,4 +1363,35 @@ mod tests {
         let sky = paint(&|_, y, r| Rgba8::rgb(40 + y as u8 + r, 90 + (y * 0.8) as u8 + r, 200 + r));
         assert!(VectorGraphEngine.prepare_flat(&sky, &EngineConfig::default(), None).is_none());
     }
+
+    /// Hairlines of two inks that cross each other stay whole and keep their own colours.
+    #[test]
+    fn crossing_hairlines_keep_their_inks() {
+        let (navy, red, white) = (Rgba8::rgb(17, 24, 39), Rgba8::rgb(220, 38, 38), Rgba8::rgb(255, 255, 255));
+        let img = render_cutout(160, 160, |x, y| {
+            let on = |v: f64| v.abs() < 0.6;
+            let r = (x - 80.0).hypot(y - 80.0);
+            Some(if on(x - 80.0) && (12.0..148.0).contains(&y) || on((x - y) / 2f64.sqrt()) && (30.0..130.0).contains(&x) {
+                red
+            } else if [20.0, 34.0, 48.0, 62.0].iter().any(|c| on(r - c)) {
+                navy
+            } else {
+                white
+            })
+        });
+        let config = EngineConfig::default();
+        let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("flat artwork").draw(&config);
+        let near = |c: &str, want: Rgba8| {
+            let c = Rgba8::from_hex(c).unwrap();
+            c.r.abs_diff(want.r).max(c.g.abs_diff(want.g)).max(c.b.abs_diff(want.b)) < 24
+        };
+        let used = fills(&doc);
+        assert!(used.iter().all(|c| [navy, red, white].iter().any(|w| near(c, *w))), "{used:?}");
+        let reds: Vec<&Shape> = doc
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.fill, Some(FillStyle::Solid(c)) if near(&c.to_hex_rgb(), red)))
+            .collect();
+        assert_eq!(reds.len(), 1, "one connected cross, no dashes: {used:?}");
+    }
 }

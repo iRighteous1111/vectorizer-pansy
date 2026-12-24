@@ -526,7 +526,8 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, Lab
     }
 
     // Clean artwork is perfectly even; compression leaves a faint ripple.
-    if hist[1..=8].iter().sum::<usize>() * 20 > calm {
+    let compressed = hist[1..=8].iter().sum::<usize>() * 20 > calm;
+    if compressed {
         merge_echoes(&mut seed, &col, &labs, &core, w, h);
     }
 
@@ -654,6 +655,17 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, Lab
             // The strongest pixels show the ink most purely.
             let mut strong = comp.clone();
             strong.sort_by(|&a, &b| base[b].1.total_cmp(&base[a].1));
+            // Where a stroke crosses one that is already known, its pixels show both inks.
+            let crossed = |i: usize| {
+                let (x, y) = (i % w, i / w);
+                (y.saturating_sub(1)..=(y + 1).min(h - 1)).any(|yy| (x.saturating_sub(1)..=(x + 1).min(w - 1)).any(|xx| ink[yy * w + xx] != NONE))
+            };
+            if round > 0 && !faint && !compressed {
+                let alone: Vec<usize> = strong.iter().copied().filter(|&i| !crossed(i)).collect();
+                if alone.len() >= 6 {
+                    strong = alone;
+                }
+            }
             let top = &strong[..(strong.len() / 5).clamp(1, 40)];
             let mut peak = [0f32; 3];
             for &i in top {
@@ -862,7 +874,7 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, Lab
     });
     let mut labels: Vec<u16> = rows.into_iter().flatten().collect();
 
-    dissolve_fringes(&mut labels, &seed, &wp, &cw, &cv, w, h, sigma);
+    dissolve_fringes(&mut labels, &seed, &wp, &cw, &cv, w, h, sigma, if compressed { 0.16 } else { 0.05 });
 
     // 6. Exact layout on a finer grid.
     let raw: Vec<C3> = raw_px.iter().map(|&c| work(c)).collect();
@@ -1076,7 +1088,7 @@ fn unify_strokes(
                 let f = |c: u16| ink_fit(part.iter().copied(), &[], cv[c as usize], &fills, base, vp, vary, cv, smeared).0;
                 let common = f(k);
                 let by_fills = (0..fills.n).map(|n| f(fills.l[n])).fold(f32::MAX, f32::min);
-                if !next_to(u) && !next_to(k) && by_fills < common + 0.7 {
+                if !next_to(u) && !next_to(k) && by_fills < (common + 0.7).min(tol) {
                     // Just more of the fills around.
                     own[u as usize] = NONE;
                 } else if let Some(b) = fits.iter().map(|x| (f(x.1), x.1)).min_by(|a, b| a.0.total_cmp(&b.0)) {
@@ -1110,8 +1122,10 @@ fn unify_strokes(
 }
 
 /// Slivers between two fills whose colour is just a mixture of both are edge blur, not drawing:
-/// their pixels go to whichever side they show more of.
-fn dissolve_fringes(labels: &mut [u16], seed: &[u16], wp: &[C3], cw: &[C3], cv: &[C3], w: usize, h: usize, sigma: f32) {
+/// their pixels go to whichever side they show more of. `slack` is how far, as a share of the
+/// contrast, a mixture may be off: compression shifts colours, clean blur does not.
+#[allow(clippy::too_many_arguments)]
+fn dissolve_fringes(labels: &mut [u16], seed: &[u16], wp: &[C3], cw: &[C3], cv: &[C3], w: usize, h: usize, sigma: f32, slack: f32) {
     for _ in 0..2 {
         let old = labels.to_vec();
         let mut seen = vec![false; labels.len()];
@@ -1186,7 +1200,7 @@ fn dissolve_fringes(labels: &mut [u16], seed: &[u16], wp: &[C3], cw: &[C3], cv: 
                 }
             };
             let (_, e) = mix(cv[l as usize], cv[a], cv[b]);
-            if e < 10.0 + 0.16 * d2(cv[a], cv[b]).sqrt() {
+            if e < 10.0 + slack * d2(cv[a], cv[b]).sqrt() {
                 for i in comp {
                     labels[i] = if mix(wp[i], cw[a], cw[b]).0 >= 0.5 { a as u16 } else { b as u16 };
                 }
