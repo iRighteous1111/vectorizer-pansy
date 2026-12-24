@@ -387,4 +387,38 @@ mod tests {
         assert!(dxf.contains("0\nPOLYLINE\n"));
         assert!(dxf.trim_end().ends_with("EOF"));
     }
+
+    /// Seam underlays only hide anti-aliasing gaps on screen. In a DXF they are an extra
+    /// toolpath on top of the outline, while drawn hairlines are real geometry.
+    #[test]
+    fn dxf_skips_seam_underlays_but_keeps_drawn_lines() {
+        let line = |id: &str, x: f64| Shape {
+            id: Some(id.into()),
+            primitive: Primitive::Path {
+                segments: vec![
+                    PathSegment::MoveTo { to: Point::new(x, 10.0) },
+                    PathSegment::LineTo { to: Point::new(x, 50.0) },
+                ],
+            },
+            fill: None,
+            fill_rule: FillRule::NonZero,
+            stroke: Some(ir::StrokeStyle { color: Rgba8::rgb(10, 20, 30), width: 0.9 }),
+        };
+        let square = |id: &str, x: f64| {
+            let points = vec![
+                Point::new(x, 10.0),
+                Point::new(x + 20.0, 10.0),
+                Point::new(x + 20.0, 50.0),
+                Point::new(x, 50.0),
+            ];
+            Shape::solid(Some(id.into()), Primitive::Polygon { points }, Rgba8::rgb(200, 30, 40))
+        };
+        let mut doc = VectorDocument::new(64.0, 64.0);
+        doc.shapes = vec![square("vg_0", 10.0), line("vg_0_seam", 30.0), square("vg_1", 30.0), line("line_0", 5.0)];
+
+        let dxf = export_dxf(&doc);
+        assert_eq!(dxf.matches("0\nPOLYLINE\n").count(), 3, "two squares and one drawn line");
+        assert!(dxf.contains("10\n5.0000\n"), "the drawn line must stay");
+        assert!(export_svg(&doc).contains("vg_0_seam"), "the SVG still needs the underlay");
+    }
 }
