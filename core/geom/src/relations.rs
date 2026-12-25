@@ -35,7 +35,7 @@ pub struct Solved {
 
 /// Runs `f` for `0..n` on all cores, keeping the order of the results.
 pub fn parallel<T: Send, F: Fn(usize) -> T + Sync>(n: usize, f: F) -> Vec<T> {
-    let threads = std::thread::available_parallelism().map_or(4, |c| c.get()).min(n.max(1));
+    let threads = ir::threads().min(n.max(1));
     let next = AtomicUsize::new(0);
     let settings = crate::style::settings();
     let mut parts: Vec<Vec<(usize, T)>> = std::thread::scope(|s| {

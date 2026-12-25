@@ -101,6 +101,14 @@ impl FillStyle {
     }
 }
 
+/// Threads to work with: one per processor, or `VZ_THREADS` when several drawings are made side by
+/// side. The result does not depend on it.
+pub fn threads() -> usize {
+    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let wanted = || std::env::var("VZ_THREADS").ok()?.parse().ok().filter(|&n: &usize| n > 0);
+    *COUNT.get_or_init(|| wanted().unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |c| c.get())))
+}
+
 /// A colour that changes evenly across a shape, in document coordinates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Gradient {
@@ -113,7 +121,9 @@ pub struct Gradient {
 #[serde(rename_all = "snake_case")]
 pub enum GradientKind {
     Linear { from: Point, to: Point },
-    Radial { center: Point, radius: f64 },
+    /// Rings around a point. `radius` is measured along the direction `angle` (in degrees); across
+    /// it the rings are `ratio` times as wide, so 1 gives circles.
+    Radial { center: Point, radius: f64, ratio: f64, angle: f64 },
 }
 
 impl Gradient {
@@ -124,7 +134,11 @@ impl Gradient {
                 let (dx, dy) = (to.x - from.x, to.y - from.y);
                 ((p.x - from.x) * dx + (p.y - from.y) * dy) / (dx * dx + dy * dy).max(1e-12)
             }
-            GradientKind::Radial { center, radius } => (p.x - center.x).hypot(p.y - center.y) / radius.max(1e-9),
+            GradientKind::Radial { center, radius, ratio, angle } => {
+                let (sin, cos) = angle.to_radians().sin_cos();
+                let (x, y) = (p.x - center.x, p.y - center.y);
+                (x * cos + y * sin).hypot((y * cos - x * sin) / ratio.max(1e-9)) / radius.max(1e-9)
+            }
         }
     }
 
@@ -156,7 +170,7 @@ impl Gradient {
                 by(from);
                 by(to);
             }
-            GradientKind::Radial { center, radius } => {
+            GradientKind::Radial { center, radius, .. } => {
                 by(center);
                 *radius *= s;
             }

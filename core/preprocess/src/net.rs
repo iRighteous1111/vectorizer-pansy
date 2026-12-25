@@ -299,11 +299,7 @@ pub(crate) fn conv3x3(layer: &ConvLayer, input: &[f32], h: usize, w: usize, leak
     let out_c = layer.out_c;
     let mut out = vec![0.0f32; out_c * plane];
 
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(out_c)
-        .max(1);
+    let threads = ir::threads().min(out_c).max(1);
     let use_parallel = out_c * plane >= 16_384 && threads > 1;
 
     if !use_parallel {

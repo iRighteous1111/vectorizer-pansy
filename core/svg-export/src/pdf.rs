@@ -106,9 +106,17 @@ pub(crate) fn shading(g: &Gradient) -> String {
     );
     let (kind, coords) = match g.kind {
         GradientKind::Linear { from, to } => (2, format!("{} {} {} {}", fmt(from.x), fmt(from.y), fmt(to.x), fmt(to.y))),
-        GradientKind::Radial { center: c, radius } => (3, format!("{x} {y} 0 {x} {y} {}", fmt(radius), x = fmt(c.x), y = fmt(c.y))),
+        // Placed by `placing`, because a shading only knows circles.
+        GradientKind::Radial { radius, .. } => (3, format!("0 0 0 0 0 {}", fmt(radius))),
     };
     format!("<< /ShadingType {kind} /ColorSpace /DeviceRGB /Coords [{coords}] /Function {function} /Extend [true true] >>")
+}
+
+/// The operator that moves, turns and squashes the circles of a radial shading into place.
+fn placing(g: &Gradient) -> String {
+    let GradientKind::Radial { center, ratio, angle, .. } = g.kind else { return String::new() };
+    let (sin, cos) = angle.to_radians().sin_cos();
+    format!("{cos:.6} {sin:.6} {:.6} {:.6} {} {} cm\n", -sin * ratio, cos * ratio, fmt(center.x), fmt(center.y))
 }
 
 fn write_pdf_shape(out: &mut String, shape: &Shape, gradients: &[&Gradient]) {
@@ -210,7 +218,7 @@ fn write_pdf_shape(out: &mut String, shape: &Shape, gradients: &[&Gradient]) {
         if outline.is_some() {
             out.insert_str(start, "q\n");
         }
-        let _ = writeln!(out, "{clip} n\n/Sh{k} sh\nQ");
+        let _ = writeln!(out, "{clip} n\n{}/Sh{k} sh\nQ", placing(g));
         if let Some(path) = outline {
             let _ = write!(out, "{path}S\nQ\n");
         }

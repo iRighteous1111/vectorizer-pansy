@@ -1448,6 +1448,52 @@ mod tests {
         assert!((center.x - 55.0).hypot(center.y - 50.0) < 2.0, "{center:?}");
     }
 
+    fn blend(a: Rgba8, b: Rgba8, t: f64) -> Rgba8 {
+        let mix = |p: u8, q: u8| (p as f64 + (q as f64 - p as f64) * t.clamp(0.0, 1.0)).round() as u8;
+        Rgba8::rgb(mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b))
+    }
+
+    /// Rings that are squashed and turned are measured as what they are.
+    #[test]
+    fn squashed_rings_become_an_elliptical_gradient() {
+        let (sin, cos) = 30f64.to_radians().sin_cos();
+        let img = render_cutout(160, 160, |x, y| {
+            let (u, v) = (x - 85.0, y - 75.0);
+            let t = (u * cos + v * sin).hypot((v * cos - u * sin) / 0.5) / 120.0;
+            let inside = (x - 80.0).hypot(y - 80.0) < 62.0;
+            Some(if inside { blend(Rgba8::rgb(255, 230, 120), Rgba8::rgb(150, 20, 60), t) } else { Rgba8::rgb(255, 255, 255) })
+        });
+        let config = EngineConfig::default();
+        let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("a ball").draw(&config);
+        let g = gradients(&doc);
+        assert_eq!((g.len(), doc.shapes.len()), (1, 1), "{:?}", fills(&doc));
+        let ir::GradientKind::Radial { center, ratio, angle, .. } = g[0].kind else { panic!("{:?}", g[0].kind) };
+        assert!((center.x - 85.0).hypot(center.y - 75.0) < 1.5 && (ratio - 0.5).abs() < 0.03, "{:?}", g[0].kind);
+        assert!((angle - 30.0).rem_euclid(180.0).min((30.0 - angle).rem_euclid(180.0)) < 2.0, "{angle}");
+    }
+
+    /// Two gradients that touch, and run into each other without an edge at one end, stay two.
+    #[test]
+    fn touching_gradients_are_told_apart() {
+        let (blue, navy, sky) = (Rgba8::rgb(40, 130, 255), Rgba8::rgb(0, 60, 190), Rgba8::rgb(150, 220, 255));
+        let img = render_cutout(200, 200, |x, y| {
+            let inside = (20.0..180.0).contains(&x) && (20.0..180.0).contains(&y);
+            let shade = if y < 100.0 { blend(blue, sky, (x - 20.0) / 160.0) } else { blend(blue, navy, (x - 20.0) / 160.0) };
+            Some(if inside { shade } else { Rgba8::rgb(255, 255, 255) })
+        });
+        let config = EngineConfig::default();
+        let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("two gradients").draw(&config);
+        assert_eq!((gradients(&doc).len(), doc.shapes.len()), (2, 2), "{:?}", fills(&doc));
+        for (p, want) in [((160.0, 60.0), blend(blue, sky, 0.875)), ((160.0, 140.0), blend(blue, navy, 0.875))] {
+            let at = Point::new(p.0, p.1);
+            let near = |g: &&ir::Gradient| {
+                let c = g.color_at(g.position(at));
+                c.r.abs_diff(want.r).max(c.g.abs_diff(want.g)).max(c.b.abs_diff(want.b)) <= 6
+            };
+            assert!(gradients(&doc).iter().any(near), "nothing like {want:?} at {p:?}");
+        }
+    }
+
     /// Resizing leaves black text a unit or two off here and there. That is still one black.
     #[test]
     fn nearly_black_is_black() {

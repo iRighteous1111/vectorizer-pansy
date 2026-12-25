@@ -17,6 +17,8 @@ const FREE: u32 = u32::MAX;
 /// Misfit (root mean square, in colour levels) that rounding explains in a clean picture.
 /// Compression adds its own; it is judged by how restless calm areas are.
 const FIT: f64 = 4.0;
+/// How much further off a gradient may be where nothing explains an area better.
+const LOOSE: f64 = 2.2;
 
 struct Area {
     pixels: Vec<u32>,
@@ -51,8 +53,9 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
     let px: Vec<C3> = img.rgba.chunks_exact(4).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
     let (calm, limit) = calm_pixels(&px, w, h)?;
     let fit = FIT * (limit as f64 / 8.0).min(2.2);
-    let (areas, id) = connected(&px, &calm, limit, w, h);
+    let (mut areas, mut id) = connected(&px, &calm, limit, w, h);
     let small = (total / 4000).max(24);
+    divide(&mut areas, &mut id, &px, w, h, limit, fit);
     let mut order: Vec<usize> = (0..areas.len()).filter(|&a| areas[a].pixels.len() >= small).collect();
     order.sort_by_key(|&a| std::cmp::Reverse(areas[a].pixels.len()));
 
@@ -77,8 +80,7 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
             continue;
         }
         // Plain, give or take the noise.
-        let g = Gradient { kind: GradientKind::Radial { center: Point::new(0.0, 0.0), radius: 1.0 }, stops: vec![(0.0, rgb(area.mean)); 2] };
-        if area.spread < 12.0 || misfit(&g, area, &px, w) < fit {
+        if is_plain(area, &px, w, fit) {
             continue;
         }
         match measure(area, &px, w, fit) {
@@ -101,6 +103,14 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
             // What fits all of them together may fit none of them.
             if !rest.iter().any(|&a| field_of[a] as usize == fields.len() - 1) {
                 fields.pop();
+            }
+        }
+    }
+    for &a in rest.iter().filter(|&&a| areas[a].pixels.len() >= large) {
+        if field_of[a] == FREE {
+            if let Some(g) = measure(&areas[a], &px, w, LOOSE * fit) {
+                field_of[a] = fields.len() as u32;
+                fields.push(g);
             }
         }
     }
@@ -261,7 +271,13 @@ fn calm_pixels(px: &[C3], w: usize, h: usize) -> Option<(Vec<bool>, f32)> {
     }
     let m = low.len() / 2;
     let limit = (2.0 * *low.select_nth_unstable_by(m, f32::total_cmp).1 + 6.0).clamp(8.0, 22.0);
-    let calm: Vec<bool> = all.iter().map(|&r| r <= limit).collect();
+    // A steep gradient changes a lot from pixel to pixel, but in even steps. Edges never do.
+    let even = |i: usize| {
+        let (x, y) = (i % w, i / w);
+        let straight = |d: usize| (1..=2).all(|n| (0..3).all(|c| (px[i - n * d][c] + px[i + n * d][c] - 2.0 * px[i][c]).abs() <= 3.0));
+        x >= 2 && y >= 2 && x + 2 < w && y + 2 < h && [1, w, w + 1, w - 1].into_iter().all(straight)
+    };
+    let calm: Vec<bool> = all.iter().enumerate().map(|(i, &r)| r <= limit || limit <= 10.0 && r <= 32.0 && even(i)).collect();
     (calm.iter().filter(|c| **c).count() * 10 >= px.len() * 4).then_some((calm, limit))
 }
 
@@ -293,6 +309,231 @@ fn connected(px: &[C3], calm: &[bool], limit: f32, w: usize, h: usize) -> (Vec<A
     (areas, id)
 }
 
+fn is_plain(area: &Area, px: &[C3], w: usize, fit: f64) -> bool {
+    let kind = GradientKind::Linear { from: Point::new(0.0, 0.0), to: Point::new(1.0, 0.0) };
+    area.spread < 12.0 || misfit(&Gradient { kind, stops: vec![(0.0, rgb(area.mean)); 2] }, area, px, w) < fit
+}
+
+/// Splits areas in which several gradients meet without a clear edge into one area for each.
+fn divide(areas: &mut Vec<Area>, id: &mut [u32], px: &[C3], w: usize, h: usize, limit: f32, fit: f64) {
+    let large = (px.len() / 400).max(120);
+    let mixed = |a: &Area| a.pixels.len() >= 2 * large && !is_plain(a, px, w, fit) && measure(a, px, w, fit).is_none();
+    let split = |a: usize| {
+        if !mixed(&areas[a]) {
+            return Vec::new();
+        }
+        let parts = pieces(&areas[a], px, w, h, limit, fit);
+        // Better one or two gradients that are a few levels off than bands.
+        if parts.is_empty() && measure(&areas[a], px, w, LOOSE * fit).is_none() { pieces(&areas[a], px, w, h, limit, LOOSE * fit) } else { parts }
+    };
+    let found = crate::relations::parallel(areas.len(), split);
+    for (a, parts) in found.into_iter().enumerate().filter(|f| f.1.len() > 1) {
+        for (k, part) in parts.into_iter().enumerate() {
+            let slot = if k == 0 { a } else { areas.len() };
+            part.iter().for_each(|&i| id[i as usize] = slot as u32);
+            let part = Area::of(part, px);
+            if k == 0 {
+                areas[a] = part;
+            } else {
+                areas.push(part);
+            }
+        }
+    }
+}
+
+/// The parts of an area that one gradient or plain colour each explains. Empty when it takes too
+/// many of them, like in a photo.
+fn pieces(area: &Area, px: &[C3], w: usize, h: usize, limit: f32, fit: f64) -> Vec<Vec<u32>> {
+    const MOST: usize = 12;
+    const NONE: u8 = u8::MAX;
+    const OUT: u8 = u8::MAX - 1;
+    let (x0, x1) = area.pixels.iter().fold((w, 0), |m, &i| (m.0.min(i as usize % w), m.1.max(i as usize % w)));
+    let (y0, y1) = area.pixels.iter().fold((h, 0), |m, &i| (m.0.min(i as usize / w), m.1.max(i as usize / w)));
+    // A frame of one pixel around it saves all checks for the border.
+    let (bw, bh) = (x1 - x0 + 3, y1 - y0 + 3);
+    let inner = |i: u32| (i as usize / w - y0 + 1) * bw + (i as usize % w - x0 + 1);
+    let outer = |j: usize| ((j / bw + y0 - 1) * w + (j % bw + x0 - 1)) as u32;
+    let mut part = vec![OUT; bw * bh];
+    area.pixels.iter().for_each(|&i| part[inner(i)] = NONE);
+    let step = if limit <= 10.0 { 4.0 } else { limit };
+    let least = (area.pixels.len() / 100).max(60);
+    let mut covered = 0;
+    let mut count = 0u8;
+    let mut tried = vec![false; bw * bh];
+    while covered * 50 < area.pixels.len() * 49 {
+        // Start in the middle of the widest free spot.
+        let room = room_inside(&part, bw, |j, p| p == NONE && !tried[j]);
+        let (seed, &wide) = room.iter().enumerate().max_by_key(|r| (r.1, std::cmp::Reverse(r.0))).unwrap();
+        if wide < 4 {
+            break;
+        }
+        // Never start here again, whatever comes of it.
+        let done = (wide as usize - 1).min(6);
+        for y in seed / bw - done..=seed / bw + done {
+            tried[y * bw + seed % bw - done..=y * bw + seed % bw + done].fill(true);
+        }
+        let mut best: Option<(Vec<u32>, Reach)> = None;
+        let mut r = (wide as usize - 1).min(24);
+        while r >= 3 {
+            let (sx, sy) = (seed % bw, seed / bw);
+            let square = (sy - r..=sy + r).flat_map(|y| (sx - r..=sx + r).map(move |x| outer(y * bw + x))).collect();
+            let square = Area::of(square, px);
+            if let Some(g) = explain(&square, px, w, fit) {
+                best = Some((square.pixels, g));
+                break;
+            }
+            r /= 2;
+        }
+        let Some((mut pixels, mut model)) = best else { continue };
+        // Grow as far as the colours go on like that, measuring again on the way.
+        for _ in 0..24 {
+            let reach = (pixels.len() as f64).sqrt() * 0.6 + 4.0;
+            let next = flood(&pixels, &part, bw, NONE, reach, |j, k| {
+                let (i, from) = (outer(j) as usize, outer(k) as usize);
+                (0..3).all(|c| (px[i][c] - px[from][c]).abs() <= step) && model.off(i as u32, px, w) < 2.0 * fit
+            }, &inner, &outer);
+            if next.len() * 50 <= pixels.len() * 51 {
+                break;
+            }
+            let next = Area::of(next, px);
+            let Some(g) = explain(&next, px, w, fit) else { break };
+            (pixels, model) = (next.pixels, g);
+        }
+        pixels.iter().for_each(|&i| tried[inner(i)] = true);
+        if pixels.len() < least {
+            continue;
+        }
+        if count as usize == MOST {
+            return Vec::new();
+        }
+        pixels.iter().for_each(|&i| part[inner(i)] = count);
+        covered += pixels.len();
+        count += 1;
+    }
+    if count < 2 || covered * 10 < area.pixels.len() * 9 {
+        return Vec::new();
+    }
+    // What is left goes to the part next to it, and frayed borders are straightened.
+    let around = [1, bw as isize, -1, -(bw as isize)];
+    let mut queue: Vec<usize> = (0..part.len()).filter(|&j| part[j] < OUT).collect();
+    let mut q = 0;
+    while q < queue.len() {
+        let j = queue[q];
+        q += 1;
+        for k in around.map(|d| j.wrapping_add_signed(d)) {
+            if part[k] == NONE {
+                part[k] = part[j];
+                queue.push(k);
+            }
+        }
+    }
+    for _ in 0..3 {
+        let old = part.clone();
+        for &i in &area.pixels {
+            let j = inner(i);
+            if part[j] >= OUT || around.iter().all(|&d| old[j.wrapping_add_signed(d)] == old[j]) {
+                continue;
+            }
+            let mut votes = [0u8; MOST];
+            for y in (j / bw).saturating_sub(2)..=(j / bw + 2).min(bh - 1) {
+                for x in (j % bw).saturating_sub(2)..=(j % bw + 2).min(bw - 1) {
+                    if old[y * bw + x] < OUT {
+                        votes[old[y * bw + x] as usize] += 1;
+                    }
+                }
+            }
+            let most = (0..MOST).max_by_key(|&k| votes[k]).unwrap();
+            if votes[most] > votes[old[j] as usize] {
+                part[j] = most as u8;
+            }
+        }
+    }
+    let mut parts = vec![Vec::new(); count as usize];
+    area.pixels.iter().filter(|&&i| part[inner(i)] < OUT).for_each(|&i| parts[part[inner(i)] as usize].push(i));
+    parts.retain(|p| !p.is_empty());
+    parts
+}
+
+/// A gradient that goes on beyond the pixels it was measured on.
+struct Reach {
+    inside: Gradient,
+    beyond: Gradient,
+}
+
+impl Reach {
+    fn off(&self, i: u32, px: &[C3], w: usize) -> f64 {
+        let t = self.inside.position(spot(i, w));
+        let off = |g: &Gradient| {
+            let c = g.rgb_at(t);
+            ((0..3).map(|k| (c[k] - px[i as usize][k] as f64).powi(2)).sum::<f64>() / 3.0).sqrt()
+        };
+        let near = off(&self.inside);
+        if (0.0..=1.0).contains(&t) { near } else { near.min(off(&self.beyond)) }
+    }
+}
+
+fn explain(area: &Area, px: &[C3], w: usize, fit: f64) -> Option<Reach> {
+    let kind = GradientKind::Linear { from: Point::new(0.0, 0.0), to: Point::new(1.0, 0.0) };
+    let plain = Gradient { kind, stops: vec![(0.0, rgb(area.mean)); 2] };
+    let slope = area.pixels.iter().step_by((area.pixels.len() / 6000).max(1)).map(|&i| (spot(i, w), px[i as usize])).collect::<Vec<_>>();
+    // A small spot of a gradient looks plain; its slope tells where the colours go from there.
+    let line = linear_axis(&slope).and_then(|kind| blend(kind, &slope, 0.0)).filter(|g| misfit(g, area, px, w) < fit);
+    let flat = misfit(&plain, area, px, w);
+    let inside = match line {
+        Some(g) if misfit(&g, area, px, w) < 0.8 * flat => g,
+        _ if flat < fit => return Some(Reach { beyond: plain.clone(), inside: plain }),
+        _ => measure(area, px, w, fit)?,
+    };
+    let stops = &inside.stops;
+    let far = |a: (f64, Rgba8), t: f64| {
+        // Judged by a stretch, not by two stops that may lie side by side.
+        let (at, back) = (inside.rgb_at(a.0), inside.rgb_at(a.0 + if t > a.0 { -0.3 } else { 0.3 }));
+        let u = (t - a.0).abs() / 0.3;
+        (t, rgb(std::array::from_fn(|c| (at[c] + (at[c] - back[c]) * u) as f32)))
+    };
+    let mut beyond = Gradient { kind: inside.kind, stops: stops.clone() };
+    beyond.stops.insert(0, far(stops[0], stops[0].0 - 0.6));
+    beyond.stops.push(far(stops[stops.len() - 1], stops[stops.len() - 1].0 + 0.6));
+    Some(Reach { inside, beyond })
+}
+
+/// How far each free pixel is from the nearest one that is not, in rings.
+fn room_inside(part: &[u8], bw: usize, free: impl Fn(usize, u8) -> bool) -> Vec<u16> {
+    let mut d: Vec<u16> = part.iter().enumerate().map(|(j, &p)| if free(j, p) { u16::MAX - 1 } else { 0 }).collect();
+    for j in bw..d.len() {
+        if d[j] > 0 {
+            d[j] = d[j].min(d[j - 1].min(d[j - bw]).min(d[j - bw - 1]).min(d[j - bw + 1]) + 1);
+        }
+    }
+    for j in (0..d.len() - bw).rev() {
+        if d[j] > 0 {
+            d[j] = d[j].min(d[j + 1].min(d[j + bw]).min(d[j + bw - 1]).min(d[j + bw + 1]) + 1);
+        }
+    }
+    d
+}
+
+/// The free pixels that can be reached from a set of pixels in up to `reach` allowed steps.
+/// Pixels of the set that are no longer allowed themselves are left out.
+#[allow(clippy::too_many_arguments)]
+fn flood(from: &[u32], part: &[u8], bw: usize, free: u8, reach: f64, allowed: impl Fn(usize, usize) -> bool, inner: &impl Fn(u32) -> usize, outer: &impl Fn(usize) -> u32) -> Vec<u32> {
+    let mut seen = vec![false; part.len()];
+    let mut queue: Vec<(usize, u32)> = from.iter().map(|&i| (inner(i), 0)).filter(|q| allowed(q.0, q.0)).collect();
+    queue.iter().for_each(|q| seen[q.0] = true);
+    let mut q = 0;
+    while q < queue.len() {
+        let (j, n) = queue[q];
+        q += 1;
+        for k in [j + 1, j - 1, j + bw, j - bw] {
+            if part[k] == free && !seen[k] && (n as f64) < reach && allowed(k, j) {
+                seen[k] = true;
+                queue.push((k, n + 1));
+            }
+        }
+    }
+    queue.into_iter().map(|q| outer(q.0)).collect()
+}
+
 fn rgb(c: C3) -> Rgba8 {
     let q = c.map(|v| v.round().clamp(0.0, 255.0) as u8);
     Rgba8::rgb(q[0], q[1], q[2])
@@ -321,14 +562,18 @@ fn measure(area: &Area, px: &[C3], w: usize, fit: f64) -> Option<Gradient> {
     let from_mean = |c: &C3| d2(*c, area.mean) as f64 / 3.0;
     let changes = pts.iter().map(|p| from_mean(&p.1)).sum::<f64>() / pts.len() as f64;
     let fit = fit.min((0.2 * changes).sqrt());
-    let candidates = [linear_axis(&pts), radial_centre(area, px, w)];
-    let scored = candidates.into_iter().flatten().filter_map(|kind| {
+    let line = linear_axis(&pts).and_then(|kind| with_stops(kind, &pts));
+    let line = line.map(|g| (0.85 * misfit(&g, area, px, w), g));
+    // Rings are only worth a look where a line is not good enough.
+    let rings = if line.as_ref().is_some_and(|l| l.0 < 0.3 * fit) { [None, None] } else { rings(area, px, w).map(|k| k.map(|k| settle_rings(k, &pts))) };
+    // A radial gradient with a centre far away is as good as linear, and linear is simpler. So
+    // are circles compared to ellipses.
+    let rings = rings.into_iter().flatten().filter_map(|kind| {
         let g = with_stops(kind, &pts)?;
-        let e = misfit(&g, area, px, w);
-        // A radial gradient with a centre far away is as good as linear, and linear is simpler.
-        let price = if matches!(g.kind, GradientKind::Linear { .. }) { 0.85 * e } else { e };
-        (e < fit).then_some((price, g))
+        let round = matches!(kind, GradientKind::Radial { ratio, .. } if ratio == 1.0);
+        Some((misfit(&g, area, px, w) * if round { 0.92 } else { 1.0 }, g))
     });
+    let scored = line.into_iter().chain(rings).filter(|s| misfit(&s.1, area, px, w) < fit);
     scored.min_by(|a, b| a.0.total_cmp(&b.0)).map(|s| s.1)
 }
 
@@ -375,11 +620,16 @@ fn linear_axis(pts: &[(Point, C3)]) -> Option<GradientKind> {
     (hi - lo > 4.0).then(|| GradientKind::Linear { from: at(lo), to: at(hi) })
 }
 
-/// Point from which the colour changes in all directions: where the local slopes meet.
-fn radial_centre(area: &Area, px: &[C3], w: usize) -> Option<GradientKind> {
+/// Circles and ellipses along which the colour stays the same, judged by the local slopes: those
+/// are square to the rings.
+fn rings(area: &Area, px: &[C3], w: usize) -> [Option<GradientKind>; 2] {
     let inside: crate::HashSet<u32> = area.pixels.iter().copied().collect();
     let reach = ((area.pixels.len() as f64).sqrt() / 16.0).clamp(2.0, 12.0) as u32;
-    let (mut a11, mut a12, mut a22, mut b1, mut b2) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    let size = (area.pixels.len() as f64).sqrt();
+    let middle = spot(area.pixels[area.pixels.len() / 2], w);
+    // Rows of `row * [bx, by, e, f] = right`, summed up. The rings are the level lines of a
+    // quadratic form around (bx, by) with e = (xx - yy) / 2 and f = xy, where xx + yy = 2.
+    let mut m = [[0.0f64; 5]; 4];
     for &i in area.pixels.iter().step_by((area.pixels.len() / 3000).max(1)) {
         let row = reach * w as u32;
         if (i % w as u32) < reach || i < row {
@@ -391,31 +641,117 @@ fn radial_centre(area: &Area, px: &[C3], w: usize) -> Option<GradientKind> {
         }
         let at = |j: u32, c: usize| px[j as usize][c] as f64;
         let slope = |c: usize| (at(q[1], c) - at(q[0], c), at(q[3], c) - at(q[2], c));
-        let (nx, ny) = (0..3).map(slope).max_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)))?;
+        let (nx, ny) = (0..3).map(slope).max_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1))).unwrap();
         if nx.hypot(ny) < 2.0 {
             continue;
         }
-        // The centre lies on the line through the pixel along its slope.
         let p = spot(i, w);
-        let (u, v) = (-ny, nx);
-        let d = u * p.x + v * p.y;
-        a11 += u * u;
-        a12 += u * v;
-        a22 += v * v;
-        b1 += u * d;
-        b2 += v * d;
+        let (x, y) = ((p.x - middle.x) / size, (p.y - middle.y) / size);
+        let line = [ny, -nx, -(ny * x + nx * y), nx * x - ny * y, ny * x - nx * y];
+        for (r, sums) in m.iter_mut().enumerate() {
+            (0..5).for_each(|c| sums[c] += line[r] * line[c]);
+        }
     }
-    let det = a11 * a22 - a12 * a12;
-    if det <= 1e-3 * (a11 + a22).powi(2) {
-        return None;
+    let place = |bx: f64, by: f64, e: f64, f: f64| {
+        let (xx, yy) = (1.0 + e, 1.0 - e);
+        let det = xx * yy - f * f;
+        // The two widths of the rings; the wider one gives the direction.
+        let bend = e.hypot(f);
+        if det <= 0.0 || bend >= 0.99 {
+            return None;
+        }
+        let center = Point::new(middle.x + size * (bx * yy - by * f) / det, middle.y + size * (by * xx - bx * f) / det);
+        let ratio = ((1.0 - bend) / (1.0 + bend)).sqrt();
+        let angle = (0.5 * (-f).atan2(-e)).to_degrees();
+        widest(GradientKind::Radial { center, radius: 1.0, ratio, angle }, area.pixels.iter().map(|&i| spot(i, w)))
+    };
+    let circle = solve([[m[0][0], m[0][1], m[0][4]], [m[1][0], m[1][1], m[1][4]]]).and_then(|s| place(s[0], s[1], 0.0, 0.0));
+    let ellipse = solve(m).and_then(|s| place(s[0], s[1], s[2], s[3]));
+    [circle, ellipse]
+}
+
+/// The same rings with a radius that reaches all points.
+fn widest(kind: GradientKind, pts: impl Iterator<Item = Point>) -> Option<GradientKind> {
+    let GradientKind::Radial { center, ratio, angle, .. } = kind else { return Some(kind) };
+    let ruler = Gradient { kind: GradientKind::Radial { center, radius: 1.0, ratio, angle }, stops: Vec::new() };
+    let radius = pts.map(|p| ruler.position(p)).fold(0.0, f64::max);
+    (radius > 4.0 && radius < 1e5).then_some(GradientKind::Radial { center, radius, ratio, angle })
+}
+
+/// Moves the rings to where the colours along them are most alike.
+fn settle_rings(kind: GradientKind, pts: &[(Point, C3)]) -> GradientKind {
+    let few: Vec<(Point, C3)> = pts.iter().step_by((pts.len() / 1500).max(1)).copied().collect();
+    let GradientKind::Radial { center, radius, ratio, angle } = kind else { return kind };
+    let make = |v: [f64; 4]| {
+        let ratio = if ratio == 1.0 { 1.0 } else { v[2].clamp(0.05, 1.0) };
+        widest(GradientKind::Radial { center: Point::new(v[0], v[1]), radius, ratio, angle: v[3] }, few.iter().map(|p| p.0))
+    };
+    // How much the colours differ within narrow rings.
+    let uneven = |kind: Option<GradientKind>| {
+        let Some(kind) = kind else { return f64::MAX };
+        const RINGS: usize = 40;
+        let ruler = Gradient { kind, stops: Vec::new() };
+        let mut sums = [[0.0f64; 5]; RINGS];
+        let mut squares = 0.0;
+        let at = |p: Point| (ruler.position(p) * RINGS as f64).min(RINGS as f64 - 1.0);
+        for (p, c) in &few {
+            let t = at(*p);
+            let s = &mut sums[t as usize];
+            (0..3).for_each(|k| s[k] += c[k] as f64);
+            s[3] += 1.0;
+            squares += c.iter().map(|&v| (v as f64).powi(2)).sum::<f64>();
+        }
+        squares - sums.iter().filter(|s| s[3] > 0.0).map(|s| (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]) / s[3]).sum::<f64>()
+    };
+    let mut at = [center.x, center.y, ratio, angle];
+    let mut e = uneven(make(at));
+    let mut size = [radius * 0.08, radius * 0.08, 0.08, 6.0];
+    for _ in 0..12 {
+        let mut better = false;
+        for k in 0..if ratio == 1.0 { 2 } else { 4 } {
+            for d in [size[k], -size[k]] {
+                let mut next = at;
+                next[k] += d;
+                let f = uneven(make(next));
+                if f < e {
+                    (at, e, better) = (next, f, true);
+                    break;
+                }
+            }
+        }
+        if !better {
+            size = size.map(|s| s * 0.5);
+        }
     }
-    let center = Point::new((b1 * a22 - b2 * a12) / det, (b2 * a11 - b1 * a12) / det);
-    let radius = area.pixels.iter().map(|&i| spot(i, w)).map(|p| (p.x - center.x).hypot(p.y - center.y)).fold(0.0, f64::max);
-    (radius > 4.0).then_some(GradientKind::Radial { center, radius })
+    make(at).and_then(|k| widest(k, pts.iter().map(|p| p.0))).unwrap_or(kind)
+}
+
+/// Solves a few linear equations; `None` when they do not settle the answer.
+fn solve<const N: usize, const M: usize>(mut m: [[f64; M]; N]) -> Option<[f64; N]> {
+    let whole = (0..N).map(|k| m[k][k]).sum::<f64>();
+    for k in 0..N {
+        let best = (k..N).max_by(|&a, &b| m[a][k].abs().total_cmp(&m[b][k].abs()))?;
+        m.swap(k, best);
+        if m[k][k].abs() <= 1e-7 * whole {
+            return None;
+        }
+        let top = m[k];
+        for (r, row) in m.iter_mut().enumerate().filter(|r| r.0 != k) {
+            let _ = r;
+            let u = row[k] / top[k];
+            (k..M).for_each(|c| row[c] -= u * top[c]);
+        }
+    }
+    Some(std::array::from_fn(|k| m[k][M - 1] / m[k][k]))
 }
 
 /// Reads the colours along the gradient and keeps as few stops as describe them.
 fn with_stops(kind: GradientKind, pts: &[(Point, C3)]) -> Option<Gradient> {
+    blend(kind, pts, 12.0)
+}
+
+/// `least` is the change of colour from which on it counts as a gradient.
+fn blend(kind: GradientKind, pts: &[(Point, C3)], least: f64) -> Option<Gradient> {
     const BINS: usize = 48;
     let ruler = Gradient { kind, stops: vec![(0.0, Rgba8::rgb(0, 0, 0)), (1.0, Rgba8::rgb(0, 0, 0))] };
     let mut sums = vec![[0.0f64; 5]; BINS];
@@ -445,7 +781,7 @@ fn with_stops(kind: GradientKind, pts: &[(Point, C3)]) -> Option<Gradient> {
     let jump = |a: &[f64; 3], b: &[f64; 3]| (0..3).map(|k| (a[k] - b[k]).abs()).fold(0.0, f64::max);
     let steepest = line.windows(3).map(|v| jump(&v[0].1, &v[2].1)).fold(0.0, f64::max);
     let whole = line.iter().map(|v| jump(&line[0].1, &v.1)).fold(0.0, f64::max);
-    if whole < 12.0 || steepest > 0.4 * whole {
+    if whole < least || least > 0.0 && steepest > 0.4 * whole {
         return None;
     }
 

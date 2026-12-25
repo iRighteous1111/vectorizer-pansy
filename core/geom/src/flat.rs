@@ -343,7 +343,8 @@ fn read_painted(img: &RasterImage, painted: crate::gradient::Flattened, cfg: &En
     }
     let (mut palette, map) = segment_opaque(&painted.image, cfg)?;
     let scale = map.fine.as_ref().map_or(1, |f| f.scale) as f64;
-    for (c, mut g) in painted.fields {
+    for &(c, ref g) in &painted.fields {
+        let mut g = g.clone();
         let l = srgb_to_oklab(rgb8(c));
         let k = nearest(l, &palette.oklab);
         if oklab_distance(l, palette.oklab[k]) < 0.03 {
@@ -351,11 +352,41 @@ fn read_painted(img: &RasterImage, painted: crate::gradient::Flattened, cfg: &En
             palette.gradients.push((k, g));
         }
     }
+    recolour(&mut palette, &map, img, &painted.image);
     // The page can only be filled with one colour; a gradient behind everything is a shape.
     if !cfg.strip_background && palette.gradients.iter().any(|g| Some(g.0) == palette.background_idx) {
         palette.background_idx = None;
     }
     Some((palette, map))
+}
+
+/// Inks found only where gradients were painted over are mixtures with a stand-in. Their shapes
+/// get the colour that is really there.
+fn recolour(palette: &mut Palette, map: &LabelMap, img: &RasterImage, painted: &RasterImage) {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let s = map.width / w.max(1);
+    if s == 0 || map.labels.len() != w * s * h * s {
+        return;
+    }
+    // One look per pixel, at its middle.
+    let labels = (0..w * h).map(|i| map.labels[(i / w * s + s / 2) * map.width + i % w * s + s / 2]);
+    // Pixels, those painted over, and the sum of their real colours.
+    let mut seen = vec![(0usize, 0usize, [0u64; 3]); palette.colors.len()];
+    for ((l, a), b) in labels.zip(img.rgba.chunks_exact(4)).zip(painted.rgba.chunks_exact(4)) {
+        let Some(s) = seen.get_mut(l as usize) else { continue };
+        s.0 += 1;
+        if a != b {
+            s.1 += 1;
+            (0..3).for_each(|c| s.2[c] += a[c] as u64);
+        }
+    }
+    for (k, (all, over, sum)) in seen.into_iter().enumerate() {
+        if over * 2 > all && palette.clear_idx != Some(k) && palette.gradients.iter().all(|g| g.0 != k) {
+            let c = sum.map(|v| (v as f64 / over as f64).round() as u8);
+            palette.colors[k] = Rgba8::rgb(c[0], c[1], c[2]);
+            palette.oklab[k] = srgb_to_oklab(palette.colors[k]);
+        }
+    }
 }
 
 fn segment_opaque(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, LabelMap)> {
@@ -935,7 +966,7 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, Lab
     }
     let task = crate::refine::Task { width: w, height: h, image: &raw, inks: &cw, guess: &labels, blur, noise };
     let clock = std::time::Instant::now();
-    let mut fine = crate::refine::reconstruct(&task, scale, 300);
+    let mut fine = crate::refine::reconstruct(&task, scale, 150);
     if debug {
         eprintln!("layout {:.1}s", clock.elapsed().as_secs_f32());
     }

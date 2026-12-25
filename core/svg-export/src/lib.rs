@@ -162,9 +162,19 @@ fn write_gradient(out: &mut String, k: usize, g: &Gradient) {
             "linearGradient",
             format!("x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"", fmt_num(from.x), fmt_num(from.y), fmt_num(to.x), fmt_num(to.y)),
         ),
-        GradientKind::Radial { center, radius } => {
+        GradientKind::Radial { center, radius, ratio, .. } if ratio == 1.0 => {
             ("radialGradient", format!("cx=\"{}\" cy=\"{}\" r=\"{}\"", fmt_num(center.x), fmt_num(center.y), fmt_num(radius)))
         }
+        GradientKind::Radial { center, radius, ratio, angle } => (
+            "radialGradient",
+            format!(
+                "cx=\"0\" cy=\"0\" r=\"{}\" gradientTransform=\"translate({} {}) rotate({}) scale(1 {ratio:.4})\"",
+                fmt_num(radius),
+                fmt_num(center.x),
+                fmt_num(center.y),
+                fmt_num(angle)
+            ),
+        ),
     };
     let _ = write!(out, "    <{tag} id=\"gradient_{k}\" gradientUnits=\"userSpaceOnUse\" {place}>");
     // Without a stop the shape would vanish; every format paints it black instead.
@@ -592,6 +602,15 @@ mod tests {
         let close = Gradient { kind: across, stops: vec![(0.0, red), (0.500001, red), (0.500004, blue), (0.999999, blue), (1.0, red)] };
         doc.shapes[0].fill = Some(FillStyle::Gradient(close));
         assert!(String::from_utf8_lossy(&export_pdf(&doc)).contains("/Bounds [0.5]"));
+
+        // Squashed rings, turned by a quarter: 40 up and down, 10 to the sides.
+        let rings = GradientKind::Radial { center: Point::new(30.0, 60.0), radius: 40.0, ratio: 0.25, angle: 90.0 };
+        let rings = Gradient { kind: rings, stops: vec![(0.0, red), (1.0, blue)] };
+        assert!((rings.position(Point::new(30.0, 100.0)) - 1.0).abs() < 1e-9 && (rings.position(Point::new(40.0, 60.0)) - 1.0).abs() < 1e-9);
+        doc.shapes[0].fill = Some(FillStyle::Gradient(rings));
+        assert!(export_svg(&doc).contains("cx=\"0\" cy=\"0\" r=\"40\" gradientTransform=\"translate(30 60) rotate(90) scale(1 0.2500)\""));
+        let placed = "0.000000 1.000000 -0.250000 0.000000 30 60 cm\n/Sh0 sh";
+        assert!(String::from_utf8_lossy(&export_pdf(&doc)).contains(placed) && export_eps(&doc).contains(placed));
 
         let empty = Gradient { kind: across, stops: Vec::new() };
         doc.shapes[0].fill = Some(FillStyle::Gradient(empty));
