@@ -912,6 +912,26 @@ fn finish(mut edge: FittedEdge, marks: Vec<(usize, CornerMark, f64, f64)>, close
     ContourFit { edge, corners }
 }
 
+/// A fit made of straight sides only; corners are rounded where the options ask for it.
+pub fn from_polygon(p: &[Point], closed: bool, o: &FitOptions) -> ContourFit {
+    let n = p.len();
+    let mut to: Vec<Point> = p[1..].to_vec();
+    if closed {
+        to.push(p[0]);
+    }
+    let last = if closed { to.len() } else { to.len() - 1 };
+    let marks = (0..last)
+        .map(|k| {
+            let (a, b, c) = (p[k], to[k], p[(k + 2) % n]);
+            let sharp = override_at(o, b, 2.0 * o.px).unwrap_or(!matches!(o.mode, CornerMode::Round));
+            let radius = if sharp { 0.0 } else { 2.4 * o.px * o.radius };
+            (k, CornerMark { p: b, sharp, radius }, radius, angle_between(sub(b, a), sub(c, b)))
+        })
+        .collect();
+    let edge = FittedEdge { start: p[0], segments: to.into_iter().map(|to| FittedSegment::Line { to }).collect() };
+    finish(edge, marks, closed)
+}
+
 fn step_for(pts: &[Point], closed: bool, unit: f64) -> f64 {
     let mut total: f64 = pts.windows(2).map(|w| dist(w[0], w[1])).sum();
     if closed {

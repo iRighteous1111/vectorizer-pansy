@@ -80,7 +80,10 @@ düz grafik yolunun sonucunun orijinalle karşılaştırılması (`engines/judge
 çizilir, hata × düğüm yarıya iniyorsa o seçilir; açık zemindeki kısa ince çizgiler (kirpik, tırtık, kaş ucu);
 küçük alanların da kenarından uzakta gösterdiği kendi rengini alması (`refine_region_colours`); koyu zemindeki uzun, eşit kalınlıktaki açık çizgiler
 (`take_all_lines`: aynı ölçüm resmin negatifinde);
-keskin köşeli çerçevelerin köşesini koruması (alan olarak okunuyor).
+keskin köşeli çerçevelerin köşesini koruması (alan olarak okunuyor);
+dik açılı şekillerin (piksel figürler, blok harfler) bütün kenarlarının birlikte okunması (`square.rs`): hepsi tam yatay ya da
+dikey, aynı hizadakiler tek konumda; şekil bir bütün olarak uymuyorsa eski yol kullanılır; JPEG'de koyu rengin
+parlak dolgunun yanında siyah sanılması (`misread`: karar parlaklığa göre).
 
 Kalan:
 1. Genel yolda (çizgi film, fotoğraf) harflerin iç köşeleri, ör. "k", hâlâ yuvarlanabiliyor.
@@ -97,6 +100,8 @@ Kalan:
 8. Düz yolda sticker gölgeleri kırıntılı çıkabiliyor; genel yolda ise kalın siyah çizginin kenarında gri saçak
    kalabiliyor ve gradyanlar bantlanıyor.
 9. Genel yolda koyu zemindeki küçük açık yazılar (ekran görüntüsü, ~10 piksel) bozuluyor: "total", "sharp".
+10. Çıkartmaların yuvarlak dış hattı küçük JPEG'de dalgalı çıkıyor. `square.rs` yalnızca dik açılara bakıyor; aynı fikir
+    paralel kenarlara, eşit kalınlıklara ve ortak merkezli yaylara genişletilebilir.
 
 Son ölçüm (`bench`, `vector_graph_ai`, 25.12.2026): kapsama hatası gerçek 0.0023 → 0.0016, sentetik 0.0011 → 0.0006.
 

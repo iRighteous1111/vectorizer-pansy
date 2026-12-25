@@ -1126,6 +1126,35 @@ mod tests {
         assert!((3..=9).contains(&doc.structural_stats().shape_count), "{}", doc.structural_stats().shape_count);
     }
 
+    /// Square cells of a few pixels in a compressed picture: every side is level or plumb.
+    #[test]
+    fn pixel_figures_get_straight_sides() {
+        let raster = decode_raster_bytes(include_bytes!("../testdata/pixel_robot.jpg")).unwrap();
+        let doc = create_engine("vector_graph_ai").unwrap().vectorize(&raster, &EngineConfig::default()).unwrap();
+        let mut sides = 0;
+        for s in doc.shapes.iter().filter(|s| s.fill.is_some()) {
+            let mut points = match &s.primitive {
+                ir::Primitive::Polygon { points } => points.clone(),
+                ir::Primitive::Path { segments } => segments
+                    .iter()
+                    .filter_map(|p| match p {
+                        ir::PathSegment::MoveTo { to } | ir::PathSegment::LineTo { to } => Some(*to),
+                        ir::PathSegment::Close => None,
+                        curve => panic!("{curve:?} in {:?}", s.id),
+                    })
+                    .collect(),
+                _ => continue,
+            };
+            points.push(points[0]);
+            for w in points.windows(2) {
+                assert!((w[0].x - w[1].x).abs() < 1e-6 || (w[0].y - w[1].y).abs() < 1e-6, "{w:?} in {:?}", s.id);
+                sides += usize::from(w[0] != w[1]);
+            }
+        }
+        // The body has 24 sides, each eye 6 white and 4 black ones.
+        assert_eq!(sides, 44);
+    }
+
     #[test]
     fn other_websites_cannot_use_the_server() {
         let port = test_server();

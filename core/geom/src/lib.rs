@@ -13,6 +13,7 @@ pub mod refine;
 pub mod relations;
 pub mod segment;
 pub mod smooth;
+mod square;
 pub mod style;
 
 use fit::{fit_graph_edge, FittedEdge};
@@ -380,6 +381,17 @@ fn solve_contours(
     let mut slot = vec![usize::MAX; vg.edges.len()];
     closed.iter().enumerate().for_each(|(s, &k)| slot[k] = s);
 
+    let own: Vec<contour::FitOptions> = relations::parallel(vg.edges.len(), |k| {
+        let e = &vg.edges[k];
+        let overrides = if e.is_closed || e.touches_border { Vec::new() } else { corners(k, &e.points) };
+        contour::FitOptions { overrides, ..opts.clone() }
+    });
+    let open: Vec<Option<&[Point]>> =
+        vg.edges.iter().map(|e| (!e.is_closed && !e.touches_border && e.points.len() > 1).then_some(&e.points[..])).collect();
+    let fixed: Vec<Point> =
+        vg.edges.iter().filter(|e| e.touches_border).flat_map(|e| [e.points.first(), e.points.last()]).flatten().copied().collect();
+    let square = square::network(&open, &fixed, &own);
+
     let fits: Vec<(FittedEdge, Vec<contour::CornerMark>)> = relations::parallel(vg.edges.len(), |k| {
         let e = &vg.edges[k];
         let fit = if slot[k] != usize::MAX {
@@ -387,7 +399,7 @@ fn solve_contours(
         } else if e.touches_border {
             None
         } else {
-            contour::fit_open(&e.points, &contour::FitOptions { overrides: corners(k, &e.points), ..opts.clone() })
+            square[k].clone().or_else(|| contour::fit_open(&e.points, &own[k]))
         };
         match fit {
             Some(f) => (f.edge, f.corners),
