@@ -123,8 +123,10 @@ pub(crate) fn work(c: C3, chroma: f32) -> C3 {
     [1.6 * y, 0.62 * chroma * (c[2] - y), 0.72 * chroma * (c[0] - y)]
 }
 
+/// For telling inks apart. Oklab is very steep next to black: it puts #010001 as far from #000000
+/// as two greys nobody would mix up. Screens show no difference there, so the floor is raised.
 fn lab(c: C3) -> Oklab {
-    srgb_to_oklab(rgb8(c))
+    srgb_to_oklab(rgb8(c.map(|v| v.hypot(6.0))))
 }
 
 fn rgb8(c: C3) -> Rgba8 {
@@ -331,7 +333,7 @@ pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, L
         p[3] = 255;
     }
     let (mut palette, map) = segment_painted(&filled, cfg)?;
-    let l = lab(matte);
+    let l = srgb_to_oklab(rgb8(matte));
     let k = nearest(l, &palette.oklab);
     palette.clear_idx = (oklab_distance(l, palette.oklab[k]) < 0.03).then_some(k);
     palette.background_idx = None;
@@ -354,7 +356,7 @@ fn read_painted(img: &RasterImage, painted: crate::gradient::Flattened, cfg: &En
     let (mut palette, map) = segment_opaque(&painted.image, cfg)?;
     let scale = map.fine.as_ref().map_or(1, |f| f.scale) as f64;
     for (c, mut g) in painted.fields {
-        let l = lab(c);
+        let l = srgb_to_oklab(rgb8(c));
         let k = nearest(l, &palette.oklab);
         if oklab_distance(l, palette.oklab[k]) < 0.03 {
             g.scale(scale);
@@ -935,6 +937,9 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, Lab
     let mut used = vec![0usize; col.len()];
     fine.labels.iter().for_each(|&l| used[l as usize] += 1);
     let mut remap = vec![0u16; col.len()];
+    if compressed {
+        undo_clipping(&mut col, &seed, &source.rgba);
+    }
     let mut colors = Vec::new();
     for k in 0..col.len() {
         if used[k] > 0 {
@@ -1438,6 +1443,29 @@ fn stroke_ink(comp: &[usize], seed: &[u16], px: &[C3], fill: u16, peak: C3, col:
         let true_step = (mid(c + 1) / width) as f32;
         (f[c] + true_step.clamp(-1.8 * dir[c].abs() - 4.0, 1.8 * dir[c].abs() + 4.0)).clamp(0.0, 255.0)
     }))
+}
+
+/// Noise around pure white cannot go above 255, so the average of white paper comes out grey, and
+/// black likewise. Where a good part of an ink's pixels sit at the end of the scale, so does the ink.
+fn undo_clipping(col: &mut [C3], seed: &[u16], rgba: &[u8]) {
+    let mut ends = vec![[(0u32, 0u32); 3]; col.len()];
+    let mut all = vec![0u32; col.len()];
+    for (&k, p) in seed.iter().zip(rgba.chunks_exact(4)).filter(|s| *s.0 != NONE) {
+        all[k as usize] += 1;
+        for (e, &v) in ends[k as usize].iter_mut().zip(p) {
+            e.0 += (v <= 1) as u32;
+            e.1 += (v >= 254) as u32;
+        }
+    }
+    for (k, c) in col.iter_mut().enumerate().filter(|c| all[c.0] >= 20) {
+        for (v, e) in c.iter_mut().zip(ends[k]) {
+            if *v >= 247.0 && e.1 * 5 >= all[k] * 2 {
+                *v = 255.0;
+            } else if *v <= 6.0 && e.0 * 5 >= all[k] {
+                *v = 0.0;
+            }
+        }
+    }
 }
 
 /// Paper white and ink black pick up a unit or two of compression drift.

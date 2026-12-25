@@ -1445,6 +1445,41 @@ mod tests {
         assert!((center.x - 55.0).hypot(center.y - 50.0) < 2.0, "{center:?}");
     }
 
+    /// Resizing leaves black text a unit or two off here and there. That is still one black.
+    #[test]
+    fn nearly_black_is_black() {
+        let config = EngineConfig::default();
+        let mut img = render_cutout(120, 60, |x, y| {
+            let bar = (10.0..110.0).contains(&x) && (10.0..50.0).contains(&y) && (x - 10.0) % 20.0 < 9.0;
+            Some(if bar { Rgba8::rgb(0, 0, 0) } else { Rgba8::rgb(255, 255, 255) })
+        });
+        for (i, p) in img.rgba.chunks_exact_mut(4).enumerate() {
+            if p[0] == 0 && i * 7 % 5 < 3 {
+                p[..3].copy_from_slice(&[2, 1, 2]);
+            }
+        }
+        let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("flat artwork").draw(&config);
+        assert_eq!(fills(&doc), vec!["#000000"; 5]);
+    }
+
+    /// Compression noise is cut off at 255 and at 0, which pulls averages inwards.
+    #[test]
+    fn noisy_paper_and_ink_are_pure() {
+        let config = EngineConfig::default();
+        let mut img = render_cutout(160, 160, |x, y| {
+            Some(if (x - 80.0).hypot(y - 80.0) < 45.0 { Rgba8::rgb(230, 0, 0) } else { Rgba8::rgb(255, 255, 255) })
+        });
+        let mut state = 7u32;
+        for v in img.rgba.iter_mut().enumerate().filter(|v| v.0 % 4 != 3).map(|v| v.1) {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = (*v as i32 + (state >> 24) as i32 % 13 - 6).clamp(0, 255) as u8;
+        }
+        let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("flat artwork").draw(&config);
+        assert_eq!(doc.background, Some(Rgba8::rgb(255, 255, 255)));
+        let c = Rgba8::from_hex(&fills(&doc)[0]).unwrap();
+        assert!(c.r.abs_diff(230) <= 2 && (c.g, c.b) == (0, 0), "{c:?}");
+    }
+
     /// What is painted over a gradient must keep clear of everything else in the picture: thin
     /// strokes without a calm inside, and small spots in one of the gradient's own colours.
     #[test]
