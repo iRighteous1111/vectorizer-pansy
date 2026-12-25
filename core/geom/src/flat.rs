@@ -332,8 +332,13 @@ pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, L
 /// Paints over the gradients, if there are any, and reads the rest as plain inks.
 fn segment_painted(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, LabelMap)> {
     let wanted = matches!(cfg.profile.as_str(), "auto" | "logo" | "poster") && cfg.max_colors.is_none();
-    let with_gradients = || read_painted(img, crate::gradient::flatten(img)?, cfg);
-    wanted.then(with_gradients).flatten().or_else(|| segment_opaque(img, cfg, 0))
+    let Some(painted) = wanted.then(|| crate::gradient::flatten(img)).flatten() else {
+        return segment_opaque(img, cfg, 0, SLIDE);
+    };
+    // Noise makes plain areas look like gentle gradients. If plain inks explain the picture and
+    // do not run into each other, it has none.
+    let plain = painted.restless.then(|| segment_opaque(img, cfg, 0, STILL)).flatten();
+    plain.or_else(|| read_painted(img, painted, cfg)).or_else(|| segment_opaque(img, cfg, 0, SLIDE))
 }
 
 fn read_painted(img: &RasterImage, painted: crate::gradient::Flattened, cfg: &EngineConfig) -> Option<(Palette, LabelMap)> {
@@ -341,7 +346,7 @@ fn read_painted(img: &RasterImage, painted: crate::gradient::Flattened, cfg: &En
     if std::env::var("VZ_DEBUG").is_ok() {
         painted.fields.iter().for_each(|f| eprintln!("gradient {:?} for {:?}", rgb8(f.0).to_hex_rgb(), f.1));
     }
-    let (mut palette, map) = segment_opaque(&painted.image, cfg, painted.fields.len())?;
+    let (mut palette, map) = segment_opaque(&painted.image, cfg, painted.fields.len(), SLIDE)?;
     let scale = map.fine.as_ref().map_or(1, |f| f.scale) as f64;
     for &(c, ref g) in &painted.fields {
         let mut g = g.clone();
@@ -393,8 +398,13 @@ fn recolour(palette: &mut Palette, map: &LabelMap, img: &RasterImage, painted: &
 const SHOWS: f32 = 0.6;
 const SHARED: f32 = 0.33;
 
+/// Share of calm neighbours that belong to different inks without an edge in between: so many are
+/// just patches, and so few that no ink fades into another.
+const SLIDE: f64 = 0.008;
+const STILL: f64 = 0.002;
+
 /// `painted`: number of gradients that were painted over, which leaves traces along their borders.
-fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: usize) -> Option<(Palette, LabelMap)> {
+fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: usize, still: f64) -> Option<(Palette, LabelMap)> {
     let (w, h) = (img.width as usize, img.height as usize);
     if w < 16 || h < 16 || !matches!(cfg.profile.as_str(), "auto" | "logo" | "poster") {
         return None;
@@ -900,7 +910,7 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: usize) -> Opti
     // is still one.
     let ruffled = if compressed && col.len() <= if painted > 0 { 17 + painted } else { 8 } { 3.0 } else { 1.0 };
     let thin_limit = small * ruffled * if slide < 0.001 { 0.16 } else { 0.06 };
-    let flat = slide < 0.008 * ruffled.min(2.5) && left_share < 0.006 * small * ruffled && thin_share < thin_limit && col.len() <= 48;
+    let flat = slide < still * ruffled.min(2.5) && left_share < 0.006 * small * ruffled && thin_share < thin_limit && col.len() <= 48;
     if debug {
         eprintln!(
             "flat={flat} core={:.3} t_core={t_core:.1} inks={} slide={slide:.4} thin={thin_share:.4} left={left_share:.4}",
@@ -992,6 +1002,11 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: usize) -> Opti
     let shows = |cells: &[usize], own: u16, other: u16| {
         let (a, b) = (cw[own as usize], cw[other as usize]);
         let share = |x: usize, y: usize| mix(raw[y.min(h - 1) * w + x.min(w - 1)], a, b).0;
+        // Between nearly equal inks a single pixel may just be noise; the whole spot has to agree.
+        if d2(a, b) < 40.0 * 40.0 {
+            let sum: f32 = cells.iter().map(|&c| share(c % fine_w / scale, c / fine_w / scale)).sum();
+            return sum > 0.9 * cells.len() as f32;
+        }
         // A dot in the corner between four pixels shares itself out among them.
         cells.iter().any(|&c| {
             let (x, y) = (c % fine_w / scale, c / fine_w / scale);

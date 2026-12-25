@@ -1109,6 +1109,18 @@ mod tests {
         assert!(doc.structural_stats().shape_count >= 4);
     }
 
+    /// A badge in two plain tones, small and compressed. The noise makes it look like a gradient and
+    /// sprinkles each tone with the other; neither may reach the drawing.
+    #[test]
+    fn compressed_tones_stay_plain_and_clean() {
+        let raster = decode_raster_bytes(include_bytes!("../testdata/two_tone_badge.jpg")).unwrap();
+        let doc = create_engine("vector_graph_ai").unwrap().vectorize(&raster, &EngineConfig::default()).unwrap();
+        let gradients = doc.shapes.iter().filter(|s| matches!(s.fill, Some(ir::FillStyle::Gradient(_)))).count();
+        assert_eq!(gradients, 0);
+        // A ring and two halves with holes, and a few flaws.
+        assert!(doc.structural_stats().shape_count <= 9, "{}", doc.structural_stats().shape_count);
+    }
+
     #[test]
     fn other_websites_cannot_use_the_server() {
         let port = test_server();

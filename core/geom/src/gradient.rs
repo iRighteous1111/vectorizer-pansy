@@ -9,6 +9,8 @@ use ir::{Gradient, GradientKind, Point, RasterImage, Rgba8};
 
 pub struct Flattened {
     pub image: RasterImage,
+    /// The picture is so noisy that even plain areas may look like gentle gradients.
+    pub restless: bool,
     /// Stand-in ink and what it stands for, in pixel coordinates of the image.
     pub fields: Vec<(C3, Gradient)>,
 }
@@ -243,7 +245,7 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
     for (p, c) in image.rgba.chunks_exact_mut(4).zip(rows.iter().flatten()) {
         p[..3].copy_from_slice(c);
     }
-    Some(Flattened { image, fields: stand_ins.into_iter().zip(fields).collect() })
+    Some(Flattened { restless: rippled, image, fields: stand_ins.into_iter().zip(fields).collect() })
 }
 
 /// The pixel as it would look if the gradients were plain areas in their stand-in ink.
