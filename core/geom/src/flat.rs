@@ -950,6 +950,17 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: bool) -> Optio
 
     dissolve_fringes(&mut labels, &seed, &wp, &cw, &cv, w, h, sigma, if compressed { 0.16 } else { 0.05 });
 
+    if compressed && !painted {
+        if let Some(c) = rescue_tints(&mut labels, &raw_px, &col, w, h) {
+            for c in c {
+                col.push(c);
+                cw.push(work(c));
+                cv.push(vivid(c));
+                labs.push(lab(c));
+            }
+        }
+    }
+
     // 6. Exact layout on a finer grid.
     let raw: Vec<C3> = raw_px.iter().map(|&c| work(c)).collect();
     // Grain, judged away from clipped black and white where it cannot show.
@@ -1053,6 +1064,105 @@ fn diluted_inks(
                 })
         })
         .collect()
+}
+
+/// Smeared colour counts little when strokes get their inks, so a thin coloured part can end up
+/// grey. Where the tint of the picture is clearly another one than that of the layout, the part
+/// gets an ink of its tint. Returns the inks that were added, if anything changed.
+fn rescue_tints(labels: &mut [u16], px: &[C3], col: &[C3], w: usize, h: usize) -> Option<Vec<C3>> {
+    type Tint = [f32; 2];
+    let tint = |c: C3| -> Tint { [c[0] - c[1], c[2] - c[1]] };
+    let size = |t: Tint| t[0].hypot(t[1]);
+    let window = |i: usize, r: usize| {
+        let (x, y) = (i % w, i / w);
+        (y.saturating_sub(r)..=(y + r).min(h - 1)).flat_map(move |yy| (x.saturating_sub(r)..=(x + r).min(w - 1)).map(move |xx| yy * w + xx))
+    };
+    let mean = |i: usize, of: &dyn Fn(usize) -> C3| {
+        let (mut sum, mut n) = ([0.0f32; 3], 0.0);
+        for c in window(i, 1).map(of) {
+            (0..3).for_each(|k| sum[k] += c[k]);
+            n += 1.0;
+        }
+        tint(sum.map(|v| v / n))
+    };
+    let mut inks: Vec<C3> = col.to_vec();
+    let drawn = |labels: &[u16], inks: &[C3], i: usize| inks.get(labels[i] as usize).copied().unwrap_or(px[i]);
+    let seen: Vec<Tint> = (0..px.len()).map(|i| mean(i, &|j| px[j])).collect();
+    let gap = |labels: &[u16], inks: &[C3], i: usize| {
+        let m = mean(i, &|j| drawn(labels, inks, j));
+        size([seen[i][0] - m[0], seen[i][1] - m[1]])
+    };
+    let off: Vec<bool> = (0..px.len()).map(|i| gap(labels, &inks, i) > 60.0).collect();
+    let mut known = vec![false; px.len()];
+    let mut changed = false;
+    for s in 0..px.len() {
+        if !off[s] || known[s] {
+            continue;
+        }
+        let mut part = vec![s];
+        known[s] = true;
+        let mut q = 0;
+        while q < part.len() {
+            for j in window(part[q], 1) {
+                if off[j] && !known[j] {
+                    known[j] = true;
+                    part.push(j);
+                }
+            }
+            q += 1;
+        }
+        if part.len() < 12 {
+            continue;
+        }
+        // The strongest pixels show the ink best.
+        let mut top = part.clone();
+        top.sort_by(|&a, &b| size(tint(px[b])).total_cmp(&size(tint(px[a]))).then(a.cmp(&b)));
+        top.truncate((part.len() / 4).max(4));
+        let middle = |c: usize| {
+            let mut v: Vec<f32> = top.iter().map(|&i| px[i][c]).collect();
+            v.sort_by(f32::total_cmp);
+            v[v.len() / 2]
+        };
+        let own = [middle(0), middle(1), middle(2)];
+        let near = (0..inks.len()).min_by(|&a, &b| d2(inks[a], own).total_cmp(&d2(inks[b], own)))?;
+        let fits = d2(inks[near], own) < 45.0 * 45.0;
+        let k = if fits { near } else { inks.len() };
+        if !fits {
+            if inks.len() >= 48 {
+                continue;
+            }
+            inks.push(own);
+        }
+        let mut around: Vec<usize> = part.iter().flat_map(|&i| window(i, 1)).collect();
+        around.sort_unstable();
+        around.dedup();
+        let goal = tint(inks[k]);
+        // Colour spills over the edge of vivid shapes. Then its source is right beside it.
+        let source = |l: u16| {
+            let t = inks.get(l as usize).map_or([0.0; 2], |&c| tint(c));
+            t[0] * goal[0] + t[1] * goal[1] > 0.5 * size(t) * size(goal) && size(t) > 0.6 * size(goal)
+        };
+        if part.iter().flat_map(|&i| window(i, 2)).any(|j| source(labels[j])) {
+            if !fits {
+                inks.pop();
+            }
+            continue;
+        }
+        let before: f32 = around.iter().map(|&i| gap(labels, &inks, i)).sum();
+        let old: Vec<u16> = around.iter().map(|&i| labels[i]).collect();
+        for &i in &around {
+            let t = tint(px[i]);
+            if (t[0] * goal[0] + t[1] * goal[1]) > 0.5 * (goal[0] * goal[0] + goal[1] * goal[1]) {
+                labels[i] = k as u16;
+            }
+        }
+        if around.iter().map(|&i| gap(labels, &inks, i)).sum::<f32>() < 0.6 * before {
+            changed = true;
+        } else {
+            around.iter().zip(old).for_each(|(&i, l)| labels[i] = l);
+        }
+    }
+    changed.then(|| inks.split_off(col.len()))
 }
 
 /// A stroke is drawn with one ink. Where compression made parts of a connected thin stroke look
@@ -1653,4 +1763,30 @@ pub fn precise_points(steps: &[((usize, usize), (usize, usize))], closed: bool, 
         pts.push(gp(steps[n - 1].1));
     }
     pts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A thin orange part that was taken for grey gets its orange back. Orange that spills over
+    /// the edge of an orange shape stays what it was.
+    #[test]
+    fn lost_colour_comes_back_but_spilled_colour_does_not() {
+        let (white, grey, orange) = ([255.0; 3], [140.0, 135.0, 160.0], [215.0, 155.0, 75.0]);
+        let (w, h) = (30, 20);
+        let strip = |x: usize| (12..15).contains(&x);
+        let px: Vec<C3> = (0..w * h).map(|i| if strip(i % w) { orange } else { white }).collect();
+        let mut labels: Vec<u16> = (0..w * h).map(|i| strip(i % w) as u16).collect();
+        let added = rescue_tints(&mut labels, &px, &[white, grey], w, h).expect("an ink is missing");
+        assert_eq!(added, [orange]);
+        assert!((0..w * h).all(|i| labels[i] == if strip(i % w) { 2 } else { 0 }));
+
+        // Columns 0..12 are orange and known to be; the strip is their spill.
+        let px: Vec<C3> = (0..w * h).map(|i| if i % w < 15 { orange } else { white }).collect();
+        let before: Vec<u16> = (0..w * h).map(|i| if i % w < 12 { 1 } else { 0 }).collect();
+        let mut labels = before.clone();
+        assert!(rescue_tints(&mut labels, &px, &[white, orange], w, h).is_none());
+        assert_eq!(labels, before);
+    }
 }
