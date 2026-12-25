@@ -6,6 +6,11 @@ pub struct Palette {
     pub colors: Vec<Rgba8>,
     pub oklab: Vec<Oklab>,
     pub background_idx: Option<usize>,
+    /// Stand-in ink for transparent areas of flat artwork: it takes part in the measuring like
+    /// any ink, but its regions are holes, never shapes.
+    pub clear_idx: Option<usize>,
+    /// Inks that stand for a gradient, with the gradient in the coordinates of the graph.
+    pub gradients: Vec<(usize, ir::Gradient)>,
     pub has_transparency: bool,
     pub interior_ratio: f32,
     /// Exact-palette input (hard edges, no AA): boundaries are pixel staircases.
@@ -127,6 +132,8 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
             colors: vec![white, black],
             oklab: vec![srgb_to_oklab(white), srgb_to_oklab(black)],
             background_idx: if has_transparency { None } else { Some(0) },
+            clear_idx: None,
+            gradients: Vec::new(),
             has_transparency,
             interior_ratio: 1.0,
             exact: false,
@@ -139,6 +146,8 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
             colors: vec![white],
             oklab: vec![srgb_to_oklab(white)],
             background_idx: None,
+            clear_idx: None,
+            gradients: Vec::new(),
             has_transparency: true,
             interior_ratio: 1.0,
             exact: false,
@@ -253,6 +262,8 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
                 colors: final_colors,
                 oklab: final_labs,
                 background_idx,
+                clear_idx: None,
+            gradients: Vec::new(),
                 has_transparency,
                 // Hard edges, not noise: keep the clean-input fitting path.
                 interior_ratio: 1.0,
@@ -583,6 +594,10 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
         final_labs = keep_l;
         if crate::style::get() == crate::style::Style::Cartoon {
             prune_edge_blends(&flat_rgb, &is_transparent, w, h, &mut final_colors, &mut final_labs);
+            add_line_inks(&flat_rgb, &is_transparent, w, h, &mut final_colors, &mut final_labs, cap);
+        }
+        if cfg.profile != "photo" {
+            split_flat_twins(&flat_rgb, &is_transparent, w, h, &mut final_colors, &mut final_labs, cap);
         }
     }
 
@@ -593,6 +608,8 @@ pub fn extract_palette(img: &RasterImage, cfg: &EngineConfig) -> Palette {
         colors: final_colors,
         oklab: final_labs,
         background_idx,
+        clear_idx: None,
+            gradients: Vec::new(),
         has_transparency,
         interior_ratio,
         exact: false,
@@ -612,6 +629,134 @@ pub fn perceptual_dist(x: Oklab, y: Oklab) -> f32 {
     let lm = 0.5 * (x.l + y.l);
     let k = 4.0 * ((lm / 0.45) * (lm / 0.45)).clamp(0.15, 1.0);
     (dl * dl + k * (da * da + db * db)).sqrt()
+}
+
+/// Inks of thin, faint lines. Such a line is too narrow to form a flat area and lies between the shades
+/// beside it, so clustering takes it for a blurred edge; painted in the nearest other ink, a faint
+/// grey line turns pink. The middle of a line, lighter on both sides, shows its true colour.
+fn add_line_inks(
+    flat: &[Rgba8],
+    trans: &[bool],
+    w: usize,
+    h: usize,
+    colors: &mut Vec<Rgba8>,
+    labs: &mut Vec<Oklab>,
+    cap: usize,
+) {
+    let reach = 8usize;
+    if w <= 2 * reach || h <= 2 * reach {
+        return;
+    }
+    let lum: Vec<i32> = flat.iter().map(|c| (30 * c.r as i32 + 59 * c.g as i32 + 11 * c.b as i32) / 100).collect();
+    let mut middle: Vec<(Rgba8, Oklab)> = Vec::new();
+    for y in reach..h - reach {
+        for x in reach..w - reach {
+            let i = y * w + x;
+            if trans[i] || lum[i] < 128 {
+                continue;
+            }
+            let valley = [1usize, w].iter().any(|&s| {
+                let side = |f: &dyn Fn(usize) -> usize| (3..=reach).map(|d| f(d)).map(|j| if trans[j] { 0 } else { lum[j] }).max().unwrap_or(0);
+                let lowest = (1..=2).all(|d| lum[i - d * s] >= lum[i] && lum[i + d * s] >= lum[i]);
+                // Faint lines only: the grey middle of a fine black line is not an ink.
+                lowest && (14..=60).contains(&(side(&|d| i - d * s).min(side(&|d| i + d * s)) - lum[i]))
+            });
+            if valley {
+                middle.push((flat[i], srgb_to_oklab(flat[i])));
+            }
+        }
+    }
+    let least = ((w + h) / 4).max(100);
+    for _ in 0..4 {
+        middle.retain(|m| labs.iter().all(|&l| perceptual_dist(l, m.1) > 0.045));
+        if middle.len() < least || colors.len() >= cap {
+            return;
+        }
+        // The most common shade among them.
+        let mut hist: std::collections::BTreeMap<[u8; 3], u32> = Default::default();
+        middle.iter().for_each(|(c, _)| *hist.entry([c.r >> 3, c.g >> 3, c.b >> 3]).or_default() += 1);
+        let Some((k, _)) = hist.iter().max_by_key(|e| *e.1) else { return };
+        let mut c = Rgba8::rgb(k[0] << 3 | 4, k[1] << 3 | 4, k[2] << 3 | 4);
+        let mut members = 0;
+        for _ in 0..3 {
+            let lab = srgb_to_oklab(c);
+            let near: Vec<Rgba8> = middle.iter().filter(|m| perceptual_dist(m.1, lab) < 0.04).map(|m| m.0).collect();
+            members = near.len();
+            if members == 0 {
+                return;
+            }
+            let mean = |f: fn(&Rgba8) -> u8| (near.iter().map(|c| f(c) as usize).sum::<usize>() / members) as u8;
+            c = Rgba8::rgb(mean(|c| c.r), mean(|c| c.g), mean(|c| c.b));
+        }
+        let lab = srgb_to_oklab(c);
+        if members < least || labs.iter().any(|&l| perceptual_dist(l, lab) < 0.03) {
+            return;
+        }
+        colors.push(c);
+        labs.push(lab);
+    }
+}
+
+/// Two large flat areas a hair apart, such as a white sticker on an off-white page, are two inks.
+/// Unlike noise or a gradient they give two narrow peaks with next to nothing in between.
+fn split_flat_twins(
+    flat: &[Rgba8],
+    trans: &[bool],
+    w: usize,
+    h: usize,
+    colors: &mut Vec<Rgba8>,
+    labs: &mut Vec<Oklab>,
+    cap: usize,
+) {
+    let level = |c: Rgba8| (c.r as usize + c.g as usize + c.b as usize + 1) / 3;
+    let mut hist = vec![[0u32; 256]; colors.len()];
+    let mut own = vec![u16::MAX; flat.len()];
+    for y in 2..h.saturating_sub(2) {
+        for x in 2..w.saturating_sub(2) {
+            let i = y * w + x;
+            let near = [i - 2, i + 2, i - 2 * w, i + 2 * w];
+            if trans[i] || near.iter().any(|&q| trans[q] || srgb_linf(flat[q], flat[i]) > 2) {
+                continue;
+            }
+            let lab = srgb_to_oklab(flat[i]);
+            let k = (0..labs.len()).min_by(|&a, &b| oklab_distance(lab, labs[a]).total_cmp(&oklab_distance(lab, labs[b])));
+            let Some(k) = k else { return };
+            own[i] = k as u16;
+            hist[k][level(flat[i])] += 1;
+        }
+    }
+    let least = (w * h / 200) as u32;
+    for k in 0..hist.len() {
+        if colors.len() >= cap {
+            break;
+        }
+        let hk = &hist[k];
+        let peak = |l: usize| hk[l.saturating_sub(1)..(l + 2).min(256)].iter().sum::<u32>();
+        let a = (0..256).max_by_key(|&l| (peak(l), hk[l])).unwrap_or(0);
+        let Some(b) = (0..256usize).filter(|l| l.abs_diff(a) >= 5).max_by_key(|&l| (peak(l), hk[l])) else { continue };
+        let (lo, hi) = (a.min(b), a.max(b));
+        let small = peak(a).min(peak(b));
+        let between: u32 = hk[(lo + 2).min(hi)..hi.saturating_sub(1).max(lo + 2).min(256)].iter().sum();
+        if small < least || between * 5 > small {
+            continue;
+        }
+        let mean = |l: usize| {
+            let (mut s, mut n) = ([0u64; 3], 0u64);
+            for (i, c) in flat.iter().enumerate() {
+                if own[i] as usize == k && level(*c).abs_diff(l) <= 1 {
+                    s = [s[0] + c.r as u64, s[1] + c.g as u64, s[2] + c.b as u64];
+                    n += 1;
+                }
+            }
+            let v = s.map(|v| ((v + n / 2) / n.max(1)) as u8);
+            Rgba8::rgb(v[0], v[1], v[2])
+        };
+        let (ca, cb) = (mean(a), mean(b));
+        colors[k] = ca;
+        labs[k] = srgb_to_oklab(ca);
+        colors.push(cb);
+        labs.push(srgb_to_oklab(cb));
+    }
 }
 
 /// Cartoon palettes: inks are flat. A palette colour that owns almost no solid interior and
@@ -947,6 +1092,11 @@ pub(crate) fn detect_background(
     final_labs: &[Oklab],
     has_transparency: &mut bool,
 ) -> Option<usize> {
+    // A picture with transparent parts has no paper: the colour along its border is a shape,
+    // like a card with cut corners, and has to be drawn.
+    if *has_transparency {
+        return None;
+    }
     // Border background detection: transparent border beats any opaque border color.
     let mut border_counts = vec![0usize; final_labs.len()];
     let mut border_trans = 0usize;

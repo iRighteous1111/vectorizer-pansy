@@ -300,7 +300,7 @@ fn start(task: &Task, t: &Tile, s: usize, ids: &[u16]) -> Vec<f32> {
 /// Every cell belongs to one ink in the end: this slowly rising push away from mixtures decides
 /// where coverage inside a pixel goes when the data alone cannot.
 fn decide(it: usize) -> f32 {
-    0.07 * ((it as f32 - 120.0) / 60.0).clamp(0.0, 1.0)
+    0.07 * ((it as f32 - 40.0) / 40.0).clamp(0.0, 1.0)
 }
 
 /// Outline price for a unit contrast at the given noise level.
@@ -364,7 +364,7 @@ fn solve_pair_body(task: &Task, t: &Tile, s: usize, ap: &(isize, Vec<f32>), iter
             }
         }
         dual_step(&ub, &mut px, &mut py, fw, fh, sigma, lim);
-        if probe && it > 200 && u.iter().zip(&old).all(|(a, b)| (a - b).abs() < 0.001) {
+        if probe && it > 90 && u.iter().zip(&old).all(|(a, b)| (a - b).abs() < 0.001) {
             break;
         }
     }
@@ -410,11 +410,43 @@ fn solve(task: &Task, t: &Tile, s: usize, ap: &(isize, Vec<f32>), iterations: us
     if k == 1 {
         return (vec![ids[0]; n], vec![ids[0]; n], vec![[255, 0]; n]);
     }
-
-    if k == 2 {
-        return solve_pair(task, t, s, ap, iterations, [ids[0], ids[1]]);
+    // Only the part around the edges needs solving. Beyond it the inks just go on.
+    let inner = busy(task, t);
+    let part = match ids[..] {
+        [a, b] => solve_pair(task, &inner, s, ap, iterations, [a, b]),
+        _ => solve_many(task, &inner, s, ap, iterations, &ids),
+    };
+    if (inner.w, inner.h) == (t.w, t.h) {
+        return part;
     }
-    solve_many(task, t, s, ap, iterations, &ids)
+    let mut out: TileOut = (Vec::with_capacity(n), Vec::with_capacity(n), vec![[255, 0]; n]);
+    for y in 0..fh {
+        out.0.extend((0..fw).map(|x| task.guess[(t.y0 + y / s) * task.width + t.x0 + x / s]));
+    }
+    out.1.clone_from(&out.0);
+    let iw = inner.w * s;
+    for y in 0..inner.h * s {
+        let at = (y + (inner.y0 - t.y0) * s) * fw + (inner.x0 - t.x0) * s;
+        out.0[at..at + iw].copy_from_slice(&part.0[y * iw..(y + 1) * iw]);
+        out.1[at..at + iw].copy_from_slice(&part.1[y * iw..(y + 1) * iw]);
+        out.2[at..at + iw].copy_from_slice(&part.2[y * iw..(y + 1) * iw]);
+    }
+    out
+}
+
+/// The part of a tile that has all its edges, with some room around them.
+fn busy(task: &Task, t: &Tile) -> Tile {
+    let (mut x0, mut y0, mut x1, mut y1) = (t.w, t.h, 0, 0);
+    let at = |x: usize, y: usize| task.guess[(t.y0 + y) * task.width + t.x0 + x];
+    for y in 0..t.h {
+        for x in 0..t.w {
+            if x + 1 < t.w && at(x, y) != at(x + 1, y) || y + 1 < t.h && at(x, y) != at(x, y + 1) {
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 2), y1.max(y + 2));
+            }
+        }
+    }
+    let (x0, y0) = (x0.saturating_sub(MARGIN), y0.saturating_sub(MARGIN));
+    Tile { x0: t.x0 + x0, y0: t.y0 + y0, w: (x1 + MARGIN).min(t.w) - x0, h: (y1 + MARGIN).min(t.h) - y0 }
 }
 
 #[inline(always)]
@@ -522,7 +554,7 @@ fn solve_many_body(task: &Task, t: &Tile, s: usize, ap: &(isize, Vec<f32>), iter
         for q in 0..k {
             dual_step(&ub[q * n..(q + 1) * n], &mut px[q * m..(q + 1) * m], &mut py[q * m..(q + 1) * m], fw, fh, sigma, price[q]);
         }
-        if probe && it > 200 && u.iter().zip(&old).all(|(a, b)| (a - b).abs() < 0.0015) {
+        if probe && it > 90 && u.iter().zip(&old).all(|(a, b)| (a - b).abs() < 0.0015) {
             break;
         }
     }
@@ -558,15 +590,7 @@ pub fn reconstruct(task: &Task, scale: usize, iterations: usize) -> Fine {
     };
     let tiles = crate::relations::parallel(nx * ny, |k| {
         let (_, _, t) = tile_of(k);
-        let c = std::time::Instant::now();
-        let r = solve(task, &t, scale, &ap, iterations);
-        if std::env::var("VZ_TILES").is_ok() {
-            let mut l = r.0.clone();
-            l.sort_unstable();
-            l.dedup();
-            eprintln!("tile {k} {} {}", l.len(), c.elapsed().as_millis());
-        }
-        r
+        solve(task, &t, scale, &ap, iterations)
     });
     let (fw, fh) = (w * scale, h * scale);
     let mut f = Fine {
@@ -592,29 +616,6 @@ pub fn reconstruct(task: &Task, scale: usize, iterations: usize) -> Fine {
     f
 }
 
-pub fn cached(task: &Task, scale: usize, iterations: usize) -> Fine { // TUNING
-    let Ok(path) = std::env::var("VZ_CACHE") else { return reconstruct(task, scale, iterations) };
-    if let Ok(b) = std::fs::read(&path) {
-        let n = b.len() / 6;
-        let g = |k: usize| u16::from_le_bytes([b[k], b[k + 1]]);
-        return Fine {
-            width: task.width * scale, height: task.height * scale, scale,
-            labels: (0..n).map(|i| g(i * 6)).collect(),
-            second: (0..n).map(|i| g(i * 6 + 2)).collect(),
-            share: (0..n).map(|i| [b[i * 6 + 4], b[i * 6 + 5]]).collect(),
-        };
-    }
-    let f = reconstruct(task, scale, iterations);
-    let mut b = Vec::with_capacity(f.labels.len() * 6);
-    for i in 0..f.labels.len() {
-        b.extend_from_slice(&f.labels[i].to_le_bytes());
-        b.extend_from_slice(&f.second[i].to_le_bytes());
-        b.extend_from_slice(&f.share[i]);
-    }
-    let _ = std::fs::write(path, b);
-    f
-}
-
 impl Fine {
     /// Lead of ink `a` over ink `b` at a fine cell, -1..1.
     fn lead(&self, i: usize, a: u16, b: u16) -> f64 {
@@ -631,7 +632,9 @@ impl Fine {
     }
 
     /// Gives islands smaller than `min` cells to the ink around them.
-    pub fn drop_crumbs(&mut self, min: f64) {
+    /// So are islands up to `doubtful` cells that `real` does not vouch for; it gets the cells of
+    /// the island, its ink and the ink around.
+    pub fn drop_crumbs(&mut self, min: f64, doubtful: f64, real: impl Fn(&[usize], u16, u16) -> bool) {
         let (w, h) = (self.width, self.height);
         let mut seen = vec![false; w * h];
         for s in 0..w * h {
@@ -663,8 +666,8 @@ impl Fine {
                     }
                 }
             }
-            if (comp.len() as f64) < min {
-                if let Some(&(b, _)) = around.iter().max_by_key(|a| a.1) {
+            if (comp.len() as f64) < min.max(doubtful) {
+                if let Some(&(b, _)) = around.iter().max_by_key(|a| a.1).filter(|b| (comp.len() as f64) < min || !real(&comp, l, b.0)) {
                     for i in comp {
                         self.labels[i] = b;
                         self.share[i] = [255, 0];
@@ -682,5 +685,27 @@ impl Fine {
             return 0.0;
         }
         p / (p - q) - 0.5
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small spot stays only if the picture vouches for it; a crumb goes either way.
+    #[test]
+    fn doubtful_spots_are_dropped() {
+        let spots = |real: bool| {
+            let mut f = Fine { width: 20, height: 20, scale: 1, labels: vec![0; 400], second: vec![0; 400], share: vec![[255, 0]; 400] };
+            for i in [105, 106, 125, 126, 310] {
+                f.labels[i] = 1;
+            }
+            f.drop_crumbs(2.0, 12.0, |cells, own, other| {
+                assert_eq!((cells.len(), own, other), (4, 1, 0));
+                real
+            });
+            f.labels.iter().filter(|&&l| l == 1).count()
+        };
+        assert_eq!((spots(true), spots(false)), (4, 0));
     }
 }

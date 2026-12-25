@@ -149,7 +149,7 @@ fn build_golden_documents(seed: u64) -> Vec<(&'static str, &'static str, &'stati
                 primitive: Primitive::Ellipse { cx: 128.0, cy: 128.0, rx: 86.0, ry: 30.0, rotation_deg: deg },
                 fill: None,
                 fill_rule: FillRule::NonZero,
-                stroke: Some(StrokeStyle { color: navy, width: 8.0 }),
+                stroke: Some(StrokeStyle { color: navy, width: 8.0, gradient: None }),
             });
         }
         d.shapes.push(fill_shape("core", Primitive::Circle { cx: 128.0, cy: 128.0, r: 16.0 }, coral));

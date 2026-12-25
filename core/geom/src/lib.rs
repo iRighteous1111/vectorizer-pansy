@@ -1,7 +1,10 @@
 pub mod contour;
 pub mod fit;
 pub mod flat;
+mod glass;
+pub mod gradient;
 pub mod graph;
+pub mod near;
 pub mod optimize;
 pub mod palette;
 pub mod primitives;
@@ -60,9 +63,6 @@ fn should_supersample(image: &RasterImage, config: &EngineConfig) -> bool {
     if config.profile == "pixel" || image.exact_palette_size(64).is_some() {
         return false;
     }
-    if let Ok(v) = std::env::var("VZ_UPSCALE") {
-        return v == "2";
-    }
     let (w, h) = (image.width as u64, image.height as u64);
     if w.max(h) > 1200 || w * h > 1_200_000 || w < 8 || h < 8 {
         return false;
@@ -97,12 +97,17 @@ fn isolated_loop<'a>(vg: &'a VectorGraph, region: &Region) -> Option<&'a GraphEd
     (e.is_closed && !e.touches_border).then_some(e)
 }
 
-/// Turns regions and their fitted contours into output shapes, back to front.
+/// Width of the seam underlay in pixels of the picture.
+const SEAM: f64 = 0.9;
+
+/// Turns regions and their fitted contours into output shapes, back to front. `pixel` is the size
+/// of a pixel of the picture in the units of the graph.
 fn build_shapes(
     vg: &VectorGraph,
     fitted: &[FittedEdge],
     palette: &Palette,
     is_pixel_mode: bool,
+    pixel: f64,
     primitive: impl Fn(&Region) -> Option<Primitive> + Sync,
 ) -> Vec<Shape> {
     // Which regions border each edge: a region may extend underneath every neighbour painted
@@ -118,9 +123,11 @@ fn build_shapes(
     let per_region = relations::parallel(vg.regions.len(), |r_idx| {
         let region = &vg.regions[r_idx];
         let color = palette.colors[region.label as usize];
+        let gradient = palette.gradients.iter().find(|g| g.0 == region.label as usize);
+        let fill = gradient.map_or(FillStyle::Solid(color), |g| FillStyle::Gradient(g.1.clone()));
         let mut out = Vec::new();
         if let Some(prim) = primitive(region) {
-            out.push(Shape::solid(Some(format!("vg_{r_idx}")), prim, color));
+            out.push(Shape { fill: Some(fill), ..Shape::solid(Some(format!("vg_{r_idx}")), prim, color) });
             return out;
         }
         // Assembled strictly from the canonical shared edges, so neighbours have no gaps.
@@ -132,7 +139,7 @@ fn build_shapes(
             out.push(Shape {
                 id: Some(format!("vg_{r_idx}")),
                 primitive: Primitive::Path { segments },
-                fill: Some(FillStyle::Solid(color)),
+                fill: Some(fill),
                 fill_rule: if region.holes.is_empty() { FillRule::NonZero } else { FillRule::EvenOdd },
                 stroke: None,
             });
@@ -155,7 +162,7 @@ fn build_shapes(
                     primitive: Primitive::Path { segments: seam },
                     fill: None,
                     fill_rule: FillRule::NonZero,
-                    stroke: Some(StrokeStyle { color, width: 0.9 }),
+                    stroke: Some(StrokeStyle { color, width: SEAM * pixel, gradient: gradient.map(|g| g.1.clone()) }),
                 });
             }
         }
@@ -199,6 +206,9 @@ fn describe_edges(fitted: &[FittedEdge], vg: &VectorGraph) -> Vec<ContourInfo> {
 /// Flat artwork: exact inks, corner-first contours, symmetry and repeated shapes.
 fn prepare_flat(image: &RasterImage, config: &EngineConfig, report: &dyn Fn(&str, u8)) -> Option<Prepared> {
     report("Finding inks and regions", 15);
+    style::set(style::Style::Generic);
+    style::set_scale(1);
+    style::clear_monotone();
     let (palette, labels) = flat::segment_flat(image, config)?;
     report("Tracing shared edges", 60);
     let vg = build_vector_graph(image, &labels, &palette, config);
@@ -208,6 +218,7 @@ fn prepare_flat(image: &RasterImage, config: &EngineConfig, report: &dyn Fn(&str
         blur: labels.blur,
         reduce: labels.fine.as_ref().map_or(1, |f| f.scale) as f64,
         lines: Vec::new(),
+        style: style::settings(),
         vg,
         palette,
     }))
@@ -232,6 +243,8 @@ pub struct Outlines {
     reduce: f64,
     /// Hairlines drawn as strokes on top.
     lines: Vec<segment::LineRun>,
+    /// What the analysis ran with. Later drawings may happen on another thread.
+    style: style::Settings,
 }
 
 impl Prepared {
@@ -239,7 +252,10 @@ impl Prepared {
     pub fn draw(&self, config: &EngineConfig) -> VectorDocument {
         let mut doc = match self {
             Prepared::Outlines(o) => {
+                let before = style::settings();
+                style::apply(o.style);
                 let mut doc = solve_contours(&o.vg, &o.palette, config, o);
+                style::apply(before);
                 doc.scale(1.0 / o.reduce);
                 doc
             }
@@ -292,7 +308,7 @@ fn draw_strokes(doc: &mut VectorDocument, runs: &[segment::LineRun], palette: &P
             primitive: Primitive::Path { segments },
             fill: None,
             fill_rule: FillRule::NonZero,
-            stroke: Some(StrokeStyle { color: palette.colors[run.label as usize], width: run.width * 0.85 }),
+            stroke: Some(StrokeStyle { color: palette.colors[run.label as usize], width: run.width * 0.85, gradient: None }),
         });
     }
 }
@@ -325,6 +341,7 @@ fn solve_contours(
         sharpness: config.corner_sharpness.clamp(0.0, 1.0) as f64,
         radius: config.corner_radius.clamp(0.0, 6.0) as f64,
         overrides: Vec::new(),
+        tol: 0.0,
     };
     let reduce = o.reduce;
     // Corner edits of one outline. Edits without a contour id go to whatever lies there.
@@ -370,7 +387,7 @@ fn solve_contours(
         };
         match fit {
             Some(f) => (f.edge, f.corners),
-            None => (fit_graph_edge(e, config, unit > 1.0, None, false), Vec::new()),
+            None => (fit_graph_edge(e, config, unit > 1.0, false), Vec::new()),
         }
     });
 
@@ -379,7 +396,7 @@ fn solve_contours(
         doc.background = palette.background_idx.map(|b| palette.colors[b]);
     }
     let edges: Vec<FittedEdge> = fits.iter().map(|f| f.0.clone()).collect();
-    doc.shapes = build_shapes(vg, &edges, palette, false, |region| {
+    doc.shapes = build_shapes(vg, &edges, palette, false, reduce, |region| {
         let e = isolated_loop(vg, region)?;
         solved.get(slot[e.id])?.primitive.clone()
     });
@@ -422,6 +439,7 @@ fn apply_region_edits(doc: &mut VectorDocument, config: &EngineConfig) {
                     }
                     if let Some(st) = &mut s.stroke {
                         st.color = c;
+                        st.gradient = None;
                     }
                 }
             }
@@ -442,6 +460,9 @@ impl VectorGraphEngine {
         config: &EngineConfig,
         progress: Option<ProgressFn<'_>>,
     ) -> Result<VectorDocument, EngineError> {
+        if let Some(flat) = self.prepare_flat(image, config, progress) {
+            return Ok(flat.draw(config));
+        }
         Ok(self.prepare(image, config, progress)?.draw(config))
     }
 
@@ -452,6 +473,7 @@ impl VectorGraphEngine {
         config: &EngineConfig,
         progress: Option<ProgressFn<'_>>,
     ) -> Option<Prepared> {
+        let image = &*glass::settle(image);
         if image.exact_palette_size(64).is_some() {
             return None;
         }
@@ -468,6 +490,7 @@ impl VectorGraphEngine {
         config: &EngineConfig,
         progress: Option<ProgressFn<'_>>,
     ) -> Result<Prepared, EngineError> {
+        let image = &*glass::settle(image);
         let st = if config.profile == "pixel"
             || image.width == 0
             || image.height == 0
@@ -492,11 +515,8 @@ impl VectorGraphEngine {
                 // restores edge contrast lost to upsampling.
                 // Cartoons: flat inks need no edge boost, and the overshoot would invent
                 // tinted halo colours (grey parts turning lilac/green).
-                let default_amount = if style::get() == style::Style::Cartoon { 0.0 } else { 0.45 };
-                let amount: f32 =
-                    std::env::var("VZ_SHARP").ok().and_then(|v| v.parse().ok()).unwrap_or(default_amount);
-                if amount > 0.0 {
-                    up = smooth::unsharp(&up, amount);
+                if style::get() != style::Style::Cartoon {
+                    up = smooth::unsharp(&up, 0.45);
                 }
             }
             style::set_scale(2);
@@ -552,6 +572,10 @@ impl VectorGraphEngine {
             segment::smooth_tone_boundaries(&mut label_map, &palette, iters);
         }
         if !is_pixel_mode && !palette.exact {
+            segment::verify_slivers(image, &mut label_map, &palette);
+            if config.max_colors.is_none() {
+                segment::refine_region_colours(image, &mut label_map, &mut palette);
+            }
             segment::refine_stroke_colours(image, &label_map, &mut palette);
         }
         report("Building shared-edge Vector Graph", 78);
@@ -564,6 +588,7 @@ impl VectorGraphEngine {
                 blur: 0.7,
                 reduce: 1.0,
                 lines: label_map.line_runs,
+                style: style::settings(),
                 vg,
                 palette,
             }));
@@ -575,7 +600,7 @@ impl VectorGraphEngine {
         let mut fitted_edges: Vec<FittedEdge> = vg
             .edges
             .iter()
-            .map(|e| fit_graph_edge(e, config, is_noisy, None, palette.exact))
+            .map(|e| fit_graph_edge(e, config, is_noisy, palette.exact))
             .collect();
         report("Optimizing sub-pixel edge coverage", 93);
         optimize_fitted_edges(image, &vg.edges, &mut fitted_edges, &palette, is_pixel_mode);
@@ -628,7 +653,7 @@ impl VectorGraphEngine {
             let prim = fit_whole_primitive(&region.outer.points, local_tol, is_pixel_mode)?;
             Some(if is_pixel_mode { prim } else { refine_primitive(image, prim, fg_color, bg_ref) })
         };
-        doc.shapes = build_shapes(&vg, &fitted_edges, &palette, is_pixel_mode, refine);
+        doc.shapes = build_shapes(&vg, &fitted_edges, &palette, is_pixel_mode, 1.0, refine);
         doc.contours = describe_edges(&fitted_edges, &vg);
 
         Ok(Prepared::Drawn(doc))
@@ -1076,7 +1101,7 @@ mod tests {
         let mut fitted: Vec<FittedEdge> = vg
             .edges
             .iter()
-            .map(|e| fit_graph_edge(e, &cfg, false, None, false))
+            .map(|e| fit_graph_edge(e, &cfg, false, false))
             .collect();
         let before = fitted.clone();
         optimize_fitted_edges(&img, &vg.edges, &mut fitted, &palette, false);
@@ -1195,5 +1220,503 @@ mod tests {
             "expected smooth sparse nodes <= 160 on curved mascot, got {}",
             stats.node_count
         );
+    }
+
+    /// Renders `color_at` with 4x4 samples per pixel; `None` is transparent.
+    fn render_cutout(w: u32, h: u32, color_at: impl Fn(f64, f64) -> Option<Rgba8>) -> RasterImage {
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for py in 0..h {
+            for px in 0..w {
+                let (mut sum, mut hit) = ([0.0f64; 3], 0.0f64);
+                for k in 0..16 {
+                    let (x, y) = (px as f64 + ((k % 4) as f64 + 0.5) / 4.0, py as f64 + ((k / 4) as f64 + 0.5) / 4.0);
+                    if let Some(c) = color_at(x, y) {
+                        hit += 1.0;
+                        for (s, v) in sum.iter_mut().zip([c.r, c.g, c.b]) {
+                            *s += v as f64;
+                        }
+                    }
+                }
+                let c = sum.map(|s| (s / hit.max(1.0)).round() as u8);
+                rgba.extend_from_slice(&[c[0], c[1], c[2], (hit / 16.0 * 255.0f64).round() as u8]);
+            }
+        }
+        RasterImage::new_rgba(w, h, rgba).unwrap()
+    }
+
+    fn fills(doc: &VectorDocument) -> Vec<String> {
+        doc.shapes.iter().filter_map(|s| s.fill.as_ref().map(|f| f.color().to_hex_rgb())).collect()
+    }
+
+    /// Logos usually come as transparent PNGs. They get the same exact treatment as on paper: thin
+    /// strokes survive, white parts stay and the holes stay open.
+    #[test]
+    fn transparent_logo_keeps_thin_strokes_white_parts_and_holes() {
+        let (navy, white) = (Rgba8::rgb(20, 42, 86), Rgba8::rgb(255, 255, 255));
+        let img = render_cutout(160, 120, |x, y| {
+            let d = (x - 50.0).hypot(y - 60.0);
+            if d < 14.0 {
+                return None; // open centre
+            }
+            if d < 26.0 {
+                return Some(white);
+            }
+            if d < 40.0 {
+                return Some(navy);
+            }
+            // Fine print: bars 1.6 px wide with gaps of 3.4 px.
+            let bar = (105.0..145.0).contains(&x) && (40.0..80.0).contains(&y) && (x - 105.0) % 5.0 < 1.6;
+            bar.then_some(navy)
+        });
+        let doc = VectorGraphEngine
+            .prepare_flat(&img, &EngineConfig::default(), None)
+            .expect("a transparent logo is flat artwork")
+            .draw(&EngineConfig::default());
+        assert!(doc.background.is_none());
+        // Nothing covers the open centre: a ray from it crosses every outline an even number of times.
+        let crossings: usize = doc
+            .shapes
+            .iter()
+            .filter(|s| s.fill.is_some())
+            .filter_map(|s| match &s.primitive {
+                Primitive::Path { segments } => Some(segments.iter().filter(|s| matches!(s, PathSegment::MoveTo { .. })).count()),
+                Primitive::Circle { cx, cy, .. } if (cx - 50.0).hypot(cy - 60.0) < 5.0 => Some(1),
+                _ => None,
+            })
+            .sum();
+        assert!(crossings >= 4 && crossings % 2 == 0, "both rings need a hole: {crossings}");
+        let mut colors = fills(&doc);
+        assert_eq!(colors.iter().filter(|c| **c == "#ffffff").count(), 1, "{colors:?}");
+        assert_eq!(colors.iter().filter(|c| **c != "#ffffff").count(), 9, "ring and eight bars: {colors:?}");
+        colors.sort();
+        colors.dedup();
+        assert_eq!(colors.len(), 2, "no colour of the empty area may show up: {colors:?}");
+    }
+
+    /// Nearly solid everywhere: no pixel shows a pure ink, so nothing may be taken for empty.
+    #[test]
+    fn faintly_transparent_picture_is_not_lost() {
+        let mut img = render_cutout(32, 32, |x, y| ((8.0..24.0).contains(&x) && (8.0..24.0).contains(&y)).then_some(Rgba8::rgb(255, 255, 255)));
+        img.rgba.chunks_exact_mut(4).for_each(|p| p[3] = p[3].min(249));
+        let config = EngineConfig::default();
+        let flat = VectorGraphEngine.prepare_flat(&img, &config, None).map(|p| p.draw(&config));
+        let doc = flat.unwrap_or_else(|| VectorGraphEngine.vectorize(&img, &config).unwrap());
+        assert_eq!(fills(&doc), ["#ffffff"]);
+    }
+
+    /// Drawing must not leave its settings behind for the next picture on the same thread.
+    #[test]
+    fn drawing_restores_the_settings_of_the_thread() {
+        let img = render_cutout(64, 64, |x, y| Some(if (x - 32.0).hypot(y - 32.0) < 20.0 { Rgba8::rgb(200, 30, 40) } else { Rgba8::rgb(255, 255, 255) }));
+        let config = EngineConfig::default();
+        let mut p = VectorGraphEngine.prepare(&img, &config, None).unwrap();
+        style::set(style::Style::Cartoon);
+        style::set_scale(2);
+        if let Prepared::Outlines(o) = &mut p {
+            o.style = style::settings();
+        }
+        style::set(style::Style::Generic);
+        style::set_scale(1);
+        p.draw(&config);
+        assert_eq!((style::get(), style::raw_scale()), (style::Style::Generic, 1));
+    }
+
+    /// A card that fills the picture except for its cut corners is no background to leave out.
+    #[test]
+    fn large_shape_with_transparent_corners_is_drawn() {
+        let red = Rgba8::rgb(184, 33, 38);
+        for corner in [3.0, 22.0] {
+            let img = render_cutout(120, 80, |x, y| {
+                let inside = x + y > corner && (120.0 - x) + (80.0 - y) > corner;
+                inside.then_some(if (x - 60.0).hypot(y - 40.0) < 15.0 { Rgba8::rgb(250, 250, 250) } else { red })
+            });
+            let doc = VectorGraphEngine.vectorize(&img, &EngineConfig::default()).unwrap();
+            let flat = VectorGraphEngine
+                .prepare_flat(&img, &EngineConfig::default(), None)
+                .expect("flat artwork")
+                .draw(&EngineConfig::default());
+            for doc in [doc, flat] {
+                assert!(doc.background.is_none());
+                assert_eq!(fills(&doc).iter().filter(|c| **c == "#b82126").count(), 1, "corner {corner}: {:?}", fills(&doc));
+            }
+        }
+    }
+
+    /// Compression turns one black into patches of nearly the same black. That is still one ink on
+    /// paper, while a real gradient stays one.
+    #[test]
+    fn patches_of_nearly_the_same_ink_are_one_ink_but_a_gradient_is_not() {
+        let ripple = |x: u32, y: u32| ((x * 7 + y * 13) % 3) as u8;
+        let paint = |f: &dyn Fn(f64, f64, u8) -> Rgba8| {
+            let mut img = render_cutout(120, 120, |x, y| Some(f(x, y, 0)));
+            for y in 0..120 {
+                for x in 0..120 {
+                    let c = f(x as f64 + 0.5, y as f64 + 0.5, ripple(x, y));
+                    let i = ((y * 120 + x) * 4) as usize;
+                    // Only even areas ripple; the smooth edges stay.
+                    if (0..3).all(|k| img.rgba[i + k].abs_diff([c.r, c.g, c.b][k]) <= 2) {
+                        img.rgba[i..i + 3].copy_from_slice(&[c.r, c.g, c.b]);
+                    }
+                }
+            }
+            img
+        };
+        let disc = paint(&|x, y, r| {
+            if (x - 60.0).hypot(y - 60.0) > 40.0 {
+                let v = 255 - r;
+                return Rgba8::rgb(v, v, v);
+            }
+            let v = [2, 5, 9][((x / 8.0) as usize + (y / 8.0) as usize) % 3] + r;
+            Rgba8::rgb(v, v, v)
+        });
+        let doc = VectorGraphEngine
+            .prepare_flat(&disc, &EngineConfig::default(), None)
+            .expect("one black disc on paper")
+            .draw(&EngineConfig::default());
+        assert_eq!(doc.shapes.len(), 1, "{:?}", fills(&doc));
+
+        let sky = paint(&|_, y, r| Rgba8::rgb(40 + y as u8 + r, 90 + (y * 0.8) as u8 + r, 200 + r));
+        let sky = VectorGraphEngine.prepare_flat(&sky, &EngineConfig::default(), None).expect("one gradient");
+        let sky = sky.draw(&EngineConfig::default());
+        assert_eq!((gradients(&sky).len(), sky.shapes.len(), sky.background), (1, 1, None));
+    }
+
+    /// Hairlines of two inks that cross each other stay whole and keep their own colours.
+    #[test]
+    fn crossing_hairlines_keep_their_inks() {
+        let (navy, red, white) = (Rgba8::rgb(17, 24, 39), Rgba8::rgb(220, 38, 38), Rgba8::rgb(255, 255, 255));
+        let img = render_cutout(160, 160, |x, y| {
+            let on = |v: f64| v.abs() < 0.6;
+            let r = (x - 80.0).hypot(y - 80.0);
+            Some(if on(x - 80.0) && (12.0..148.0).contains(&y) || on((x - y) / 2f64.sqrt()) && (30.0..130.0).contains(&x) {
+                red
+            } else if [20.0, 34.0, 48.0, 62.0].iter().any(|c| on(r - c)) {
+                navy
+            } else {
+                white
+            })
+        });
+        let config = EngineConfig::default();
+        let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("flat artwork").draw(&config);
+        let near = |c: &str, want: Rgba8| {
+            let c = Rgba8::from_hex(c).unwrap();
+            c.r.abs_diff(want.r).max(c.g.abs_diff(want.g)).max(c.b.abs_diff(want.b)) < 24
+        };
+        let used = fills(&doc);
+        assert!(used.iter().all(|c| [navy, red, white].iter().any(|w| near(c, *w))), "{used:?}");
+        let reds: Vec<&Shape> = doc
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.fill, Some(FillStyle::Solid(c)) if near(&c.to_hex_rgb(), red)))
+            .collect();
+        assert_eq!(reds.len(), 1, "one connected cross, no dashes: {used:?}");
+    }
+
+    fn gradients(doc: &VectorDocument) -> Vec<&ir::Gradient> {
+        doc.shapes.iter().filter_map(|s| if let Some(FillStyle::Gradient(g)) = &s.fill { Some(g) } else { None }).collect()
+    }
+
+    /// A badge with a gradient comes back as one shape with that gradient, whether the paper is
+    /// white or missing, and the sign on it stays plain.
+    #[test]
+    fn gradients_become_gradients() {
+        let ramp = |a: Rgba8, b: Rgba8, t: f64| {
+            let mix = |p: u8, q: u8| (p as f64 + (q as f64 - p as f64) * t.clamp(0.0, 1.0)).round() as u8;
+            Rgba8::rgb(mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b))
+        };
+        let (violet, orange, white) = (Rgba8::rgb(124, 58, 237), Rgba8::rgb(249, 115, 22), Rgba8::rgb(255, 255, 255));
+        let config = EngineConfig::default();
+        let close = |a: Rgba8, b: Rgba8| a.r.abs_diff(b.r).max(a.g.abs_diff(b.g)).max(a.b.abs_diff(b.b)) <= 6;
+        for paper in [Some(white), None] {
+            let img = render_cutout(140, 140, |x, y| {
+                let sign = (x - 70.0).abs() < 18.0 - 0.6 * (y - 70.0).abs() && (y - 70.0).abs() < 26.0;
+                let badge = (20.0..120.0).contains(&x) && (20.0..120.0).contains(&y);
+                if sign { Some(white) } else if badge { Some(ramp(violet, orange, (x + y - 40.0) / 200.0)) } else { paper }
+            });
+            let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("flat but for the gradient").draw(&config);
+            let g = gradients(&doc);
+            assert_eq!((g.len(), doc.structural_stats().shape_count), (1, 2), "{:?}", fills(&doc));
+            assert!(matches!(g[0].kind, ir::GradientKind::Linear { .. }));
+            for (p, want) in [((20.0, 20.0), violet), ((70.0, 70.0), ramp(violet, orange, 0.5)), ((120.0, 120.0), orange)] {
+                let got = g[0].color_at(g[0].position(Point::new(p.0, p.1)));
+                assert!(close(got, want), "at {p:?}: {got:?} instead of {want:?}");
+            }
+        }
+
+        let ball = render_cutout(140, 140, |x, y| {
+            let inside = (x - 70.0).hypot(y - 70.0) < 50.0;
+            Some(if inside { ramp(Rgba8::rgb(219, 234, 254), Rgba8::rgb(30, 58, 138), (x - 55.0).hypot(y - 50.0) / 80.0) } else { white })
+        });
+        let doc = VectorGraphEngine.prepare_flat(&ball, &config, None).expect("a ball").draw(&config);
+        let g = gradients(&doc);
+        assert_eq!(g.len(), 1);
+        let ir::GradientKind::Radial { center, .. } = g[0].kind else { panic!("{:?}", g[0].kind) };
+        assert!((center.x - 55.0).hypot(center.y - 50.0) < 2.0, "{center:?}");
+    }
+
+    fn blend(a: Rgba8, b: Rgba8, t: f64) -> Rgba8 {
+        let mix = |p: u8, q: u8| (p as f64 + (q as f64 - p as f64) * t.clamp(0.0, 1.0)).round() as u8;
+        Rgba8::rgb(mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b))
+    }
+
+    /// Rings that are squashed and turned are measured as what they are.
+    #[test]
+    fn squashed_rings_become_an_elliptical_gradient() {
+        let (sin, cos) = 30f64.to_radians().sin_cos();
+        let img = render_cutout(160, 160, |x, y| {
+            let (u, v) = (x - 85.0, y - 75.0);
+            let t = (u * cos + v * sin).hypot((v * cos - u * sin) / 0.5) / 120.0;
+            let inside = (x - 80.0).hypot(y - 80.0) < 62.0;
+            Some(if inside { blend(Rgba8::rgb(255, 230, 120), Rgba8::rgb(150, 20, 60), t) } else { Rgba8::rgb(255, 255, 255) })
+        });
+        let config = EngineConfig::default();
+        let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("a ball").draw(&config);
+        let g = gradients(&doc);
+        assert_eq!((g.len(), doc.shapes.len()), (1, 1), "{:?}", fills(&doc));
+        let ir::GradientKind::Radial { center, ratio, angle, .. } = g[0].kind else { panic!("{:?}", g[0].kind) };
+        assert!((center.x - 85.0).hypot(center.y - 75.0) < 1.5 && (ratio - 0.5).abs() < 0.03, "{:?}", g[0].kind);
+        assert!((angle - 30.0).rem_euclid(180.0).min((30.0 - angle).rem_euclid(180.0)) < 2.0, "{angle}");
+    }
+
+    /// Thirteen levels from pixel to pixel is no edge as long as it goes on evenly.
+    #[test]
+    fn a_steep_gradient_in_a_tiny_picture_is_one_gradient() {
+        let ramp = render_cutout(24, 24, |x, _| Some(blend(Rgba8::rgb(0, 0, 0), Rgba8::rgb(255, 0, 0), x / 24.0)));
+        assert_eq!(gradient::flatten(&ramp).expect("a gradient").fields.len(), 1);
+    }
+
+    /// Compression ripples along the border of a panel. Faint bars far from it are no ripples.
+    #[test]
+    fn faint_marks_on_a_rippled_gradient_stay() {
+        let panel = |x: f64, y: f64| (20.0..180.0).contains(&x) && (20.0..120.0).contains(&y);
+        let bar = |x: f64, y: f64| (60.0..140.0).contains(&x) && (55.0..85.0).contains(&y) && (x - 60.0) % 25.0 < 3.0;
+        let mut img = render_cutout(200, 140, |x, y| {
+            let ground = blend(Rgba8::rgb(20, 30, 60), Rgba8::rgb(120, 150, 210), (x - 20.0) / 160.0);
+            Some(if bar(x, y) { Rgba8::rgb(ground.r + 12, ground.g + 12, ground.b + 12) } else if panel(x, y) { ground } else { Rgba8::rgb(255, 255, 255) })
+        });
+        let mut state = 5u32;
+        for (i, p) in img.rgba.chunks_exact_mut(4).enumerate() {
+            let (x, y) = ((i % 200) as f64, (i / 200) as f64);
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            if panel(x, y) && !((27.0..173.0).contains(&x) && (27.0..113.0).contains(&y)) {
+                let d = (state >> 24) as i32 % 9 - 4;
+                p[..3].iter_mut().for_each(|v| *v = (*v as i32 + d).clamp(0, 255) as u8);
+            }
+        }
+        let config = EngineConfig::default();
+        let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("a panel with bars").draw(&config);
+        assert_eq!(doc.structural_stats().shape_count, 5, "{:?}", fills(&doc));
+    }
+
+    /// A small noisy panel with a gradient, lost in a large empty page, is still a gradient.
+    #[test]
+    fn a_small_gradient_on_a_large_page_is_kept() {
+        let panel = |x: f64, y: f64| (100.0..170.0).contains(&x) && (100.0..124.0).contains(&y);
+        let mut img = render_cutout(512, 256, |x, y| {
+            Some(if panel(x, y) { blend(Rgba8::rgb(30, 90, 190), Rgba8::rgb(90, 150, 250), (x - 100.0) / 70.0) } else { Rgba8::rgb(255, 255, 255) })
+        });
+        let mut state = 11u32;
+        for (i, p) in img.rgba.chunks_exact_mut(4).enumerate() {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            if panel((i % 512) as f64, (i / 512) as f64) {
+                let d = (state >> 24) as i32 % 9 - 4;
+                p[..3].iter_mut().for_each(|v| *v = (*v as i32 + d).clamp(0, 255) as u8);
+            }
+        }
+        let config = EngineConfig::default();
+        let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("one panel").draw(&config);
+        assert_eq!((gradients(&doc).len(), doc.structural_stats().shape_count), (1, 1), "{:?}", fills(&doc));
+    }
+
+    /// Two gradients that touch, and run into each other without an edge at one end, stay two.
+    #[test]
+    fn touching_gradients_are_told_apart() {
+        let (blue, navy, sky) = (Rgba8::rgb(40, 130, 255), Rgba8::rgb(0, 60, 190), Rgba8::rgb(150, 220, 255));
+        let img = render_cutout(200, 200, |x, y| {
+            let inside = (20.0..180.0).contains(&x) && (20.0..180.0).contains(&y);
+            let shade = if y < 100.0 { blend(blue, sky, (x - 20.0) / 160.0) } else { blend(blue, navy, (x - 20.0) / 160.0) };
+            Some(if inside { shade } else { Rgba8::rgb(255, 255, 255) })
+        });
+        let config = EngineConfig::default();
+        let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("two gradients").draw(&config);
+        assert_eq!((gradients(&doc).len(), doc.structural_stats().shape_count), (2, 2), "{:?}", fills(&doc));
+        // The seam between them is backed by a stroke in the gradient of the lower one.
+        let seam = doc.shapes.iter().find(|s| s.is_seam_underlay()).and_then(|s| s.stroke.clone()).expect("a seam");
+        assert!((seam.width - 0.9).abs() < 1e-9 && seam.gradient.as_ref() == Some(gradients(&doc)[0]), "{seam:?}");
+        for (p, want) in [((160.0, 60.0), blend(blue, sky, 0.875)), ((160.0, 140.0), blend(blue, navy, 0.875))] {
+            let at = Point::new(p.0, p.1);
+            let near = |g: &&ir::Gradient| {
+                let c = g.color_at(g.position(at));
+                c.r.abs_diff(want.r).max(c.g.abs_diff(want.g)).max(c.b.abs_diff(want.b)) <= 6
+            };
+            assert!(gradients(&doc).iter().any(near), "nothing like {want:?} at {p:?}");
+        }
+    }
+
+    /// Resizing leaves black text a unit or two off here and there. That is still one black.
+    #[test]
+    fn nearly_black_is_black() {
+        let config = EngineConfig::default();
+        let mut img = render_cutout(120, 60, |x, y| {
+            let bar = (10.0..110.0).contains(&x) && (10.0..50.0).contains(&y) && (x + 0.2 * y - 10.0) % 20.0 < 9.0;
+            Some(if bar { Rgba8::rgb(0, 0, 0) } else { Rgba8::rgb(255, 255, 255) })
+        });
+        for (i, p) in img.rgba.chunks_exact_mut(4).enumerate() {
+            // Bands of ten rows.
+            if p[0] == 0 && i / 1200 % 2 == 0 {
+                p[..3].copy_from_slice(&[1, 1, 1]);
+            }
+        }
+        let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("flat artwork").draw(&config);
+        assert!(!doc.shapes.is_empty() && fills(&doc).iter().all(|c| c == "#000000"), "{:?}", fills(&doc));
+    }
+
+    /// Compression noise is cut off at 255 and at 0, which pulls averages inwards.
+    #[test]
+    fn noisy_paper_and_ink_are_pure() {
+        let config = EngineConfig::default();
+        let mut img = render_cutout(160, 160, |x, y| {
+            Some(if (x - 80.0).hypot(y - 80.0) < 45.0 { Rgba8::rgb(230, 0, 0) } else { Rgba8::rgb(255, 255, 255) })
+        });
+        let mut state = 7u32;
+        for v in img.rgba.iter_mut().enumerate().filter(|v| v.0 % 4 != 3).map(|v| v.1) {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = (*v as i32 + (state >> 24) as i32 % 13 - 6).clamp(0, 255) as u8;
+        }
+        let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("flat artwork").draw(&config);
+        assert_eq!(doc.background, Some(Rgba8::rgb(255, 255, 255)));
+        let c = Rgba8::from_hex(&fills(&doc)[0]).unwrap();
+        assert!(c.r.abs_diff(230) <= 2 && (c.g, c.b) == (0, 0), "{c:?}");
+    }
+
+    /// A small line of text with a gradient across all of it: no letter is large enough to
+    /// measure it alone, and dots have hardly any inside at all.
+    #[test]
+    fn small_letters_share_one_gradient() {
+        let config = EngineConfig::default();
+        let img = render_cutout(150, 44, |x, y| {
+            let k = ((x - 6.0) / 14.0).floor();
+            let letter = (0.0..10.0).contains(&k) && (x - 6.0) % 14.0 < 5.3;
+            let dot = (x - 6.0) % 14.0 < 5.3 && k % 3.0 == 0.0 && (6.0..11.0).contains(&y);
+            let t = ((y - 4.0) / 36.0).clamp(0.0, 1.0);
+            ((letter && (13.0..40.0).contains(&y)) || (letter && dot))
+                .then(|| Rgba8::rgb((150.0 + 10.0 * t) as u8, (50.0 + 80.0 * t) as u8, 250))
+        });
+        let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("flat but for the gradient").draw(&config);
+        let g = gradients(&doc);
+        assert_eq!((g.len(), doc.structural_stats().shape_count), (14, 14), "{:?}", fills(&doc));
+        assert!(g.iter().all(|x| *x == g[0]));
+    }
+
+    /// A panel that fades out towards the top looks like a gradient to white, and becomes one.
+    #[test]
+    fn fading_surfaces_become_gradients() {
+        let config = EngineConfig::default();
+        let mut img = render_cutout(120, 120, |x, y| {
+            ((20.0..100.0).contains(&x) && (10.0..110.0).contains(&y)).then_some(Rgba8::rgb(90, 0, 200))
+        });
+        for (i, p) in img.rgba.chunks_exact_mut(4).enumerate() {
+            let t = ((i / 120) as f32 - 10.0) / 100.0;
+            p[3] = (p[3] as f32 * (0.1 + 0.8 * t).clamp(0.0, 1.0)).round() as u8;
+        }
+        let doc = VectorGraphEngine.vectorize(&img, &config).unwrap();
+        let g = gradients(&doc);
+        assert_eq!((g.len(), doc.structural_stats().shape_count), (1, 1), "{:?}", fills(&doc));
+        let middle = g[0].color_at(g[0].position(Point::new(60.0, 60.0)));
+        assert!(middle.r.abs_diff(172) < 6 && middle.g.abs_diff(127) < 6 && middle.b.abs_diff(227) < 6, "{middle:?}");
+    }
+
+    /// Tinted glass gets the colour it has on white paper, not its full colour, and no rim.
+    #[test]
+    fn see_through_surfaces_keep_their_look() {
+        let config = EngineConfig::default();
+        let mut img = render_cutout(140, 100, |x, y| {
+            let glass = (x - 45.0).hypot(y - 50.0) < 30.0;
+            let solid = (90.0..125.0).contains(&x) && (30.0..70.0).contains(&y);
+            if glass { Some(Rgba8::rgb(200, 0, 0)) } else { solid.then_some(Rgba8::rgb(0, 0, 160)) }
+        });
+        for (i, p) in img.rgba.chunks_exact_mut(4).enumerate() {
+            if i % 140 < 80 {
+                p[3] = (p[3] as f32 * 0.4).round() as u8;
+            }
+        }
+        let flat = VectorGraphEngine.prepare_flat(&img, &config, None).expect("flat artwork").draw(&config);
+        let any = VectorGraphEngine.prepare(&img, &config, None).unwrap().draw(&config);
+        for doc in [flat, any] {
+            assert!(doc.background.is_none());
+            let mut used = fills(&doc);
+            used.sort();
+            let near = |c: &str, want: [u8; 3]| {
+                let c = Rgba8::from_hex(c).unwrap();
+                c.r.abs_diff(want[0]).max(c.g.abs_diff(want[1])).max(c.b.abs_diff(want[2])) <= 4
+            };
+            assert!(used.len() == 2 && near(&used[0], [0, 0, 160]) && near(&used[1], [233, 153, 153]), "{used:?}");
+        }
+    }
+
+    /// A grey outline between a dark sign and white paper has just the colour a blurred edge
+    /// between them would have. Ripple in a compressed picture may not make it one.
+    #[test]
+    fn rippled_grey_outline_is_kept() {
+        let config = EngineConfig::default();
+        let mut img = render_cutout(160, 160, |x, y| {
+            let r = (x - 80.0).abs().max((y - 80.0).abs()).max(((x - 80.0).abs() + (y - 80.0).abs()) * 0.75);
+            Some(if r < 60.0 { Rgba8::rgb(60, 58, 72) } else if r < 64.5 { Rgba8::rgb(204, 204, 204) } else { Rgba8::rgb(255, 255, 255) })
+        });
+        for (i, p) in img.rgba.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i % 160, i / 160);
+            let ripple = if (190..220).contains(&p[0]) { [7, 0, -7, 0][(x + y) % 4] } else { [1, -1, 2, 0][(x * 3 + y) % 4] };
+            (0..3).for_each(|c| p[c] = (p[c] as i32 + ripple).clamp(0, 255) as u8);
+        }
+        let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("flat artwork").draw(&config);
+        let grey = |c: &String| Rgba8::from_hex(c).is_some_and(|c| c.r.abs_diff(204) < 8 && c.b.abs_diff(204) < 8);
+        assert!(fills(&doc).iter().any(grey), "{:?}", fills(&doc));
+    }
+
+    /// What is painted over a gradient must keep clear of everything else in the picture: thin
+    /// strokes without a calm inside, and small spots in one of the gradient's own colours.
+    #[test]
+    fn small_things_next_to_a_gradient_stay_what_they_are() {
+        let white = Rgba8::rgb(255, 255, 255);
+        let ramp = |t: f64| {
+            let t = t.clamp(0.0, 1.0);
+            Rgba8::rgb((20.0 + 200.0 * t) as u8, (150.0 - 60.0 * t) as u8, (60.0 + 120.0 * t) as u8)
+        };
+        let config = EngineConfig::default();
+        let img = render_cutout(200, 200, |x, y| {
+            let line = (x - 80.0).abs() < 0.9 && (y - 80.0).abs() < 40.0 || (y - 80.0).abs() < 0.9 && (x - 80.0).abs() < 40.0;
+            let badge = (20.0..140.0).contains(&x) && (20.0..140.0).contains(&y);
+            // Two spots outside in the colours the gradient has in its middle and at a quarter.
+            let spot = |cx: f64| (x - cx).hypot(y - 170.0) < 4.0;
+            Some(if spot(60.0) { ramp(0.5) } else if spot(110.0) { ramp(0.25) } else if badge && !line { ramp((x - 20.0) / 120.0) } else { white })
+        });
+        let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("flat but for the gradient").draw(&config);
+        assert_eq!(gradients(&doc).len(), 1, "{:?}", fills(&doc));
+        let near = |c: &str, want: Rgba8| {
+            let c = Rgba8::from_hex(c).unwrap();
+            c.r.abs_diff(want.r).max(c.g.abs_diff(want.g)).max(c.b.abs_diff(want.b)) <= 12
+        };
+        let plain: Vec<String> =
+            doc.shapes.iter().filter_map(|s| if let Some(FillStyle::Solid(c)) = &s.fill { Some(c.to_hex_rgb()) } else { None }).collect();
+        for want in [ramp(0.5), ramp(0.25)] {
+            assert_eq!(plain.iter().filter(|c| near(c, want)).count(), 1, "one plain spot {want:?}: {plain:?}");
+        }
+        assert!(plain.iter().all(|c| [white, ramp(0.5), ramp(0.25)].iter().any(|w| near(c, *w))), "no other ink: {plain:?}");
+    }
+
+    /// Neither soft steps between plain colours nor picture-like shading may turn into a gradient.
+    #[test]
+    fn steps_and_shading_are_no_gradients() {
+        let ripple = |x: f64, y: f64| (((x as u32) * 7 + (y as u32) * 13) % 4) as u8;
+        let steps = render_cutout(120, 120, |x, y| {
+            let v = if x < 60.0 { 236 } else { 250 } + ripple(x, y);
+            Some(Rgba8::rgb(v, v, v))
+        });
+        assert!(gradient::flatten(&steps).is_none());
+        let shaded = render_cutout(120, 120, |x, y| {
+            let v = 128.0 + 60.0 * (x / 11.0).sin() * (y / 13.0).cos() + 20.0 * (x / 40.0).cos();
+            Some(Rgba8::rgb(v as u8, (v * 0.8) as u8, 90))
+        });
+        assert!(gradient::flatten(&shaded).is_none());
     }
 }

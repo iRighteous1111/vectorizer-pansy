@@ -58,6 +58,20 @@ pub fn scale() -> usize {
     }
 }
 
+/// The settings of this thread, to be handed to its helpers: they start with the defaults.
+#[derive(Clone, Copy)]
+pub struct Settings(Style, usize, bool);
+
+pub fn settings() -> Settings {
+    Settings(get(), raw_scale(), monotone())
+}
+
+pub fn apply(s: Settings) {
+    set(s.0);
+    set_scale(s.1);
+    MONOTONE.with(|c| c.set(s.2));
+}
+
 pub fn set(s: Style) {
     STYLE.with(|c| c.set(s));
 }

@@ -88,12 +88,103 @@ pub enum FillRule {
 #[serde(tag = "type", content = "color", rename_all = "snake_case")]
 pub enum FillStyle {
     Solid(Rgba8),
+    Gradient(Gradient),
+}
+
+impl FillStyle {
+    /// One colour that stands for the whole fill.
+    pub fn color(&self) -> Rgba8 {
+        match self {
+            FillStyle::Solid(c) => *c,
+            FillStyle::Gradient(g) => g.color_at(0.5),
+        }
+    }
+}
+
+/// Threads to work with: one per processor, or `VZ_THREADS` when several drawings are made side by
+/// side. The result does not depend on it.
+pub fn threads() -> usize {
+    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let wanted = || std::env::var("VZ_THREADS").ok()?.parse().ok().filter(|&n: &usize| n > 0);
+    *COUNT.get_or_init(|| wanted().unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |c| c.get())))
+}
+
+/// A colour that changes evenly across a shape, in document coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Gradient {
+    pub kind: GradientKind,
+    /// Position from 0 to 1 and colour, in rising order; at least two.
+    pub stops: Vec<(f64, Rgba8)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GradientKind {
+    Linear { from: Point, to: Point },
+    /// Rings around a point. `radius` is measured along the direction `angle` (in degrees); across
+    /// it the rings are `ratio` times as wide, so 1 gives circles.
+    Radial { center: Point, radius: f64, ratio: f64, angle: f64 },
+}
+
+impl Gradient {
+    /// Position of a point along the gradient, not limited to 0..1.
+    pub fn position(&self, p: Point) -> f64 {
+        match self.kind {
+            GradientKind::Linear { from, to } => {
+                let (dx, dy) = (to.x - from.x, to.y - from.y);
+                ((p.x - from.x) * dx + (p.y - from.y) * dy) / (dx * dx + dy * dy).max(1e-12)
+            }
+            GradientKind::Radial { center, radius, ratio, angle } => {
+                let (sin, cos) = angle.to_radians().sin_cos();
+                let (x, y) = (p.x - center.x, p.y - center.y);
+                (x * cos + y * sin).hypot((y * cos - x * sin) / ratio.max(1e-9)) / radius.max(1e-9)
+            }
+        }
+    }
+
+    /// Exact colour (0..255 per channel) at a position.
+    pub fn rgb_at(&self, t: f64) -> [f64; 3] {
+        let rgb = |c: Rgba8| [c.r as f64, c.g as f64, c.b as f64];
+        if self.stops.is_empty() {
+            return [0.0; 3];
+        }
+        let k = self.stops.iter().position(|s| s.0 >= t).unwrap_or(self.stops.len() - 1);
+        if k == 0 {
+            return rgb(self.stops[0].1);
+        }
+        let (a, b) = (self.stops[k - 1], self.stops[k]);
+        let u = ((t - a.0) / (b.0 - a.0).max(1e-9)).clamp(0.0, 1.0);
+        let (ca, cb) = (rgb(a.1), rgb(b.1));
+        std::array::from_fn(|c| ca[c] + (cb[c] - ca[c]) * u)
+    }
+
+    pub fn color_at(&self, t: f64) -> Rgba8 {
+        let c = self.rgb_at(t).map(|v| v.round().clamp(0.0, 255.0) as u8);
+        Rgba8::rgb(c[0], c[1], c[2])
+    }
+
+    pub fn scale(&mut self, s: f64) {
+        let by = |p: &mut Point| *p = Point::new(p.x * s, p.y * s);
+        match &mut self.kind {
+            GradientKind::Linear { from, to } => {
+                by(from);
+                by(to);
+            }
+            GradientKind::Radial { center, radius, .. } => {
+                by(center);
+                *radius *= s;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StrokeStyle {
     pub color: Rgba8,
     pub width: f64,
+    /// Drawn instead of the plain colour where the format can do it.
+    #[serde(default)]
+    pub gradient: Option<Gradient>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -218,6 +309,14 @@ fn scale_segments(segments: &mut [PathSegment], s: f64) {
     }
 }
 
+impl Shape {
+    /// Seam underlays (`vg_N_seam`) are strokes that hide anti-aliasing gaps between neighbours
+    /// on screen. They repeat an outline that is already there: no part of the drawing.
+    pub fn is_seam_underlay(&self) -> bool {
+        self.fill.is_none() && self.id.as_deref().is_some_and(|id| id.starts_with("vg_") && id.ends_with("_seam"))
+    }
+}
+
 impl VectorDocument {
     /// Uniformly scales every coordinate, size and stroke width (used when the image was
     /// vectorized at a higher internal resolution).
@@ -231,6 +330,12 @@ impl VectorDocument {
         for shape in &mut self.shapes {
             if let Some(st) = &mut shape.stroke {
                 st.width *= s;
+                if let Some(g) = &mut st.gradient {
+                    g.scale(s);
+                }
+            }
+            if let Some(FillStyle::Gradient(g)) = &mut shape.fill {
+                g.scale(s);
             }
             match &mut shape.primitive {
                 Primitive::Circle { cx, cy, r } => {
@@ -284,7 +389,7 @@ impl VectorDocument {
 
     pub fn structural_stats(&self) -> StructuralStats {
         let mut stats = StructuralStats::default();
-        for shape in &self.shapes {
+        for shape in self.shapes.iter().filter(|s| !s.is_seam_underlay()) {
             stats.shape_count += 1;
             match &shape.primitive {
                 Primitive::Circle { .. } => {
@@ -403,51 +508,6 @@ impl RasterImage {
             rgba,
         })
     }
-}
-
-/// Dense per-pixel AI structural guidance maps (sharp corners + straight-vs-curved boundary cues).
-#[derive(Debug, Clone)]
-pub struct StructureHints {
-    pub width: u32,
-    pub height: u32,
-    pub corner_map: Vec<f32>,
-    pub straight_map: Vec<f32>,
-}
-
-impl StructureHints {
-    #[inline]
-    pub fn sample_corner(&self, x: f64, y: f64) -> f32 {
-        sample_bilinear(&self.corner_map, self.width as usize, self.height as usize, x, y)
-    }
-
-    #[inline]
-    pub fn sample_straight(&self, x: f64, y: f64) -> f32 {
-        sample_bilinear(&self.straight_map, self.width as usize, self.height as usize, x, y)
-    }
-}
-
-#[inline]
-fn sample_bilinear(map: &[f32], w: usize, h: usize, x: f64, y: f64) -> f32 {
-    if w == 0 || h == 0 || map.len() < w * h {
-        return 0.0;
-    }
-    let cx = x.clamp(0.0, (w - 1) as f64);
-    let cy = y.clamp(0.0, (h - 1) as f64);
-    let x0 = cx.floor() as usize;
-    let y0 = cy.floor() as usize;
-    let x1 = (x0 + 1).min(w - 1);
-    let y1 = (y0 + 1).min(h - 1);
-    let wx = (cx - x0 as f64) as f32;
-    let wy = (cy - y0 as f64) as f32;
-
-    let v00 = map[y0 * w + x0];
-    let v10 = map[y0 * w + x1];
-    let v01 = map[y1 * w + x0];
-    let v11 = map[y1 * w + x1];
-
-    let top = v00 * (1.0 - wx) + v10 * wx;
-    let bot = v01 * (1.0 - wx) + v11 * wx;
-    top * (1.0 - wy) + bot * wy
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -577,6 +637,7 @@ mod tests {
             stroke: Some(StrokeStyle {
                 color: Rgba8::rgb(0, 0, 0),
                 width: 2.0,
+                gradient: None,
             }),
         });
 

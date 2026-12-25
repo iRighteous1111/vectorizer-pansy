@@ -14,10 +14,10 @@ use crate::segment::LabelMap;
 use ir::color::{oklab_distance, srgb_to_oklab, Oklab};
 use ir::{EngineConfig, Point, RasterImage, Rgba8};
 
-type C3 = [f32; 3];
+pub(crate) type C3 = [f32; 3];
 const NONE: u16 = u16::MAX - 2;
 
-fn d2(a: C3, b: C3) -> f32 {
+pub(crate) fn d2(a: C3, b: C3) -> f32 {
     (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
 }
 
@@ -32,7 +32,7 @@ fn soft_mix(p: C3, a: C3, b: C3) -> (f32, f32) {
 }
 
 /// Share of `a` in `p` and the distance of `p` from the segment a..b.
-fn mix(p: C3, a: C3, b: C3) -> (f32, f32) {
+pub(crate) fn mix(p: C3, a: C3, b: C3) -> (f32, f32) {
     let v = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     let l = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
     if l < 1.0 {
@@ -118,13 +118,15 @@ fn ink_fit(pixels: impl Iterator<Item = usize>, top: &[usize], c: C3, fills: &Ne
 /// Colour space for mixing: luma counts more than chroma, because JPEG stores chroma at half
 /// resolution and smears it across edges. Linear, so mixtures stay straight segments.
 /// `chroma` lowers the weight of colour further where it was measured to be smeared.
-fn work(c: C3, chroma: f32) -> C3 {
+pub(crate) fn work(c: C3, chroma: f32) -> C3 {
     let y = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
     [1.6 * y, 0.62 * chroma * (c[2] - y), 0.72 * chroma * (c[0] - y)]
 }
 
+/// For telling inks apart. Oklab is very steep next to black: it puts #010001 as far from #000000
+/// as two greys nobody would mix up. Screens show no difference there, so the floor is raised.
 fn lab(c: C3) -> Oklab {
-    srgb_to_oklab(rgb8(c))
+    srgb_to_oklab(rgb8(c.map(|v| v.hypot(6.0))))
 }
 
 fn rgb8(c: C3) -> Rgba8 {
@@ -216,15 +218,207 @@ fn explain_at(p: C3, near: &Near, col: &[C3], vary: f32) -> (u16, f32, f32, u16)
     best
 }
 
+/// Colour of a transparent picture's empty areas while it is measured, as far as possible from
+/// its own colours and from the blends its edges make. `None` when parts are see-through on
+/// purpose (glass, soft shadows): those are no mixture of an ink and nothing.
+fn matte_for(img: &RasterImage) -> Option<C3> {
+    if crate::glass::has_glass(img) {
+        return None;
+    }
+    let mut bins: crate::HashMap<u32, u32> = Default::default();
+    for p in img.rgba.chunks_exact(4).filter(|p| p[3] >= 250) {
+        *bins.entry(((p[0] as u32 >> 4) << 8) | ((p[1] as u32 >> 4) << 4) | (p[2] as u32 >> 4)).or_default() += 1;
+    }
+    let mut bins: Vec<(u32, u32)> = bins.into_iter().collect();
+    bins.sort_by_key(|b| (std::cmp::Reverse(b.1), b.0));
+    let inks: Vec<C3> = bins
+        .iter()
+        .take(32)
+        .map(|&(k, _)| work([(k >> 8 & 15) as f32 * 17.0, (k >> 4 & 15) as f32 * 17.0, (k & 15) as f32 * 17.0], 1.0))
+        .collect();
+    // Without a single solid pixel any colour could be the one that is drawn.
+    if inks.is_empty() {
+        return None;
+    }
+    let steps = [0.0f32, 128.0, 255.0];
+    let candidates = (0..27).map(|k| [steps[k / 9], steps[k / 3 % 3], steps[k % 3]]);
+    let room = |c: C3| {
+        let m = work(c, 1.0);
+        let apart = inks.iter().map(|&a| d2(a, m).sqrt()).fold(f32::MAX, f32::min);
+        // An ink halfway between another ink and the matte would look like that ink's edge.
+        let mut clear = f32::MAX;
+        for (i, &a) in inks.iter().enumerate() {
+            for (j, &b) in inks.iter().enumerate() {
+                if i != j && d2(a, b) > 24.0 * 24.0 {
+                    clear = clear.min(mix(b, a, m).1);
+                }
+            }
+        }
+        apart.min(3.0 * clear + 40.0)
+    };
+    candidates.map(|c| (room(c), c)).max_by(|a, b| a.0.total_cmp(&b.0)).map(|c| c.1)
+}
+
+/// Compression surrounds edges with patches slightly off the true ink ("almost white" on white).
+/// They pass for inks of their own, although they run into the real one without any edge. Such an
+/// echo joins the ink it leans on. A gradient is different: its steps run into two neighbours.
+/// Blacks a few levels apart are held to less: Oklab sees them far apart, eyes do not.
+fn merge_echoes(seed: &mut [u16], col: &[C3], labs: &[Oklab], core: &[bool], w: usize, h: usize) {
+    let n = labs.len();
+    let black = |a: C3, b: C3| (0..3).all(|c| a[c].max(b[c]) <= 24.0 && (a[c] - b[c]).abs() <= 10.0);
+    for _ in 0..n {
+        let mut area = vec![0usize; n];
+        let mut contact = vec![0usize; n * n];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                if seed[i] == NONE {
+                    continue;
+                }
+                area[seed[i] as usize] += 1;
+                for j in [(x + 1 < w).then(|| i + 1), (y + 1 < h).then(|| i + w)].into_iter().flatten() {
+                    if core[i] && core[j] && seed[j] != NONE && seed[j] != seed[i] {
+                        contact[seed[i] as usize * n + seed[j] as usize] += 1;
+                        contact[seed[j] as usize * n + seed[i] as usize] += 1;
+                    }
+                }
+            }
+        }
+        // Smallest first, so patches of patches end up in the real ink as well.
+        let echo = (0..n)
+            .filter(|&k| area[k] > 0)
+            .filter_map(|k| {
+                let row = &contact[k * n..(k + 1) * n];
+                let all: usize = row.iter().sum();
+                let into = (0..n).max_by_key(|&j| (row[j], std::cmp::Reverse(j)))?;
+                // An echo is a narrow fringe. A panel with a body of its own is meant to be there.
+                let fringe = row[into] * 8 > area[k] && area[into] > area[k];
+                let close = row[into] * 10 >= all * 9 && oklab_distance(labs[k], labs[into]) < 0.08;
+                (fringe && (close || black(col[k], col[into]))).then_some((k, into))
+            })
+            .min_by_key(|&(k, _)| (area[k], k));
+        let Some((k, into)) = echo else { return };
+        seed.iter_mut().filter(|s| **s == k as u16).for_each(|s| *s = into as u16);
+    }
+}
+
+/// Finds the inks and the exact layout of flat artwork. Transparent areas are filled with a
+/// colour of their own first, which turns soft cut-out edges into ordinary edges between inks.
 pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, LabelMap)> {
+    if img.rgba.iter().skip(3).step_by(4).all(|&a| a >= 250) {
+        return segment_painted(img, cfg);
+    }
+    if img.width < 16 || img.height < 16 {
+        return None;
+    }
+    let matte = matte_for(img)?;
+    let mut filled = img.clone();
+    for p in filled.rgba.chunks_exact_mut(4) {
+        let a = p[3] as f32 / 255.0;
+        for c in 0..3 {
+            p[c] = (p[c] as f32 * a + matte[c] * (1.0 - a)).round() as u8;
+        }
+        p[3] = 255;
+    }
+    let (mut palette, map) = segment_painted(&filled, cfg)?;
+    let l = srgb_to_oklab(rgb8(matte));
+    let k = nearest(l, &palette.oklab);
+    palette.clear_idx = (oklab_distance(l, palette.oklab[k]) < 0.03).then_some(k);
+    palette.background_idx = None;
+    palette.has_transparency = true;
+    Some((palette, map))
+}
+
+/// Paints over the gradients, if there are any, and reads the rest as plain inks.
+fn segment_painted(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, LabelMap)> {
+    let wanted = matches!(cfg.profile.as_str(), "auto" | "logo" | "poster") && cfg.max_colors.is_none();
+    let Some(painted) = wanted.then(|| crate::gradient::flatten(img)).flatten() else {
+        return segment_opaque(img, cfg, 0, None);
+    };
+    // Noise makes plain areas look like gentle gradients. If plain inks explain the picture and
+    // do not run into each other, it has none.
+    // Only the places where the gradients would be count.
+    let there: Vec<bool> = img.rgba.chunks_exact(4).zip(painted.image.rgba.chunks_exact(4)).map(|p| p.0 != p.1).collect();
+    let plain = if painted.doubtful {
+        segment_opaque(img, cfg, 0, None)
+    } else {
+        painted.restless.then(|| segment_opaque(img, cfg, 0, Some((&there, if painted.noisy { FADES } else { FADES_CLEAN })))).flatten()
+    };
+    plain.or_else(|| read_painted(img, painted, cfg)).or_else(|| segment_opaque(img, cfg, 0, None))
+}
+
+fn read_painted(img: &RasterImage, painted: crate::gradient::Flattened, cfg: &EngineConfig) -> Option<(Palette, LabelMap)> {
+    debug_assert_eq!(img.rgba.len(), painted.image.rgba.len());
+    if std::env::var("VZ_DEBUG").is_ok() {
+        painted.fields.iter().for_each(|f| eprintln!("gradient {:?} for {:?}", rgb8(f.0).to_hex_rgb(), f.1));
+    }
+    let (mut palette, map) = segment_opaque(&painted.image, cfg, painted.fields.len(), None)?;
+    let scale = map.fine.as_ref().map_or(1, |f| f.scale) as f64;
+    for &(c, ref g) in &painted.fields {
+        let mut g = g.clone();
+        let l = srgb_to_oklab(rgb8(c));
+        let k = nearest(l, &palette.oklab);
+        if oklab_distance(l, palette.oklab[k]) < 0.03 {
+            g.scale(scale);
+            palette.gradients.push((k, g));
+        }
+    }
+    recolour(&mut palette, &map, img, &painted.image);
+    // The page can only be filled with one colour; a gradient behind everything is a shape.
+    if !cfg.strip_background && palette.gradients.iter().any(|g| Some(g.0) == palette.background_idx) {
+        palette.background_idx = None;
+    }
+    Some((palette, map))
+}
+
+/// Inks found only where gradients were painted over are mixtures with a stand-in. Their shapes
+/// get the colour that is really there.
+fn recolour(palette: &mut Palette, map: &LabelMap, img: &RasterImage, painted: &RasterImage) {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let s = map.width / w.max(1);
+    if s == 0 || map.labels.len() != w * s * h * s {
+        return;
+    }
+    // One look per pixel, at its middle.
+    let labels = (0..w * h).map(|i| map.labels[(i / w * s + s / 2) * map.width + i % w * s + s / 2]);
+    // Pixels, those painted over, and the sum of their real colours.
+    let mut seen = vec![(0usize, 0usize, [0u64; 3]); palette.colors.len()];
+    for ((l, a), b) in labels.zip(img.rgba.chunks_exact(4)).zip(painted.rgba.chunks_exact(4)) {
+        let Some(s) = seen.get_mut(l as usize) else { continue };
+        s.0 += 1;
+        if a != b {
+            s.1 += 1;
+            (0..3).for_each(|c| s.2[c] += a[c] as u64);
+        }
+    }
+    for (k, (all, over, sum)) in seen.into_iter().enumerate() {
+        if over * 2 > all && palette.clear_idx != Some(k) && palette.gradients.iter().all(|g| g.0 != k) {
+            let c = sum.map(|v| (v as f64 / over as f64).round() as u8);
+            palette.colors[k] = Rgba8::rgb(c[0], c[1], c[2]);
+            palette.oklab[k] = srgb_to_oklab(palette.colors[k]);
+        }
+    }
+}
+
+/// Share of its own ink that the clearest pixel of a small spot must have.
+const SHOWS: f32 = 0.6;
+const SHARED: f32 = 0.33;
+
+/// Share of calm neighbours that belong to different inks without an edge in between. So many are
+/// just patches.
+const SLIDE: f64 = 0.008;
+/// What [`fading`] gives for gradients: 4 and more. Plain areas stay below 2.5.
+const FADES: f64 = 3.0;
+/// Without noise, plain areas give next to nothing, and a very gentle gradient has but two bands.
+const FADES_CLEAN: f64 = 0.5;
+
+/// `painted`: number of gradients that were painted over, which leaves traces along their borders.
+fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: usize, still: Option<(&[bool], f64)>) -> Option<(Palette, LabelMap)> {
     let (w, h) = (img.width as usize, img.height as usize);
     if w < 16 || h < 16 || !matches!(cfg.profile.as_str(), "auto" | "logo" | "poster") {
         return None;
     }
     let debug = std::env::var("VZ_DEBUG").is_ok();
-    if img.rgba.iter().skip(3).step_by(4).any(|&a| a < 250) {
-        return None;
-    }
     let source = img;
     let smooth = smooth_grain(img);
     let img = &smooth;
@@ -256,7 +450,10 @@ pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, L
     let mut hist = [0usize; 256];
     range.iter().filter(|&&r| r < 40).for_each(|&r| hist[r as usize] += 1);
     let calm: usize = hist.iter().sum();
-    if calm * 10 < total * 5 {
+    // Edges take up a larger share of a small picture: half the size, twice the share. The limits
+    // below are meant for pictures of about 400x400 pixels and up.
+    let small = (400.0 / (total as f64).sqrt()).clamp(1.0, 4.0);
+    if (calm as f64) < 0.5 / small.sqrt() * total as f64 {
         return None;
     }
     let mut acc = 0;
@@ -267,7 +464,7 @@ pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, L
     let t_core = (2.0 * med + 6.0).clamp(8.0, 28.0);
     let core: Vec<bool> = range.iter().map(|&r| r as f32 <= t_core).collect();
     let n_core = core.iter().filter(|&&c| c).count();
-    if n_core * 100 < total * 55 {
+    if (n_core as f64) < 0.55 / small.sqrt() * total as f64 {
         return None;
     }
 
@@ -402,6 +599,29 @@ pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, L
         assign(&mut seed, &labs);
     }
 
+    // Clean artwork is perfectly even; compression leaves a faint ripple.
+    let compressed = hist[1..=8].iter().sum::<usize>() * 20 > calm;
+    if compressed {
+        merge_echoes(&mut seed, &col, &labs, &core, w, h);
+        let known = col.len();
+        for (area, c) in rippled_areas(&px, &seed, &range, t_core, w, h) {
+            let near = |k: &usize| d2(work(col[*k], 1.0), work(c, 1.0)) < 40.0 * 40.0;
+            // Next to an ink that is known already, it is only that ink's ripple.
+            if (0..known).any(|k| near(&k)) {
+                continue;
+            }
+            let k = (known..col.len()).find(near).unwrap_or(col.len());
+            if k == col.len() {
+                if k >= 48 {
+                    break;
+                }
+                col.push(c);
+                labs.push(lab(c));
+            }
+            area.iter().for_each(|&i| seed[i] = k as u16);
+        }
+    }
+
     // Gradients: calm neighbours that belong to different inks without an edge in between.
     let mut slides = 0usize;
     let mut seeds = 0usize;
@@ -419,9 +639,10 @@ pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, L
         }
     }
     let slide = slides as f64 / seeds.max(1) as f64;
+    let moves = still.is_some_and(|(part, most)| fading(&core, &seed, part, w, h) > most);
 
     let raw_px: Vec<C3> = source.rgba.chunks_exact(4).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
-    let (blur, colour_blur) = measure_blur(&raw_px, &seed, &col, w, h);
+    let (blur, colour_blur) = measure_blur(&raw_px, &seed, &col, w, h, compressed);
     let chroma = if colour_blur > blur + 0.2 { 0.4 } else { 1.0 };
     if debug {
         eprintln!("blur={blur:.2} colour blur={colour_blur:.2}");
@@ -526,6 +747,17 @@ pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, L
             // The strongest pixels show the ink most purely.
             let mut strong = comp.clone();
             strong.sort_by(|&a, &b| base[b].1.total_cmp(&base[a].1));
+            // Where a stroke crosses one that is already known, its pixels show both inks.
+            let crossed = |i: usize| {
+                let (x, y) = (i % w, i / w);
+                (y.saturating_sub(1)..=(y + 1).min(h - 1)).any(|yy| (x.saturating_sub(1)..=(x + 1).min(w - 1)).any(|xx| ink[yy * w + xx] != NONE))
+            };
+            if round > 0 && !faint && !compressed {
+                let alone: Vec<usize> = strong.iter().copied().filter(|&i| !crossed(i)).collect();
+                if alone.len() >= 6 {
+                    strong = alone;
+                }
+            }
             let top = &strong[..(strong.len() / 5).clamp(1, 40)];
             let mut peak = [0f32; 3];
             for &i in top {
@@ -684,8 +916,11 @@ pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, L
     // Isolated plateaus of low-contrast steps are fine; pictures full of them are paintings.
     // Print is mostly thin strokes on perfectly even paper; shaded drawings have outlines too,
     // but their fills drift.
-    let thin_limit = if slide < 0.001 { 0.16 } else { 0.06 };
-    let flat = slide < 0.008 && left_share < 0.006 && thin_share < thin_limit && col.len() <= 48;
+    // Compression ruffles every edge of a small logo. As long as few inks explain the rest, it
+    // is still one.
+    let ruffled = if compressed && col.len() <= if painted > 0 { 17 + painted } else { 8 } { 3.0 } else { 1.0 };
+    let thin_limit = small * ruffled * if slide < 0.001 { 0.16 } else { 0.06 };
+    let flat = !moves && slide < SLIDE * ruffled.min(2.5) && left_share < 0.006 * small * ruffled && thin_share < thin_limit && col.len() <= 48 + painted;
     if debug {
         eprintln!(
             "flat={flat} core={:.3} t_core={t_core:.1} inks={} slide={slide:.4} thin={thin_share:.4} left={left_share:.4}",
@@ -694,9 +929,6 @@ pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, L
         );
     }
     if !flat {
-        if std::env::var("VZ_GUESS").is_ok() {
-            std::process::exit(0); // TUNING
-        }
         return None;
     }
 
@@ -737,18 +969,19 @@ pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, L
     });
     let mut labels: Vec<u16> = rows.into_iter().flatten().collect();
 
-    dissolve_fringes(&mut labels, &seed, &wp, &cw, &cv, w, h, sigma);
+    dissolve_fringes(&mut labels, &seed, &wp, &cw, &cv, w, h, sigma, if compressed { 0.16 } else { 0.05 });
 
-    if let Ok(f) = std::env::var("VZ_GUESS") {
-        // TUNING
-        let mut o = format!("P6 {w} {h} 255\n").into_bytes();
-        labels.iter().for_each(|&l| {
-            let c = rgb8(col[l as usize]);
-            o.extend([c.r, c.g, c.b])
-        });
-        std::fs::write(f, o).ok();
-        std::process::exit(0);
+    if compressed && painted == 0 {
+        if let Some(c) = rescue_tints(&mut labels, &raw_px, &col, w, h) {
+            for c in c {
+                col.push(c);
+                cw.push(work(c));
+                cv.push(vivid(c));
+                labs.push(lab(c));
+            }
+        }
     }
+
     // 6. Exact layout on a finer grid.
     let raw: Vec<C3> = raw_px.iter().map(|&c| work(c)).collect();
     // Grain, judged away from clipped black and white where it cannot show.
@@ -769,16 +1002,38 @@ pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, L
     }
     let task = crate::refine::Task { width: w, height: h, image: &raw, inks: &cw, guess: &labels, blur, noise };
     let clock = std::time::Instant::now();
-    let mut fine = crate::refine::cached(&task, scale, 300); // TUNING
+    let mut fine = crate::refine::reconstruct(&task, scale, 150);
+    let fine_w = fine.width;
     if debug {
         eprintln!("layout {:.1}s", clock.elapsed().as_secs_f32());
     }
-    fine.drop_crumbs((scale * scale) as f64 * (0.3 * cfg.filter_speckle as f64).max(0.8));
+    // Compression leaves spots along edges. A real dot shows its own ink in at least one pixel.
+    let cell = (scale * scale) as f64;
+    let shows = |cells: &[usize], own: u16, other: u16| {
+        let (a, b) = (cw[own as usize], cw[other as usize]);
+        let share = |x: usize, y: usize| if x < w && y < h { mix(raw[y * w + x], a, b).0 } else { 0.0 };
+        // Between nearly equal inks a single pixel may just be noise; the whole spot has to agree.
+        if d2(a, b) < 40.0 * 40.0 {
+            let sum: f32 = cells.iter().map(|&c| share(c % fine_w / scale, c / fine_w / scale)).sum();
+            return sum > 0.9 * cells.len() as f32;
+        }
+        // A dot in the corner between four pixels shares itself out among them.
+        cells.iter().any(|&c| {
+            let (x, y) = (c % fine_w / scale, c / fine_w / scale);
+            share(x, y) > SHOWS || share(x, y).min(share(x + 1, y)).min(share(x, y + 1)).min(share(x + 1, y + 1)) > SHARED
+        })
+    };
+    // The same speck is as many pixels more as the picture is larger.
+    let size = (w.max(h) as f64 / 800.0).clamp(1.0, 3.0).powi(2);
+    fine.drop_crumbs(cell * size * (0.3 * cfg.filter_speckle as f64).max(0.8), if compressed { 12.0 * cell * size } else { 0.0 }, shows);
 
     // Only inks that are still used.
     let mut used = vec![0usize; col.len()];
     fine.labels.iter().for_each(|&l| used[l as usize] += 1);
     let mut remap = vec![0u16; col.len()];
+    if compressed {
+        undo_clipping(&mut col, &seed, &source.rgba);
+    }
     let mut colors = Vec::new();
     for k in 0..col.len() {
         if used[k] > 0 {
@@ -792,7 +1047,7 @@ pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, L
     let flat_rgb: Vec<Rgba8> = (0..total).map(|i| pixel_rgba(source, i % w, i / w)).collect();
     let mut has_transparency = false;
     let background_idx = detect_background(&flat_rgb, &vec![false; total], w, h, &oklab, &mut has_transparency);
-    let palette = Palette { colors, oklab, background_idx, has_transparency, interior_ratio: 1.0, exact: false };
+    let palette = Palette { colors, oklab, background_idx, clear_idx: None, gradients: Vec::new(), has_transparency, interior_ratio: 1.0, exact: false };
     let map = LabelMap {
         width: fine.width,
         height: fine.height,
@@ -842,6 +1097,124 @@ fn diluted_inks(
                 })
         })
         .collect()
+}
+
+/// Length of the lines along which inks meet without an edge in some part of the picture, compared
+/// to the width of that part. Bands of a gradient have several across it, whatever its size.
+fn fading(core: &[bool], seed: &[u16], part: &[bool], w: usize, h: usize) -> f64 {
+    let (mut slides, mut seen) = (0usize, 0usize);
+    for i in (0..(h - 1) * w).filter(|&i| i % w + 1 < w && core[i] && part[i]) {
+        seen += 1;
+        slides += [i + 1, i + w].into_iter().filter(|&j| core[j] && seed[j] != seed[i]).count();
+    }
+    slides as f64 / (seen.max(1) as f64).sqrt()
+}
+
+/// Smeared colour counts little when strokes get their inks, so a thin coloured part can end up
+/// grey. Where the tint of the picture is clearly another one than that of the layout, the part
+/// gets an ink of its tint. Returns the inks that were added, if anything changed.
+fn rescue_tints(labels: &mut [u16], px: &[C3], col: &[C3], w: usize, h: usize) -> Option<Vec<C3>> {
+    type Tint = [f32; 2];
+    let tint = |c: C3| -> Tint { [c[0] - c[1], c[2] - c[1]] };
+    let size = |t: Tint| t[0].hypot(t[1]);
+    let window = |i: usize, r: usize| {
+        let (x, y) = (i % w, i / w);
+        (y.saturating_sub(r)..=(y + r).min(h - 1)).flat_map(move |yy| (x.saturating_sub(r)..=(x + r).min(w - 1)).map(move |xx| yy * w + xx))
+    };
+    let mean = |i: usize, of: &dyn Fn(usize) -> C3| {
+        let (mut sum, mut n) = ([0.0f32; 3], 0.0);
+        for c in window(i, 1).map(of) {
+            (0..3).for_each(|k| sum[k] += c[k]);
+            n += 1.0;
+        }
+        tint(sum.map(|v| v / n))
+    };
+    let mut inks: Vec<C3> = col.to_vec();
+    let drawn = |labels: &[u16], inks: &[C3], i: usize| inks.get(labels[i] as usize).copied().unwrap_or(px[i]);
+    let seen: Vec<Tint> = (0..px.len()).map(|i| mean(i, &|j| px[j])).collect();
+    let gap = |labels: &[u16], inks: &[C3], i: usize| {
+        let m = mean(i, &|j| drawn(labels, inks, j));
+        size([seen[i][0] - m[0], seen[i][1] - m[1]])
+    };
+    let off: Vec<bool> = (0..px.len()).map(|i| gap(labels, &inks, i) > 60.0).collect();
+    let mut known = vec![false; px.len()];
+    let mut listed = vec![false; px.len()];
+    let mut changed = false;
+    for s in 0..px.len() {
+        if !off[s] || known[s] {
+            continue;
+        }
+        let mut part = vec![s];
+        known[s] = true;
+        let mut q = 0;
+        while q < part.len() {
+            for j in window(part[q], 1) {
+                if off[j] && !known[j] {
+                    known[j] = true;
+                    part.push(j);
+                }
+            }
+            q += 1;
+        }
+        if part.len() < 12 {
+            continue;
+        }
+        // The strongest pixels show the ink best.
+        let mut top = part.clone();
+        top.sort_by(|&a, &b| size(tint(px[b])).total_cmp(&size(tint(px[a]))).then(a.cmp(&b)));
+        top.truncate((part.len() / 4).max(4));
+        let middle = |c: usize| {
+            let mut v: Vec<f32> = top.iter().map(|&i| px[i][c]).collect();
+            v.sort_by(f32::total_cmp);
+            v[v.len() / 2]
+        };
+        let own = [middle(0), middle(1), middle(2)];
+        let near = (0..inks.len()).min_by(|&a, &b| d2(inks[a], own).total_cmp(&d2(inks[b], own)))?;
+        let fits = d2(inks[near], own) < 45.0 * 45.0;
+        let k = if fits { near } else { inks.len() };
+        if !fits {
+            if inks.len() >= 48 {
+                continue;
+            }
+            inks.push(own);
+        }
+        let mut around: Vec<usize> = Vec::new();
+        for j in part.iter().flat_map(|&i| window(i, 1)) {
+            if !std::mem::replace(&mut listed[j], true) {
+                around.push(j);
+            }
+        }
+        around.iter().for_each(|&i| listed[i] = false);
+        let goal = tint(inks[k]);
+        // Colour spills over the edge of vivid shapes. Then its source is right beside it.
+        let source = |l: u16| {
+            let t = inks.get(l as usize).map_or([0.0; 2], |&c| tint(c));
+            t[0] * goal[0] + t[1] * goal[1] > 0.5 * size(t) * size(goal) && size(t) > 0.6 * size(goal)
+        };
+        if part.iter().flat_map(|&i| window(i, 2)).any(|j| source(labels[j])) {
+            if !fits {
+                inks.pop();
+            }
+            continue;
+        }
+        let before: f32 = around.iter().map(|&i| gap(labels, &inks, i)).sum();
+        let old: Vec<u16> = around.iter().map(|&i| labels[i]).collect();
+        for &i in &around {
+            let t = tint(px[i]);
+            if (t[0] * goal[0] + t[1] * goal[1]) > 0.5 * (goal[0] * goal[0] + goal[1] * goal[1]) {
+                labels[i] = k as u16;
+            }
+        }
+        if around.iter().map(|&i| gap(labels, &inks, i)).sum::<f32>() < 0.6 * before {
+            changed = true;
+        } else {
+            around.iter().zip(old).for_each(|(&i, l)| labels[i] = l);
+            if !fits {
+                inks.pop();
+            }
+        }
+    }
+    changed.then(|| inks.split_off(col.len()))
 }
 
 /// A stroke is drawn with one ink. Where compression made parts of a connected thin stroke look
@@ -937,12 +1310,6 @@ fn unify_strokes(
             }
         };
         let fits: Vec<(f32, u16)> = cand.iter().map(|&k| (fit(k) + prior(k), k)).collect();
-        if std::env::var("VZ_STROKES").is_ok() && comp.len() > 60 {
-            // TUNING
-            let mut f = fits.clone();
-            f.sort_by(|a, b| a.0.total_cmp(&b.0));
-            eprintln!("stroke at {},{} n={} used={used:?} mixed={mixed:.1} fits={:?}", s % w, s / w, comp.len(), &f[..f.len().min(4)]);
-        }
         // Among real inks that fit about equally well, the best fit counts.
         let limit = if thinned { 0.7 * tol } else { (1.6 * mixed + 1.0).max(0.5 * tol) };
         let mut good: Vec<(f32, u16)> = fits.iter().copied().filter(|f| f.0 < limit && !weak(f.1)).collect();
@@ -966,11 +1333,8 @@ fn unify_strokes(
                 let part: Vec<usize> = comp.iter().copied().filter(|&i| ink[i] == u).step_by((n / 200).max(1)).collect();
                 let f = |c: u16| ink_fit(part.iter().copied(), &[], cv[c as usize], &fills, base, vp, vary, cv, smeared).0;
                 let common = f(k);
-                if std::env::var("VZ_STROKES").is_ok() {
-                    eprintln!("part {u} n={n} common {k}={common:.2} {:?}", fits.iter().map(|x| (x.1, f(x.1))).filter(|x| x.1 < common + 3.0).collect::<Vec<_>>()); // TUNING
-                }
                 let by_fills = (0..fills.n).map(|n| f(fills.l[n])).fold(f32::MAX, f32::min);
-                if !next_to(u) && !next_to(k) && by_fills < common + 0.7 {
+                if !next_to(u) && !next_to(k) && by_fills < (common + 0.7).min(tol) {
                     // Just more of the fills around.
                     own[u as usize] = NONE;
                 } else if let Some(b) = fits.iter().map(|x| (f(x.1), x.1)).min_by(|a, b| a.0.total_cmp(&b.0)) {
@@ -1004,8 +1368,10 @@ fn unify_strokes(
 }
 
 /// Slivers between two fills whose colour is just a mixture of both are edge blur, not drawing:
-/// their pixels go to whichever side they show more of.
-fn dissolve_fringes(labels: &mut [u16], seed: &[u16], wp: &[C3], cw: &[C3], cv: &[C3], w: usize, h: usize, sigma: f32) {
+/// their pixels go to whichever side they show more of. `slack` is how far, as a share of the
+/// contrast, a mixture may be off: compression shifts colours, clean blur does not.
+#[allow(clippy::too_many_arguments)]
+fn dissolve_fringes(labels: &mut [u16], seed: &[u16], wp: &[C3], cw: &[C3], cv: &[C3], w: usize, h: usize, sigma: f32, slack: f32) {
     for _ in 0..2 {
         let old = labels.to_vec();
         let mut seen = vec![false; labels.len()];
@@ -1080,7 +1446,7 @@ fn dissolve_fringes(labels: &mut [u16], seed: &[u16], wp: &[C3], cw: &[C3], cv: 
                 }
             };
             let (_, e) = mix(cv[l as usize], cv[a], cv[b]);
-            if e < 10.0 + 0.16 * d2(cv[a], cv[b]).sqrt() {
+            if e < 10.0 + slack * d2(cv[a], cv[b]).sqrt() {
                 for i in comp {
                     labels[i] = if mix(wp[i], cw[a], cw[b]).0 >= 0.5 { a as u16 } else { b as u16 };
                 }
@@ -1155,7 +1521,7 @@ fn region_contacts(seed: &[u16], w: usize, h: usize) -> Vec<u64> {
 /// Edge softness: the standard deviation of the blur, in pixels, from how the ink shares fall
 /// off across straight edges between calm areas. Returned for brightness and for colour, which
 /// JPEG stores at half resolution.
-fn measure_blur(px: &[C3], seed: &[u16], col: &[C3], w: usize, h: usize) -> (f64, f64) {
+fn measure_blur(px: &[C3], seed: &[u16], col: &[C3], w: usize, h: usize, compressed: bool) -> (f64, f64) {
     let split = |c: C3| {
         let y = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
         (y, [c[2] - y, c[0] - y, 0.0])
@@ -1208,7 +1574,8 @@ fn measure_blur(px: &[C3], seed: &[u16], col: &[C3], w: usize, h: usize) -> (f64
     let y = mid(&mut luma);
     let c = mid(&mut chroma);
     let blur = y.or(c).unwrap_or(0.45).clamp(0.29, 1.6);
-    (blur, c.unwrap_or(blur))
+    // Without a straight colour edge to measure, expect what JPEG usually does.
+    (blur, c.unwrap_or(if compressed { blur + 0.8 } else { blur }))
 }
 
 /// The true ink of a thin stroke. Blur dilutes it, but also widens the cross-section by a
@@ -1288,6 +1655,63 @@ fn stroke_ink(comp: &[usize], seed: &[u16], px: &[C3], fill: u16, peak: C3, col:
         let true_step = (mid(c + 1) / width) as f32;
         (f[c] + true_step.clamp(-1.8 * dir[c].abs() - 4.0, 1.8 * dir[c].abs() + 4.0)).clamp(0.0, 255.0)
     }))
+}
+
+/// Outlines a few pixels wide have no calm inside in a compressed picture: the ripple of both
+/// edges meets there. Still, no blurred edge stays that even over a whole area.
+fn rippled_areas(px: &[C3], seed: &[u16], range: &[u8], t_core: f32, w: usize, h: usize) -> Vec<(Vec<usize>, C3)> {
+    let open = |i: usize| seed[i] == NONE && range[i] as f32 <= 2.5 * t_core;
+    let mut seen = vec![false; px.len()];
+    let mut areas = Vec::new();
+    for s in 0..px.len() {
+        if seen[s] || !open(s) {
+            continue;
+        }
+        seen[s] = true;
+        let mut area = vec![s];
+        let mut q = 0;
+        while q < area.len() {
+            let i = area[q];
+            q += 1;
+            let (x, y) = (i % w, i / w);
+            for j in [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)].into_iter().flatten() {
+                if !seen[j] && open(j) && (0..3).all(|c| (px[i][c] - px[j][c]).abs() <= 1.5 * t_core) {
+                    seen[j] = true;
+                    area.push(j);
+                }
+            }
+        }
+        if area.len() >= 40 {
+            let n = area.len() as f32;
+            let mean = std::array::from_fn(|c| area.iter().map(|&i| px[i][c]).sum::<f32>() / n);
+            areas.push((area, mean));
+        }
+    }
+    areas.sort_by_key(|a| (std::cmp::Reverse(a.0.len()), a.0[0]));
+    areas
+}
+
+/// Noise around pure white cannot go above 255, so the average of white paper comes out grey, and
+/// black likewise. Where a good part of an ink's pixels sit at the end of the scale, so does the ink.
+fn undo_clipping(col: &mut [C3], seed: &[u16], rgba: &[u8]) {
+    let mut ends = vec![[(0u32, 0u32); 3]; col.len()];
+    let mut all = vec![0u32; col.len()];
+    for (&k, p) in seed.iter().zip(rgba.chunks_exact(4)).filter(|s| *s.0 != NONE) {
+        all[k as usize] += 1;
+        for (e, &v) in ends[k as usize].iter_mut().zip(p) {
+            e.0 += (v <= 1) as u32;
+            e.1 += (v >= 254) as u32;
+        }
+    }
+    for (k, c) in col.iter_mut().enumerate().filter(|c| all[c.0] >= 20) {
+        for (v, e) in c.iter_mut().zip(ends[k]) {
+            if *v >= 247.0 && e.1 * 5 >= all[k] * 2 {
+                *v = 255.0;
+            } else if *v <= 6.0 && e.0 * 5 >= all[k] {
+                *v = 0.0;
+            }
+        }
+    }
 }
 
 /// Paper white and ink black pick up a unit or two of compression drift.
@@ -1391,4 +1815,30 @@ pub fn precise_points(steps: &[((usize, usize), (usize, usize))], closed: bool, 
         pts.push(gp(steps[n - 1].1));
     }
     pts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A thin orange part that was taken for grey gets its orange back. Orange that spills over
+    /// the edge of an orange shape stays what it was.
+    #[test]
+    fn lost_colour_comes_back_but_spilled_colour_does_not() {
+        let (white, grey, orange) = ([255.0; 3], [140.0, 135.0, 160.0], [215.0, 155.0, 75.0]);
+        let (w, h) = (30, 20);
+        let strip = |x: usize| (12..15).contains(&x);
+        let px: Vec<C3> = (0..w * h).map(|i| if strip(i % w) { orange } else { white }).collect();
+        let mut labels: Vec<u16> = (0..w * h).map(|i| strip(i % w) as u16).collect();
+        let added = rescue_tints(&mut labels, &px, &[white, grey], w, h).expect("an ink is missing");
+        assert_eq!(added, [orange]);
+        assert!((0..w * h).all(|i| labels[i] == if strip(i % w) { 2 } else { 0 }));
+
+        // Columns 0..12 are orange and known to be; the strip is their spill.
+        let px: Vec<C3> = (0..w * h).map(|i| if i % w < 15 { orange } else { white }).collect();
+        let before: Vec<u16> = (0..w * h).map(|i| if i % w < 12 { 1 } else { 0 }).collect();
+        let mut labels = before.clone();
+        assert!(rescue_tints(&mut labels, &px, &[white, orange], w, h).is_none());
+        assert_eq!(labels, before);
+    }
 }

@@ -1,4 +1,4 @@
-use ir::{FillRule, FillStyle, PathSegment, Primitive, Rgba8, Shape, VectorDocument};
+use ir::{FillRule, FillStyle, Gradient, GradientKind, PathSegment, Primitive, Rgba8, Shape, VectorDocument};
 use std::fmt::Write;
 
 const KAPPA: f64 = 0.552_284_749_830_793_6;
@@ -72,8 +72,66 @@ fn push_rgb(out: &mut String, op: &str, c: Rgba8) {
     );
 }
 
-fn write_pdf_shape(out: &mut String, shape: &Shape) {
-    let has_fill = matches!(shape.fill, Some(FillStyle::Solid(_)));
+/// A gradient as a shading dictionary. PDF and PostScript write it the same way.
+pub(crate) fn shading(g: &Gradient) -> String {
+    let rgb = |c: Rgba8| format!("[{:.4} {:.4} {:.4}]", c.r as f64 / 255.0, c.g as f64 / 255.0, c.b as f64 / 255.0);
+    let step = |a: Rgba8, b: Rgba8| format!("<< /FunctionType 2 /Domain [0 1] /C0 {} /C1 {} /N 1 >>", rgb(a), rgb(b));
+    // The function has to cover 0..1 without a jump at either end.
+    let mut stops = g.stops.clone();
+    let black = (0.5, Rgba8::rgb(0, 0, 0));
+    let (first, last) = (*stops.first().unwrap_or(&black), *stops.last().unwrap_or(&black));
+    if first.0 > 0.0 {
+        stops.insert(0, (0.0, first.1));
+    }
+    if last.0 < 1.0 {
+        stops.push((1.0, last.1));
+    }
+    // Stops that are written alike would make an empty step, which is not allowed.
+    let mut k = 1;
+    while k + 1 < stops.len() {
+        let at = |k: usize| crate::fmt_share(stops[k].0);
+        if at(k) == at(k - 1) || at(k) == at(stops.len() - 1) {
+            stops.remove(k);
+        } else {
+            k += 1;
+        }
+    }
+    let parts: Vec<String> = stops.windows(2).map(|w| step(w[0].1, w[1].1)).collect();
+    let bounds: Vec<String> = stops[1..stops.len() - 1].iter().map(|s| crate::fmt_share(s.0)).collect();
+    let function = format!(
+        "<< /FunctionType 3 /Domain [0 1] /Functions [{}] /Bounds [{}] /Encode [{}] >>",
+        parts.join(" "),
+        bounds.join(" "),
+        vec!["0 1"; parts.len()].join(" ")
+    );
+    let (kind, coords) = match g.kind {
+        GradientKind::Linear { from, to } => (2, format!("{} {} {} {}", fmt(from.x), fmt(from.y), fmt(to.x), fmt(to.y))),
+        // Placed by `placing`, because a shading only knows circles.
+        GradientKind::Radial { radius, .. } => (3, format!("0 0 0 0 0 {}", fmt(radius))),
+    };
+    format!("<< /ShadingType {kind} /ColorSpace /DeviceRGB /Coords [{coords}] /Function {function} /Extend [true true] >>")
+}
+
+/// Matrix that moves, turns and squashes the circles of a radial shading into place.
+fn place(g: &Gradient) -> [f64; 6] {
+    let GradientKind::Radial { center, ratio, angle, .. } = g.kind else { return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] };
+    let (sin, cos) = angle.to_radians().sin_cos();
+    [cos, sin, -sin * ratio, cos * ratio, center.x, center.y]
+}
+
+fn placing(g: &Gradient) -> String {
+    let [a, b, c, d, e, f] = place(g);
+    if matches!(g.kind, GradientKind::Linear { .. }) { String::new() } else { format!("{a:.6} {b:.6} {c:.6} {d:.6} {} {} cm\n", fmt(e), fmt(f)) }
+}
+
+/// The same for a pattern, which starts from the page and not from the flipped drawing on it.
+pub(crate) fn pattern_matrix(g: &Gradient, page_height: f64) -> String {
+    let [a, b, c, d, e, f] = place(g);
+    format!("[{a:.6} {:.6} {c:.6} {:.6} {} {}]", -b, -d, fmt(e), fmt(page_height - f))
+}
+
+fn write_pdf_shape(out: &mut String, shape: &Shape, gradients: &[&Gradient]) {
+    let has_fill = shape.fill.is_some();
     let has_stroke = shape.stroke.is_some();
     if !has_fill && !has_stroke {
         return;
@@ -84,10 +142,16 @@ fn write_pdf_shape(out: &mut String, shape: &Shape) {
         push_rgb(out, "rg", c);
     }
     if let Some(st) = &shape.stroke {
-        push_rgb(out, "RG", st.color);
-        let _ = writeln!(out, "{} w 1 J 1 j", fmt(st.width));
+        // A stroke takes its gradient from a pattern.
+        match st.gradient.as_ref().and_then(|g| gradients.iter().position(|x| *x == g)) {
+            Some(k) => {
+                let _ = writeln!(out, "/Pattern CS /P{k} SCN");
+            }
+            None => push_rgb(out, "RG", st.color),
+        }
+        let _ = writeln!(out, "{} w {} J 1 j", fmt(st.width), !shape.is_seam_underlay() as u8);
     }
-
+    let start = out.len();
     match &shape.primitive {
         Primitive::Circle { cx, cy, r } => push_ellipse_path(out, *cx, *cy, *r, *r, 0.0),
         Primitive::Ellipse { cx, cy, rx, ry, rotation_deg } => {
@@ -162,6 +226,21 @@ fn write_pdf_shape(out: &mut String, shape: &Shape) {
         }
     }
 
+    if let Some(FillStyle::Gradient(g)) = &shape.fill {
+        // The shading covers everything, so the shape becomes the clip.
+        let clip = if shape.fill_rule == FillRule::EvenOdd { "W*" } else { "W" };
+        let k = gradients.iter().position(|x| *x == g).unwrap_or(0);
+        // The outline is drawn on top, without the clip that would cut it in half.
+        let outline = has_stroke.then(|| out[start..].to_string());
+        if outline.is_some() {
+            out.insert_str(start, "q\n");
+        }
+        let _ = writeln!(out, "{clip} n\n{}/Sh{k} sh\nQ", placing(g));
+        if let Some(path) = outline {
+            let _ = write!(out, "{path}S\nQ\n");
+        }
+        return;
+    }
     let paint_op = match (has_fill, has_stroke, shape.fill_rule) {
         (true, true, FillRule::EvenOdd) => "B*",
         (true, true, FillRule::NonZero) => "B",
@@ -175,8 +254,8 @@ fn write_pdf_shape(out: &mut String, shape: &Shape) {
     out.push_str("Q\n");
 }
 
-/// Export a `VectorDocument` as a self-contained PDF 1.4 byte vector using exact cubic Béziers.
-pub fn export_pdf(doc: &VectorDocument) -> Vec<u8> {
+/// The drawing as PDF operators; EPS uses the same ones.
+pub(crate) fn page_content(doc: &VectorDocument) -> String {
     let w = doc.width.max(1.0);
     let h = doc.height.max(1.0);
 
@@ -186,10 +265,19 @@ pub fn export_pdf(doc: &VectorDocument) -> Vec<u8> {
         push_rgb(&mut stream, "rg", bg);
         let _ = writeln!(stream, "0 0 {} {} re f", fmt(w), fmt(h));
     }
+    let gradients = crate::gradients_of(doc);
     for shape in &doc.shapes {
-        write_pdf_shape(&mut stream, shape);
+        write_pdf_shape(&mut stream, shape, &gradients);
     }
     stream.push_str("Q\n");
+    stream
+}
+
+/// Export a `VectorDocument` as a self-contained PDF 1.4 byte vector using exact cubic Béziers.
+pub fn export_pdf(doc: &VectorDocument) -> Vec<u8> {
+    let w = doc.width.max(1.0);
+    let h = doc.height.max(1.0);
+    let stream = page_content(doc);
 
     let mut pdf = Vec::new();
     pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
@@ -202,10 +290,16 @@ pub fn export_pdf(doc: &VectorDocument) -> Vec<u8> {
     offsets[2] = pdf.len();
     pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
 
+    let gradients = crate::gradients_of(doc);
+    let shadings: String = gradients.iter().enumerate().map(|(k, g)| format!("/Sh{k} {} ", shading(g))).collect();
+    let pattern = |(k, g): (usize, &&Gradient)| format!("/P{k} << /PatternType 2 /Shading {} /Matrix {} >> ", shading(g), pattern_matrix(g, h));
+    let patterns: String = gradients.iter().enumerate().filter(|g| crate::strokes_with(doc, g.1)).map(pattern).collect();
+    let resources = [("Shading", shadings), ("Pattern", patterns)].into_iter().filter(|r| !r.1.is_empty());
+    let resources: String = resources.map(|(name, all)| format!("/{name} << {all}>> ")).collect();
     offsets[3] = pdf.len();
     pdf.extend_from_slice(
         format!(
-            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Contents 4 0 R /Resources << >> >>\nendobj\n",
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Contents 4 0 R /Resources << {resources}>> >>\nendobj\n",
             fmt(w),
             fmt(h)
         )

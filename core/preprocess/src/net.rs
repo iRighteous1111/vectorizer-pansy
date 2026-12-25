@@ -58,20 +58,21 @@ impl VectorCleanNet {
     }
 
     /// Run `VectorCleanNet` on CHW float32 tensor `[3, h, w]` where `h` and `w` are even.
-    pub fn forward_chw(&self, input: &[f32], h: usize, w: usize) -> Vec<f32> {
+    /// The result does not depend on `threads`.
+    pub fn forward_chw(&self, input: &[f32], h: usize, w: usize, threads: usize) -> Vec<f32> {
         assert_eq!(input.len(), 3 * h * w);
         assert!(h >= 2 && w >= 2 && h % 2 == 0 && w % 2 == 0);
 
-        let s0 = conv3x3(&self.convs[0], input, h, w, true);
-        let s1 = res_block(&self.convs[1], &self.convs[2], &s0, h, w);
-        let s2 = res_block(&self.convs[3], &self.convs[4], &s1, h, w);
+        let s0 = conv3x3(&self.convs[0], input, h, w, true, threads);
+        let s1 = res_block(&self.convs[1], &self.convs[2], &s0, h, w, threads);
+        let s2 = res_block(&self.convs[3], &self.convs[4], &s1, h, w, threads);
 
         let hs = h / 2;
         let ws = w / 2;
         let p = avg_pool2x2(&s2, 32, h, w);
-        let d1 = conv3x3(&self.convs[5], &p, hs, ws, true);
-        let d2 = res_block(&self.convs[6], &self.convs[7], &d1, hs, ws);
-        let d3 = conv3x3(&self.convs[8], &d2, hs, ws, true);
+        let d1 = conv3x3(&self.convs[5], &p, hs, ws, true, threads);
+        let d2 = res_block(&self.convs[6], &self.convs[7], &d1, hs, ws, threads);
+        let d3 = conv3x3(&self.convs[8], &d2, hs, ws, true, threads);
 
         let u = upsample_bilinear2x(&d3, 32, hs, ws);
 
@@ -80,9 +81,9 @@ impl VectorCleanNet {
         cat.extend_from_slice(&s2);
         cat.extend_from_slice(&u);
 
-        let f0 = conv3x3(&self.convs[9], &cat, h, w, true);
-        let f1 = res_block(&self.convs[10], &self.convs[11], &f0, h, w);
-        let delta = conv3x3(&self.convs[12], &f1, h, w, false);
+        let f0 = conv3x3(&self.convs[9], &cat, h, w, true, threads);
+        let f1 = res_block(&self.convs[10], &self.convs[11], &f0, h, w, threads);
+        let delta = conv3x3(&self.convs[12], &f1, h, w, false, threads);
 
         let mut out = vec![0.0f32; 3 * h * w];
         for i in 0..out.len() {
@@ -122,9 +123,9 @@ impl VectorCleanNet {
         }
 
         let clean_chw = if pw <= 160 && ph <= 160 {
-            self.forward_chw(&src_chw, ph, pw)
+            self.forward_chw(&src_chw, ph, pw, ir::threads())
         } else {
-            self.run_tiled_chw(&src_chw, ph, pw)
+            self.run_tiled_chw(&src_chw, ph, pw, ir::threads())
         };
 
         let mut opaque_count = 0usize;
@@ -195,7 +196,7 @@ impl VectorCleanNet {
         }
     }
 
-    fn run_tiled_chw(&self, src: &[f32], h: usize, w: usize) -> Vec<f32> {
+    pub(crate) fn run_tiled_chw(&self, src: &[f32], h: usize, w: usize, threads: usize) -> Vec<f32> {
         let tile = 128usize;
         let overlap = 16usize;
         let stride = tile - overlap;
@@ -210,7 +211,7 @@ impl VectorCleanNet {
         for &y0 in &ys {
             let th = (h - y0).min(tile);
             let th_even = (th + (th & 1)).max(2);
-            for &x0 in &xs {
+            let predict = |x0: usize| {
                 let tw = (w - x0).min(tile);
                 let tw_even = (tw + (tw & 1)).max(2);
                 let tplane = tw_even * th_even;
@@ -224,9 +225,13 @@ impl VectorCleanNet {
                         }
                     }
                 }
-
-                let pred = self.forward_chw(&patch, th_even, tw_even);
-
+                self.forward_chw(&patch, th_even, tw_even, 1)
+            };
+            // Tiles side by side, one thread each; they are added up in order.
+            for (&x0, pred) in xs.iter().zip(side_by_side(&xs, threads, predict)) {
+                let tw = (w - x0).min(tile);
+                let tw_even = (tw + (tw & 1)).max(2);
+                let tplane = tw_even * th_even;
                 for py in 0..th {
                     let sy = y0 + py;
                     let wy = blend_weight(py, th, y0 > 0, y0 + th < h, overlap);
@@ -253,6 +258,25 @@ impl VectorCleanNet {
         }
         accum
     }
+}
+
+/// Applies `work` to every item on all threads and returns the results in order.
+fn side_by_side(items: &[usize], threads: usize, work: impl Fn(usize) -> Vec<f32> + Sync) -> Vec<Vec<f32>> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<OnceLock<Vec<f32>>> = items.iter().map(|_| OnceLock::new()).collect();
+    std::thread::scope(|scope| {
+        // Every tile in work takes some 16 MB.
+        for _ in 0..threads.min(items.len()).min(16) {
+            scope.spawn(|| {
+                loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&item) = items.get(k) else { return };
+                    let _ = slots[k].set(work(item));
+                }
+            });
+        }
+    });
+    slots.into_iter().map(|s| s.into_inner().unwrap_or_default()).collect()
 }
 
 pub(crate) fn tile_starts(len: usize, tile: usize, stride: usize) -> Vec<usize> {
@@ -285,25 +309,21 @@ pub(crate) fn blend_weight(pos: usize, len: usize, has_prev: bool, has_next: boo
     wt.max(1e-3)
 }
 
-pub(crate) fn res_block(c1: &ConvLayer, c2: &ConvLayer, x: &[f32], h: usize, w: usize) -> Vec<f32> {
-    let mid = conv3x3(c1, x, h, w, true);
-    let mut out = conv3x3(c2, &mid, h, w, false);
+pub(crate) fn res_block(c1: &ConvLayer, c2: &ConvLayer, x: &[f32], h: usize, w: usize, threads: usize) -> Vec<f32> {
+    let mid = conv3x3(c1, x, h, w, true, threads);
+    let mut out = conv3x3(c2, &mid, h, w, false, threads);
     for i in 0..out.len() {
         out[i] += x[i];
     }
     out
 }
 
-pub(crate) fn conv3x3(layer: &ConvLayer, input: &[f32], h: usize, w: usize, leaky: bool) -> Vec<f32> {
+pub(crate) fn conv3x3(layer: &ConvLayer, input: &[f32], h: usize, w: usize, leaky: bool, threads: usize) -> Vec<f32> {
     let plane = h * w;
     let out_c = layer.out_c;
     let mut out = vec![0.0f32; out_c * plane];
 
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(out_c)
-        .max(1);
+    let threads = threads.min(out_c).max(1);
     let use_parallel = out_c * plane >= 16_384 && threads > 1;
 
     if !use_parallel {
@@ -327,7 +347,24 @@ pub(crate) fn conv3x3(layer: &ConvLayer, input: &[f32], h: usize, w: usize, leak
     out
 }
 
-fn conv3x3_range(
+/// Uses the wide registers of the processor where it has them; the arithmetic is the same.
+fn conv3x3_range(layer: &ConvLayer, input: &[f32], h: usize, w: usize, leaky: bool, oc_offset: usize, out_slice: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        unsafe fn wide(layer: &ConvLayer, input: &[f32], h: usize, w: usize, leaky: bool, oc_offset: usize, out_slice: &mut [f32]) {
+            conv3x3_body(layer, input, h, w, leaky, oc_offset, out_slice)
+        }
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: the required processor feature was just checked.
+            return unsafe { wide(layer, input, h, w, leaky, oc_offset, out_slice) };
+        }
+    }
+    conv3x3_body(layer, input, h, w, leaky, oc_offset, out_slice)
+}
+
+#[inline(always)]
+fn conv3x3_body(
     layer: &ConvLayer,
     input: &[f32],
     h: usize,

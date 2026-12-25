@@ -47,6 +47,41 @@ pub fn render_svg_to_rgba(
     Ok(RasterImage::new_rgba(w, h, data)?)
 }
 
+/// The image as someone would find it on a web page: small and compressed.
+pub fn small_jpeg(img: &RasterImage, side: u32, quality: u8) -> Result<RasterImage> {
+    let k = side as f64 / img.width.max(img.height) as f64;
+    let size = |v: u32| ((v as f64 * k).round() as u32).max(8);
+    let buf: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(img.width, img.height, img.rgba.clone())
+        .ok_or_else(|| anyhow!("invalid buffer for degradation"))?;
+    let small = DynamicImage::ImageRgba8(buf)
+        .resize_exact(size(img.width), size(img.height), image::imageops::FilterType::Triangle)
+        .to_rgb8();
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, quality).encode_image(&small)?;
+    let back = image::load_from_memory(&jpeg)?.to_rgba8();
+    Ok(RasterImage::new_rgba(back.width(), back.height(), back.into_raw())?)
+}
+
+/// A picture in one ink on white as a cut-out: the paper becomes transparent. `None` when it has
+/// more than one ink.
+pub fn cut_out(img: &RasterImage) -> Option<RasterImage> {
+    let light = |p: &[u8]| p[0] as f32 + p[1] as f32 + p[2] as f32;
+    let ink: [f32; 3] = img.rgba.chunks_exact(4).min_by(|a, b| light(a).total_cmp(&light(b))).map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])?;
+    let depth = 765.0 - ink.iter().sum::<f32>();
+    if depth < 60.0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(img.rgba.len());
+    for p in img.rgba.chunks_exact(4) {
+        let a = (765.0 - light(p)) / depth;
+        if (0..3).any(|c| (255.0 + (ink[c] - 255.0) * a - p[c] as f32).abs() > 6.0) {
+            return None;
+        }
+        out.extend_from_slice(&[ink[0] as u8, ink[1] as u8, ink[2] as u8, (a * 255.0).round() as u8]);
+    }
+    RasterImage::new_rgba(img.width, img.height, out).ok()
+}
+
 /// Loads any PNG/JPEG/WEBP raster image and composites transparent pixels onto `matte`.
 pub fn load_raster(path: &Path, matte: [u8; 3]) -> Result<RasterImage> {
     let dyn_img = image::open(path)
@@ -136,4 +171,37 @@ pub fn upscale_nearest(img: &RasterImage, factor: u32) -> Result<RasterImage> {
         img.height * f,
         big.to_rgba8().into_raw(),
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn picture(inks: &[[u8; 3]]) -> RasterImage {
+        // Left to right: white, half covered, ink; one row per ink.
+        let mut rgba = Vec::new();
+        for ink in inks {
+            for a in [0.0, 0.5, 1.0] {
+                rgba.extend(ink.map(|c| (255.0 + (c as f32 - 255.0) * a).round() as u8));
+                rgba.push(255);
+            }
+        }
+        RasterImage::new_rgba(3, inks.len() as u32, rgba).unwrap()
+    }
+
+    #[test]
+    fn cut_out_turns_paper_into_transparency_for_one_ink_only() {
+        let cut = cut_out(&picture(&[[20, 42, 86]])).expect("one ink");
+        assert_eq!(cut.rgba[..4], [20, 42, 86, 0]);
+        assert!((126..=129).contains(&cut.rgba[7]));
+        assert_eq!(cut.rgba[8..], [20, 42, 86, 255]);
+        assert!(cut_out(&picture(&[[20, 42, 86], [220, 40, 30]])).is_none());
+    }
+
+    #[test]
+    fn small_jpeg_keeps_the_proportions() {
+        let img = RasterImage::new_rgba(400, 100, vec![200; 400 * 100 * 4]).unwrap();
+        let small = small_jpeg(&img, 128, 45).unwrap();
+        assert_eq!((small.width, small.height), (128, 32));
+    }
 }
