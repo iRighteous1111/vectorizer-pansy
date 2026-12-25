@@ -168,6 +168,25 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
             area.pixels.iter().for_each(|&i| owner[i as usize] = field_of[a]);
         }
     }
+    // Compression leaves even areas alone and ripples along edges: close to the border of a
+    // gradient its colours no longer change in even steps.
+    let border = |i: usize| {
+        let (x, y) = (i % w, i / w);
+        x >= 2 && y >= 2 && x + 2 < w && y + 2 < h && [i - 2, i + 2, i - 2 * w, i + 2 * w].into_iter().any(|j| owner[j] == FREE)
+    };
+    let uneven = |i: usize| [1, w].into_iter().map(|d| (0..3).map(|c| (px[i - d][c] + px[i + d][c] - 2.0 * px[i][c]).powi(2)).sum::<f32>()).sum::<f32>() as f64 / 6.0;
+    let astray = |i: usize| {
+        let g = &fields[owner[i] as usize];
+        let c = g.rgb_at(g.position(spot(i as u32, w)));
+        (0..3).map(|k| (c[k] - px[i][k] as f64).powi(2)).sum::<f64>() / 3.0
+    };
+    let near = (0..total).filter(|&i| owner[i] != FREE && border(i));
+    let sums = near.fold((0.0, 0.0, 1.0), |m, i| (m.0 + uneven(i), m.1 + astray(i), m.2 + 1.0));
+    let (ripple, stray) = ((sums.0 / sums.2).sqrt(), (sums.1 / sums.2).sqrt());
+    let rippled = limit > 8.0 || ripple > 2.5 || ripple > 1.6 && stray > 2.5;
+    if std::env::var("VZ_DEBUG").is_ok() {
+        eprintln!("gradients={} limit={limit} ripple={ripple:.2} stray={stray:.2}", fields.len());
+    }
     // Colours the stand-ins must not be mistaken for: everything drawn besides the gradients,
     // thin strokes included, and each other.
     let often = (total / 8000).max(4);
@@ -183,10 +202,10 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
     let drawn = common(&|_| true);
     // Pixels in between count here only if they fill an area: every gradient has some in nearly
     // its own colour around it. In a clean picture an even spot of any size is drawn on purpose.
-    let on_purpose = |a: usize| areas[a].pixels.len() >= small || limit <= 8.0 && areas[a].spread == 0.0 && areas[a].pixels.len() >= 4;
+    let on_purpose = |a: usize| areas[a].pixels.len() >= small || !rippled && areas[a].spread == 0.0 && areas[a].pixels.len() >= 4;
     let mut plain: Vec<C3> = (0..areas.len()).filter(|&a| field_of[a] == FREE && on_purpose(a)).map(|a| areas[a].mean).collect();
     // Lines too thin for an area count as well where no gradient is near.
-    if limit <= 8.0 {
+    if !rippled {
         let apart = |i: usize| {
             let (x, y) = (i % w, i / w);
             (y.saturating_sub(5)..=(y + 5).min(h - 1)).all(|yy| owner[yy * w + x.saturating_sub(5)..=yy * w + (x + 5).min(w - 1)].iter().all(|&o| o == FREE))
@@ -202,8 +221,9 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
     }
 
     let solid = |i: usize| id[i] != FREE && owner[i] == FREE && areas[id[i] as usize].pixels.len() >= small;
+    let close = if rippled { (3.0 * fit as f32).max(26.0) } else { 3.0 * fit as f32 };
     let rows = crate::relations::parallel(h, |y| {
-        let paint = |x| repaint(x, y, w, h, &px, &owner, &solid, &fields, &stand_ins, 3.0 * fit as f32);
+        let paint = |x| repaint(x, y, w, h, &px, &owner, &solid, &fields, &stand_ins, close);
         (0..w).map(paint).map(|c| c.map(|v| v.round().clamp(0.0, 255.0) as u8)).collect::<Vec<[u8; 3]>>()
     });
     let mut image = img.clone();

@@ -894,7 +894,7 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: bool) -> Optio
     // but their fills drift.
     // Compression ruffles every edge of a small logo. As long as few inks explain the rest, it
     // is still one.
-    let ruffled = if compressed && col.len() <= if painted { 24 } else { 8 } { 3.0 } else { 1.0 };
+    let ruffled = if compressed && col.len() <= if painted { 20 } else { 8 } { 3.0 } else { 1.0 };
     let thin_limit = small * ruffled * if slide < 0.001 { 0.16 } else { 0.06 };
     let flat = slide < 0.008 * ruffled.min(2.5) && left_share < 0.006 * small * ruffled && thin_share < thin_limit && col.len() <= 48;
     if debug {
