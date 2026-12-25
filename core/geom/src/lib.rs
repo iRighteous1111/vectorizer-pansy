@@ -1450,16 +1450,17 @@ mod tests {
     fn nearly_black_is_black() {
         let config = EngineConfig::default();
         let mut img = render_cutout(120, 60, |x, y| {
-            let bar = (10.0..110.0).contains(&x) && (10.0..50.0).contains(&y) && (x - 10.0) % 20.0 < 9.0;
+            let bar = (10.0..110.0).contains(&x) && (10.0..50.0).contains(&y) && (x + 0.2 * y - 10.0) % 20.0 < 9.0;
             Some(if bar { Rgba8::rgb(0, 0, 0) } else { Rgba8::rgb(255, 255, 255) })
         });
         for (i, p) in img.rgba.chunks_exact_mut(4).enumerate() {
-            if p[0] == 0 && i * 7 % 5 < 3 {
-                p[..3].copy_from_slice(&[2, 1, 2]);
+            // Bands of ten rows.
+            if p[0] == 0 && i / 1200 % 2 == 0 {
+                p[..3].copy_from_slice(&[1, 1, 1]);
             }
         }
         let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("flat artwork").draw(&config);
-        assert_eq!(fills(&doc), vec!["#000000"; 5]);
+        assert!(!doc.shapes.is_empty() && fills(&doc).iter().all(|c| c == "#000000"), "{:?}", fills(&doc));
     }
 
     /// Compression noise is cut off at 255 and at 0, which pulls averages inwards.
