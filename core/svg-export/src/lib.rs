@@ -167,7 +167,9 @@ fn write_gradient(out: &mut String, k: usize, g: &Gradient) {
         }
     };
     let _ = write!(out, "    <{tag} id=\"gradient_{k}\" gradientUnits=\"userSpaceOnUse\" {place}>");
-    for (t, c) in &g.stops {
+    // Without a stop the shape would vanish; every format paints it black instead.
+    let black = [(0.0, Rgba8::rgb(0, 0, 0))];
+    for (t, c) in if g.stops.is_empty() { &black[..] } else { &g.stops } {
         let _ = write!(out, "<stop offset=\"{}\" stop-color=\"{}\" />", fmt_share(*t), c.to_hex_rgb());
     }
     let _ = writeln!(out, "</{tag}>");
@@ -202,12 +204,12 @@ fn write_shape(out: &mut String, shape: &Shape, gradients: &[&Gradient]) {
         } => {
             if rotation_deg.abs() > 1e-4 && matches!(shape.fill, Some(FillStyle::Gradient(_))) {
                 // A transform would turn the gradient along with the shape.
-                let (dx, dy) = (rx * rotation_deg.to_radians().cos(), rx * rotation_deg.to_radians().sin());
-                let half = |x: f64, y: f64| {
-                    format!("A {} {} {} 0 1 {} {}", fmt_num(*rx), fmt_num(*ry), fmt_num(*rotation_deg), fmt_num(x), fmt_num(y))
-                };
-                let (there, back) = (half(cx - dx, cy - dy), half(cx + dx, cy + dy));
-                let _ = writeln!(out, "  <path{id_attr} d=\"M {} {}{there}{back}Z\"{paint} />", fmt_num(cx + dx), fmt_num(cy + dy));
+                let (sin, cos) = rotation_deg.to_radians().sin_cos();
+                let at = |x: f64, y: f64| format!("{} {}", fmt_num(cx + x * cos - y * sin), fmt_num(cy + x * sin + y * cos));
+                let arc = format!("A {} {} {} 0 1 ", fmt_num(*rx), fmt_num(*ry), fmt_num(*rotation_deg));
+                // Quarters, because rounded ends barely move them.
+                let ends = [at(*rx, 0.0), at(0.0, *ry), at(-rx, 0.0), at(0.0, -ry), at(*rx, 0.0)].join(&arc);
+                let _ = writeln!(out, "  <path{id_attr} d=\"M {ends}Z\"{paint} />");
                 return;
             }
             let transform = if rotation_deg.abs() > 1e-4 {
@@ -581,17 +583,21 @@ mod tests {
         });
         let svg = export_svg(&doc);
         assert!(svg.contains("offset=\"0.4996\"") && svg.contains("offset=\"0.5004\""), "{svg}");
-        assert!(!svg.contains("transform") && svg.contains("d=\"M 50 80A 30 10 90 0 1 50 20A 30 10 90 0 1 50 80Z\""), "{svg}");
+        assert!(!svg.contains("transform") && svg.contains("d=\"M 50 80A 30 10 90 0 1 40 50A 30 10 90 0 1 50 20A 30 10 90 0 1 60 50A 30 10 90 0 1 50 80Z\""), "{svg}");
         let pdf = String::from_utf8_lossy(&export_pdf(&doc)).into_owned();
         assert!(pdf.contains("/Bounds [0.4996 0.5004]"));
         let (fill, line) = (pdf.find("/Sh0 sh").unwrap(), pdf.rfind("\nS\n").expect("the outline is drawn too"));
         assert!(fill < line);
 
+        let close = Gradient { kind: across, stops: vec![(0.0, red), (0.500001, red), (0.500004, blue), (0.999999, blue), (1.0, red)] };
+        doc.shapes[0].fill = Some(FillStyle::Gradient(close));
+        assert!(String::from_utf8_lossy(&export_pdf(&doc)).contains("/Bounds [0.5]"));
+
         let empty = Gradient { kind: across, stops: Vec::new() };
         doc.shapes[0].fill = Some(FillStyle::Gradient(empty));
-        export_svg(&doc);
+        assert!(export_svg(&doc).contains("stop-color=\"#000000\""));
+        assert!(export_eps(&doc).contains("/C0 [0.0000 0.0000 0.0000]"));
         export_pdf(&doc);
-        export_eps(&doc);
         export_dxf(&doc);
     }
 }

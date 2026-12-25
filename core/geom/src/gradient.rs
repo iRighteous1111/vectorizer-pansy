@@ -98,30 +98,41 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
             for &a in &rest {
                 field_of[a] = known(&fields, &areas[a]).unwrap_or(FREE);
             }
+            // What fits all of them together may fit none of them.
+            if !rest.iter().any(|&a| field_of[a] as usize == fields.len() - 1) {
+                fields.pop();
+            }
         }
     }
+    // Hundreds of gradients are no logo, and comparing them all would take forever.
+    if fields.len() > 64 {
+        return None;
+    }
     // One gradient measured twice, on different letters, is still one.
+    let mut parts = vec![Vec::new(); fields.len()];
+    for (a, area) in areas.iter().enumerate().filter(|a| field_of[a.0] != FREE) {
+        parts[field_of[a] as usize].extend_from_slice(&area.pixels);
+    }
+    let mut parts: Vec<Area> = parts.into_iter().map(|p| Area::of(p, &px)).collect();
     let mut f = 0;
     while f < fields.len() {
-        let of = |f: usize| -> Vec<u32> {
-            (0..areas.len()).filter(|&a| field_of[a] == f as u32).flat_map(|a| areas[a].pixels.iter().copied()).collect()
-        };
-        let one = Area::of(of(f), &px);
         let twin = (f + 1..fields.len()).find_map(|o| {
-            let other = Area::of(of(o), &px);
-            let alike = |g: &Gradient, area: &Area| misfit(g, area, &px, w) < 8.0 * fit;
-            if !alike(&fields[f], &other) && !alike(&fields[o], &one) {
+            let alike = |g: usize, part: usize| misfit(&fields[g], &parts[part], &px, w) < 8.0 * fit;
+            if !alike(f, o) && !alike(o, f) {
                 return None;
             }
-            let both = measure(&Area::of([&one.pixels[..], &other.pixels[..]].concat(), &px), &px, w, fit)?;
-            (misfit(&both, &one, &px, w) < fit && misfit(&both, &other, &px, w) < fit).then_some((o, both))
+            let all = Area::of([&parts[f].pixels[..], &parts[o].pixels[..]].concat(), &px);
+            let both = measure(&all, &px, w, fit)?;
+            (misfit(&both, &parts[f], &px, w) < fit && misfit(&both, &parts[o], &px, w) < fit).then_some((o, both, all))
         });
-        let Some((o, both)) = twin else {
+        let Some((o, both, all)) = twin else {
             f += 1;
             continue;
         };
         fields[f] = both;
+        parts[f] = all;
         fields.remove(o);
+        parts.remove(o);
         for k in field_of.iter_mut().filter(|k| **k != FREE) {
             *k = if *k == o as u32 { f as u32 } else { *k - (*k > o as u32) as u32 };
         }
@@ -129,7 +140,9 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
     // What is left may belong to a gradient found later, and so may dots and thin strokes.
     for (a, area) in areas.iter().enumerate().filter(|a| a.1.pixels.len() < 40 * small && a.1.pixels.len() >= 4) {
         if field_of[a] == FREE {
-            field_of[a] = known(&fields, area).unwrap_or(FREE);
+            // An even spot in a clean picture is plain, unless it has the very colour.
+            let even = limit <= 8.0 && area.spread == 0.0;
+            field_of[a] = known(&fields, area).filter(|&f| !even || misfit(&fields[f as usize], area, &px, w) < 1.5).unwrap_or(FREE);
         }
     }
     let lost: usize = rest.iter().filter(|&&a| field_of[a] == FREE).map(|&a| areas[a].pixels.len()).sum();
@@ -145,20 +158,30 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
     }
     // Colours the stand-ins must not be mistaken for: everything drawn besides the gradients,
     // thin strokes included, and each other.
-    let mut bins: crate::HashMap<[u8; 3], usize> = Default::default();
-    for i in (0..total).filter(|&i| owner[i] == FREE) {
-        *bins.entry(px[i].map(|v| v as u8 >> 4)).or_default() += 1;
-    }
     let often = (total / 8000).max(4);
-    let drawn: Vec<C3> = {
-        let mut d: Vec<_> = bins.iter().filter(|b| *b.1 >= often).map(|b| *b.0).collect();
-        d.sort_unstable();
-        d.into_iter().map(|b| b.map(|v| v as f32 * 16.0 + 8.0)).collect()
+    let common = |keep: &dyn Fn(usize) -> bool| -> Vec<C3> {
+        let mut bins: crate::HashMap<[u8; 3], usize> = Default::default();
+        for i in (0..total).filter(|&i| owner[i] == FREE && keep(i)) {
+            *bins.entry(px[i].map(|v| v as u8 >> 4)).or_default() += 1;
+        }
+        let mut bins: Vec<_> = bins.into_iter().filter(|b| b.1 >= often).map(|b| b.0).collect();
+        bins.sort_unstable();
+        bins.into_iter().map(|b| b.map(|v| v as f32 * 16.0 + 8.0)).collect()
     };
+    let drawn = common(&|_| true);
     // Pixels in between count here only if they fill an area: every gradient has some in nearly
     // its own colour around it. In a clean picture an even spot of any size is drawn on purpose.
     let on_purpose = |a: usize| areas[a].pixels.len() >= small || limit <= 8.0 && areas[a].spread == 0.0 && areas[a].pixels.len() >= 4;
     let mut plain: Vec<C3> = (0..areas.len()).filter(|&a| field_of[a] == FREE && on_purpose(a)).map(|a| areas[a].mean).collect();
+    // Lines too thin for an area count as well where no gradient is near.
+    if limit <= 8.0 {
+        let apart = |i: usize| {
+            let (x, y) = (i % w, i / w);
+            (y.saturating_sub(5)..=(y + 5).min(h - 1)).all(|yy| owner[yy * w + x.saturating_sub(5)..=yy * w + (x + 5).min(w - 1)].iter().all(|&o| o == FREE))
+        };
+        let own: Vec<C3> = fields.iter().map(|g| g.rgb_at(0.5).map(|v| v as f32)).collect();
+        plain.extend(common(&|i| own.iter().any(|&c| d2(px[i], c) < 60.0 * 60.0) && apart(i)));
+    }
     let mut stand_ins: Vec<C3> = Vec::new();
     for g in &fields {
         let c = stand_in(g.color_at(0.5), &plain, &drawn);
@@ -200,10 +223,7 @@ fn repaint(x: usize, y: usize, w: usize, h: usize, px: &[C3], owner: &[u32], sol
     let gap = |q: &(usize, usize)| q.0.abs_diff(x).pow(2) + q.1.abs_diff(y).pow(2);
     let near = around(5).filter(|q| owner[q.1 * w + q.0] != FREE).min_by_key(gap).map(|q| owner[q.1 * w + q.0] as usize);
     let same = |f: usize| d2(p, level(f, x, y)) < close * close;
-    let Some(f) = near else {
-        // Parts too thin to have a calm inside show exactly the colour the gradient has there.
-        return (0..fields.len()).find(|&f| same(f)).map_or(p, |f| ink[f]);
-    };
+    let Some(f) = near else { return p };
     if same(f) {
         return ink[f];
     }

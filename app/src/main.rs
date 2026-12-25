@@ -596,16 +596,19 @@ fn answer<T: Serialize>(result: Result<T, ApiError>) -> Response<std::io::Cursor
 /// this computer; those name another origin, or reach us under a foreign host name.
 fn is_own_request(req: &Request, local_only: bool) -> bool {
     let header = |name: &'static str| req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str());
-    is_own_address(header("Host").unwrap_or_default(), header("Origin"), local_only)
+    let computer = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).ok();
+    is_own_address(header("Host").unwrap_or_default(), header("Origin"), local_only, computer.as_deref())
 }
 
-fn is_own_address(host: &str, origin: Option<&str>, local_only: bool) -> bool {
+fn is_own_address(host: &str, origin: Option<&str>, local_only: bool, computer: Option<&str>) -> bool {
     let name = host.rsplit_once(':').filter(|h| !h.1.ends_with(']')).map_or(host, |h| h.0);
-    // Opened to the network on purpose, this computer goes by its address or its short name. A
-    // name with a domain could belong to a website that points it here.
+    // Opened to the network on purpose, this computer goes by its address or its own name. Any
+    // other name could belong to a website that points it here.
     let in_network = || {
         let address = name.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok();
-        address || !name.is_empty() && (!name.contains('.') || name.to_ascii_lowercase().ends_with(".local"))
+        let short = name.to_ascii_lowercase();
+        let short = short.strip_suffix(".local").unwrap_or(&short);
+        address || computer.is_some_and(|c| !c.is_empty() && c.eq_ignore_ascii_case(short))
     };
     (matches!(name, "127.0.0.1" | "localhost" | "[::1]") || !local_only && in_network())
         && origin.is_none_or(|o| o.strip_prefix("http://") == Some(host))
@@ -1041,6 +1044,15 @@ mod tests {
         }
     }
 
+    /// Four tiles with periodic grain: a gradient fitted to all of them together fits none.
+    #[test]
+    fn a_common_gradient_that_fits_nothing_is_dropped() {
+        let picture = image::load_from_memory(include_bytes!("../testdata/grainy_tiles.png")).unwrap().to_rgba8();
+        let raster = ir::RasterImage { width: picture.width(), height: picture.height(), rgba: picture.into_raw() };
+        let doc = create_engine("vector_graph").unwrap().vectorize(&raster, &EngineConfig::default()).unwrap();
+        assert!(doc.structural_stats().shape_count >= 4);
+    }
+
     #[test]
     fn other_websites_cannot_use_the_server() {
         let port = test_server();
@@ -1051,11 +1063,11 @@ mod tests {
         assert_eq!(send(format!("Host: 127.0.0.1:{port}\r\nOrigin: null")), 403);
         assert_eq!(send(format!("Host: example.com:{port}")), 403);
 
-        for (host, own) in [("192.168.1.20:3000", true), ("[fe80::1]:3000", true), ("studio-pc:3000", true), ("studio.local", true), ("evil.example:3000", false), ("", false)] {
-            assert_eq!(is_own_address(host, None, false), own, "{host}");
-            assert!(!is_own_address(host, None, true), "{host}");
+        for (host, own) in [("192.168.1.20:3000", true), ("[fe80::1]:3000", true), ("studio-pc:3000", true), ("studio-pc.local", true), ("other-pc:3000", false), ("evil.example:3000", false), ("", false)] {
+            assert_eq!(is_own_address(host, None, false, Some("Studio-PC")), own, "{host}");
+            assert!(!is_own_address(host, None, true, Some("Studio-PC")), "{host}");
         }
-        assert!(!is_own_address("192.168.1.20:3000", Some("http://evil.example"), false));
+        assert!(!is_own_address("192.168.1.20:3000", Some("http://evil.example"), false, None));
     }
 
     #[test]

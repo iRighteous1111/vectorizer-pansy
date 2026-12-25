@@ -86,6 +86,16 @@ pub(crate) fn shading(g: &Gradient) -> String {
     if last.0 < 1.0 {
         stops.push((1.0, last.1));
     }
+    // Stops that are written alike would make an empty step, which is not allowed.
+    let mut k = 1;
+    while k + 1 < stops.len() {
+        let at = |k: usize| crate::fmt_share(stops[k].0);
+        if at(k) == at(k - 1) || at(k) == at(stops.len() - 1) {
+            stops.remove(k);
+        } else {
+            k += 1;
+        }
+    }
     let parts: Vec<String> = stops.windows(2).map(|w| step(w[0].1, w[1].1)).collect();
     let bounds: Vec<String> = stops[1..stops.len() - 1].iter().map(|s| crate::fmt_share(s.0)).collect();
     let function = format!(
