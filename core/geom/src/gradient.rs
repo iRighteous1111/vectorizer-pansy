@@ -25,6 +25,21 @@ struct Area {
     spread: f32,
 }
 
+impl Area {
+    fn of(pixels: Vec<u32>, px: &[C3]) -> Self {
+        let n = pixels.len() as f32;
+        let mean: C3 = std::array::from_fn(|c| pixels.iter().map(|&i| px[i as usize][c]).sum::<f32>() / n);
+        let spread = (0..3)
+            .map(|c| {
+                let mut v: Vec<f32> = pixels.iter().step_by((pixels.len() / 2000).max(1)).map(|&i| px[i as usize][c]).collect();
+                v.sort_by(f32::total_cmp);
+                v[(v.len() - 1) * 97 / 100] - v[(v.len() - 1) * 3 / 100]
+            })
+            .fold(0.0, f32::max);
+        Area { pixels, mean, spread }
+    }
+}
+
 /// Paints over the gradients of an opaque picture. `None` when there are none, or when parts of
 /// it change in a way that is no simple gradient, like a photo.
 pub fn flatten(img: &RasterImage) -> Option<Flattened> {
@@ -43,18 +58,22 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
 
     let mut fields: Vec<Gradient> = Vec::new();
     let mut field_of = vec![FREE; areas.len()];
-    let mut lost = 0usize;
-    for &a in &order {
-        let area = &areas[a];
-        // Another part of a gradient that is already known, like the inside of a letter on it.
-        // Compression throws small patches along edges further off.
+    let large = (total / 400).max(120);
+    // Another part of a gradient that is already known, like the inside of a letter on it.
+    // Compression throws small patches along edges further off.
+    let known = |fields: &[Gradient], area: &Area| {
         let patch = area.pixels.len() < total / 400;
-        let known = (0..fields.len())
+        (0..fields.len())
             .map(|f| (misfit(&fields[f], area, &px, w), f))
             .min_by(|x, y| x.0.total_cmp(&y.0))
-            .filter(|k| k.0 < if patch { 2.5 * fit } else { fit } && (area.spread >= 5.0 || area.pixels.len() < 40 * small));
-        if let Some((_, f)) = known {
-            field_of[a] = f as u32;
+            .filter(|k| k.0 < if patch { 2.5 * fit } else { fit } && (area.spread >= 5.0 || area.pixels.len() < 40 * small))
+            .map(|k| k.1 as u32)
+    };
+    let mut rest: Vec<usize> = Vec::new();
+    for &a in &order {
+        let area = &areas[a];
+        if let Some(f) = known(&fields, area) {
+            field_of[a] = f;
             continue;
         }
         // Plain, give or take the noise.
@@ -63,13 +82,57 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
             continue;
         }
         match measure(area, &px, w, fit) {
-            Some(g) if area.pixels.len() >= (total / 400).max(120) => {
+            Some(g) if area.pixels.len() >= large => {
                 field_of[a] = fields.len() as u32;
                 fields.push(g);
             }
-            _ => lost += area.pixels.len(),
+            _ => rest.push(a),
         }
     }
+    // The letters of a small line of text say little on their own, but share one gradient.
+    rest.retain(|&a| field_of[a] == FREE);
+    if rest.len() > 1 {
+        let all = Area::of(rest.iter().flat_map(|&a| areas[a].pixels.iter().copied()).collect(), &px);
+        if let Some(g) = Some(&all).filter(|all| all.pixels.len() >= large).and_then(|all| measure(all, &px, w, fit)) {
+            fields.push(g);
+            for &a in &rest {
+                field_of[a] = known(&fields, &areas[a]).unwrap_or(FREE);
+            }
+        }
+    }
+    // One gradient measured twice, on different letters, is still one.
+    let mut f = 0;
+    while f < fields.len() {
+        let of = |f: usize| -> Vec<u32> {
+            (0..areas.len()).filter(|&a| field_of[a] == f as u32).flat_map(|a| areas[a].pixels.iter().copied()).collect()
+        };
+        let one = Area::of(of(f), &px);
+        let twin = (f + 1..fields.len()).find_map(|o| {
+            let other = Area::of(of(o), &px);
+            let alike = |g: &Gradient, area: &Area| misfit(g, area, &px, w) < 8.0 * fit;
+            if !alike(&fields[f], &other) && !alike(&fields[o], &one) {
+                return None;
+            }
+            let both = measure(&Area::of([&one.pixels[..], &other.pixels[..]].concat(), &px), &px, w, fit)?;
+            (misfit(&both, &one, &px, w) < fit && misfit(&both, &other, &px, w) < fit).then_some((o, both))
+        });
+        let Some((o, both)) = twin else {
+            f += 1;
+            continue;
+        };
+        fields[f] = both;
+        fields.remove(o);
+        for k in field_of.iter_mut().filter(|k| **k != FREE) {
+            *k = if *k == o as u32 { f as u32 } else { *k - (*k > o as u32) as u32 };
+        }
+    }
+    // What is left may belong to a gradient found later, and so may dots and thin strokes.
+    for (a, area) in areas.iter().enumerate().filter(|a| a.1.pixels.len() < 40 * small && a.1.pixels.len() >= 4) {
+        if field_of[a] == FREE {
+            field_of[a] = known(&fields, area).unwrap_or(FREE);
+        }
+    }
+    let lost: usize = rest.iter().filter(|&&a| field_of[a] == FREE).map(|&a| areas[a].pixels.len()).sum();
     if fields.is_empty() || fields.len() > 24 || lost * 50 > total {
         return None;
     }
@@ -205,16 +268,7 @@ fn connected(px: &[C3], calm: &[bool], limit: f32, w: usize, h: usize) -> (Vec<A
                 }
             }
         }
-        let n = pixels.len() as f32;
-        let mean: C3 = std::array::from_fn(|c| pixels.iter().map(|&i| px[i as usize][c]).sum::<f32>() / n);
-        let spread = (0..3)
-            .map(|c| {
-                let mut v: Vec<f32> = pixels.iter().step_by((pixels.len() / 2000).max(1)).map(|&i| px[i as usize][c]).collect();
-                v.sort_by(f32::total_cmp);
-                v[(v.len() - 1) * 97 / 100] - v[(v.len() - 1) * 3 / 100]
-            })
-            .fold(0.0, f32::max);
-        areas.push(Area { pixels, mean, spread });
+        areas.push(Area::of(pixels, px));
     }
     (areas, id)
 }

@@ -1481,6 +1481,25 @@ mod tests {
         assert!(c.r.abs_diff(230) <= 2 && (c.g, c.b) == (0, 0), "{c:?}");
     }
 
+    /// A small line of text with a gradient across all of it: no letter is large enough to
+    /// measure it alone, and dots have hardly any inside at all.
+    #[test]
+    fn small_letters_share_one_gradient() {
+        let config = EngineConfig::default();
+        let img = render_cutout(150, 44, |x, y| {
+            let k = ((x - 6.0) / 14.0).floor();
+            let letter = (0.0..10.0).contains(&k) && (x - 6.0) % 14.0 < 5.3;
+            let dot = (x - 6.0) % 14.0 < 5.3 && k % 3.0 == 0.0 && (6.0..11.0).contains(&y);
+            let t = ((y - 4.0) / 36.0).clamp(0.0, 1.0);
+            ((letter && (13.0..40.0).contains(&y)) || (letter && dot))
+                .then(|| Rgba8::rgb((150.0 + 10.0 * t) as u8, (50.0 + 80.0 * t) as u8, 250))
+        });
+        let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("flat but for the gradient").draw(&config);
+        let g = gradients(&doc);
+        assert_eq!((g.len(), doc.structural_stats().shape_count), (14, 14), "{:?}", fills(&doc));
+        assert!(g.iter().all(|x| *x == g[0]));
+    }
+
     /// What is painted over a gradient must keep clear of everything else in the picture: thin
     /// strokes without a calm inside, and small spots in one of the gradient's own colours.
     #[test]
