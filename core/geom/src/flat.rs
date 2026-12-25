@@ -333,7 +333,7 @@ pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, L
 fn segment_painted(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, LabelMap)> {
     let wanted = matches!(cfg.profile.as_str(), "auto" | "logo" | "poster") && cfg.max_colors.is_none();
     let with_gradients = || read_painted(img, crate::gradient::flatten(img)?, cfg);
-    wanted.then(with_gradients).flatten().or_else(|| segment_opaque(img, cfg, false))
+    wanted.then(with_gradients).flatten().or_else(|| segment_opaque(img, cfg, 0))
 }
 
 fn read_painted(img: &RasterImage, painted: crate::gradient::Flattened, cfg: &EngineConfig) -> Option<(Palette, LabelMap)> {
@@ -341,7 +341,7 @@ fn read_painted(img: &RasterImage, painted: crate::gradient::Flattened, cfg: &En
     if std::env::var("VZ_DEBUG").is_ok() {
         painted.fields.iter().for_each(|f| eprintln!("gradient {:?} for {:?}", rgb8(f.0).to_hex_rgb(), f.1));
     }
-    let (mut palette, map) = segment_opaque(&painted.image, cfg, true)?;
+    let (mut palette, map) = segment_opaque(&painted.image, cfg, painted.fields.len())?;
     let scale = map.fine.as_ref().map_or(1, |f| f.scale) as f64;
     for &(c, ref g) in &painted.fields {
         let mut g = g.clone();
@@ -393,8 +393,8 @@ fn recolour(palette: &mut Palette, map: &LabelMap, img: &RasterImage, painted: &
 const SHOWS: f32 = 0.6;
 const SHARED: f32 = 0.33;
 
-/// `painted`: gradients were painted over, which leaves traces along their borders.
-fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: bool) -> Option<(Palette, LabelMap)> {
+/// `painted`: number of gradients that were painted over, which leaves traces along their borders.
+fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: usize) -> Option<(Palette, LabelMap)> {
     let (w, h) = (img.width as usize, img.height as usize);
     if w < 16 || h < 16 || !matches!(cfg.profile.as_str(), "auto" | "logo" | "poster") {
         return None;
@@ -898,7 +898,7 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: bool) -> Optio
     // but their fills drift.
     // Compression ruffles every edge of a small logo. As long as few inks explain the rest, it
     // is still one.
-    let ruffled = if compressed && col.len() <= if painted { 20 } else { 8 } { 3.0 } else { 1.0 };
+    let ruffled = if compressed && col.len() <= if painted > 0 { 17 + painted } else { 8 } { 3.0 } else { 1.0 };
     let thin_limit = small * ruffled * if slide < 0.001 { 0.16 } else { 0.06 };
     let flat = slide < 0.008 * ruffled.min(2.5) && left_share < 0.006 * small * ruffled && thin_share < thin_limit && col.len() <= 48;
     if debug {
@@ -951,7 +951,7 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: bool) -> Optio
 
     dissolve_fringes(&mut labels, &seed, &wp, &cw, &cv, w, h, sigma, if compressed { 0.16 } else { 0.05 });
 
-    if compressed && !painted {
+    if compressed && painted == 0 {
         if let Some(c) = rescue_tints(&mut labels, &raw_px, &col, w, h) {
             for c in c {
                 col.push(c);

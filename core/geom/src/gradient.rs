@@ -160,7 +160,8 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
         }
     }
     let lost: usize = rest.iter().filter(|&&a| field_of[a] == FREE).map(|&a| areas[a].pixels.len()).sum();
-    if fields.is_empty() || fields.len() > 24 || lost * 50 > total {
+    // In a restless picture some patches always stay unexplained.
+    if fields.is_empty() || fields.len() > 24 || lost * if limit > 10.0 { 16 } else { 50 } > total {
         return None;
     }
 
