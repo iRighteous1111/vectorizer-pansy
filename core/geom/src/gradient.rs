@@ -17,8 +17,10 @@ const FREE: u32 = u32::MAX;
 /// Misfit (root mean square, in colour levels) that rounding explains in a clean picture.
 /// Compression adds its own; it is judged by how restless calm areas are.
 const FIT: f64 = 4.0;
-/// How much further off a gradient may be where nothing explains an area better.
-const LOOSE: f64 = 2.2;
+/// How far off a gradient may be where nothing explains an area better.
+const LOOSE: f64 = 9.0;
+/// How far a small spot in a compressed picture may be off a gradient and still belong to it.
+const SPOT: f64 = 15.0;
 
 struct Area {
     pixels: Vec<u32>,
@@ -52,7 +54,7 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
     }
     let px: Vec<C3> = img.rgba.chunks_exact(4).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
     let (calm, limit) = calm_pixels(&px, w, h)?;
-    let fit = FIT * (limit as f64 / 8.0).min(2.2);
+    let fit = FIT * (limit as f64 / 8.0).min(1.6);
     let (mut areas, mut id) = connected(&px, &calm, if limit <= 10.0 { 16.0 } else { limit }, w, h);
     let small = (total / 4000).max(24);
     divide(&mut areas, &mut id, &px, w, h, limit, fit);
@@ -110,7 +112,7 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
         if field_of[a] == FREE {
             // A part of a larger area may be too gentle to pass for a gradient on its own.
             let gentle = || explain(&areas[a], &px, w, fit).map(|r| r.inside);
-            if let Some(g) = measure(&areas[a], &px, w, LOOSE * fit).or_else(gentle) {
+            if let Some(g) = measure(&areas[a], &px, w, LOOSE.max(fit)).or_else(gentle) {
                 field_of[a] = fields.len() as u32;
                 fields.push(g);
             }
@@ -187,6 +189,19 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
     if std::env::var("VZ_DEBUG").is_ok() {
         eprintln!("gradients={} limit={limit} ripple={ripple:.2} stray={stray:.2}", fields.len());
     }
+    // Spots next to a gradient in nearly its colour are such ripples too.
+    if rippled {
+        for (a, area) in areas.iter().enumerate().filter(|a| a.1.pixels.len() < large) {
+            if field_of[a] != FREE {
+                continue;
+            }
+            let best = (0..fields.len()).map(|f| (misfit(&fields[f], area, &px, w), f)).min_by(|x, y| x.0.total_cmp(&y.0));
+            if let Some((_, f)) = best.filter(|b| b.0 < SPOT) {
+                field_of[a] = f as u32;
+                area.pixels.iter().for_each(|&i| owner[i as usize] = f as u32);
+            }
+        }
+    }
     // Colours the stand-ins must not be mistaken for: everything drawn besides the gradients,
     // thin strokes included, and each other.
     let often = (total / 8000).max(4);
@@ -254,15 +269,34 @@ fn repaint(x: usize, y: usize, w: usize, h: usize, px: &[C3], owner: &[u32], sol
     };
     let gap = |q: &(usize, usize)| q.0.abs_diff(x).pow(2) + q.1.abs_diff(y).pow(2);
     let near = around(5).filter(|q| owner[q.1 * w + q.0] != FREE).min_by_key(gap).map(|q| owner[q.1 * w + q.0] as usize);
-    let same = |f: usize| d2(p, level(f, x, y)) < close * close;
     let Some(f) = near else { return p };
-    if same(f) {
+    let here = level(f, x, y);
+    if d2(p, here) < close * close {
         return ink[f];
     }
-    let here = level(f, x, y);
-    // What the gradient is mixed with: the pixel close by that differs most from it.
+    // What the gradient is mixed with: the pixel close by that differs most from it, unless
+    // another one explains the colour better.
     let off = |q: &(usize, usize)| d2(px[q.1 * w + q.0], level(f, q.0, q.1));
-    let Some(other) = around(3).max_by(|a, b| off(a).total_cmp(&off(b))) else { return p };
+    let rest = |q: &(usize, usize)| {
+        let (far, u) = (px[q.1 * w + q.0], mix(p, px[q.1 * w + q.0], here).0);
+        d2(p, std::array::from_fn(|c| here[c] + (far[c] - here[c]) * u))
+    };
+    let Some(mut other) = around(3).max_by(|a, b| off(a).total_cmp(&off(b))) else { return p };
+    let missed = rest(&other);
+    if missed > 1.5 * close * close {
+        // Something with a colour of its own, like a thin outline: no blend itself, and more than
+        // a pixel or two.
+        let top = px[other.1 * w + other.0];
+        let own = |q: &(usize, usize)| {
+            let c = px[q.1 * w + q.0];
+            let u = mix(c, top, here).0;
+            d2(c, std::array::from_fn(|k| here[k] + (top[k] - here[k]) * u)) > 0.5 * missed
+                && off(q) > 60.0 * 60.0
+                && rest(q) < 0.25 * missed
+                && around(3).filter(|o| d2(px[o.1 * w + o.0], c) < close * close).count() >= 9
+        };
+        other = around(3).filter(own).min_by(|a, b| rest(a).total_cmp(&rest(b))).unwrap_or(other);
+    }
     let far = px[other.1 * w + other.0];
     let share = if off(&other) < 14.0 * 14.0 { 0.0 } else { mix(p, far, here).0 };
     let j = other.1 * w + other.0;
@@ -360,8 +394,8 @@ fn divide(areas: &mut Vec<Area>, id: &mut [u32], px: &[C3], w: usize, h: usize, 
         }
         let parts = pieces(&areas[a], px, w, h, limit, fit);
         // Better one or two gradients that are a few levels off than bands.
-        if parts.is_empty() && measure(&areas[a], px, w, LOOSE * fit).is_none() {
-            Some(pieces(&areas[a], px, w, h, limit, LOOSE * fit)).filter(|p| p.len() <= 6).unwrap_or_default()
+        if parts.is_empty() && measure(&areas[a], px, w, LOOSE.max(fit)).is_none() {
+            Some(pieces(&areas[a], px, w, h, limit, LOOSE.max(fit))).filter(|p| p.len() <= 6).unwrap_or_default()
         } else {
             parts
         }

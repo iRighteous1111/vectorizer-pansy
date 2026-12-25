@@ -632,7 +632,9 @@ impl Fine {
     }
 
     /// Gives islands smaller than `min` cells to the ink around them.
-    pub fn drop_crumbs(&mut self, min: f64) {
+    /// So are islands up to `doubtful` cells that `real` does not vouch for; it gets the cells of
+    /// the island, its ink and the ink around.
+    pub fn drop_crumbs(&mut self, min: f64, doubtful: f64, real: impl Fn(&[usize], u16, u16) -> bool) {
         let (w, h) = (self.width, self.height);
         let mut seen = vec![false; w * h];
         for s in 0..w * h {
@@ -664,8 +666,8 @@ impl Fine {
                     }
                 }
             }
-            if (comp.len() as f64) < min {
-                if let Some(&(b, _)) = around.iter().max_by_key(|a| a.1) {
+            if (comp.len() as f64) < min.max(doubtful) {
+                if let Some(&(b, _)) = around.iter().max_by_key(|a| a.1).filter(|b| (comp.len() as f64) < min || !real(&comp, l, b.0)) {
                     for i in comp {
                         self.labels[i] = b;
                         self.share[i] = [255, 0];
@@ -683,5 +685,27 @@ impl Fine {
             return 0.0;
         }
         p / (p - q) - 0.5
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small spot stays only if the picture vouches for it; a crumb goes either way.
+    #[test]
+    fn doubtful_spots_are_dropped() {
+        let spots = |real: bool| {
+            let mut f = Fine { width: 20, height: 20, scale: 1, labels: vec![0; 400], second: vec![0; 400], share: vec![[255, 0]; 400] };
+            for i in [105, 106, 125, 126, 310] {
+                f.labels[i] = 1;
+            }
+            f.drop_crumbs(2.0, 12.0, |cells, own, other| {
+                assert_eq!((cells.len(), own, other), (4, 1, 0));
+                real
+            });
+            f.labels.iter().filter(|&&l| l == 1).count()
+        };
+        assert_eq!((spots(true), spots(false)), (4, 0));
     }
 }

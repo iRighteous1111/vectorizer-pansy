@@ -389,6 +389,9 @@ fn recolour(palette: &mut Palette, map: &LabelMap, img: &RasterImage, painted: &
     }
 }
 
+/// Share of its own ink that the clearest pixel of a small spot must have.
+const SHOWS: f32 = 0.6;
+
 /// `painted`: gradients were painted over, which leaves traces along their borders.
 fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: bool) -> Option<(Palette, LabelMap)> {
     let (w, h) = (img.width as usize, img.height as usize);
@@ -968,10 +971,17 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: bool) -> Optio
     let task = crate::refine::Task { width: w, height: h, image: &raw, inks: &cw, guess: &labels, blur, noise };
     let clock = std::time::Instant::now();
     let mut fine = crate::refine::reconstruct(&task, scale, 150);
+    let fine_w = fine.width;
     if debug {
         eprintln!("layout {:.1}s", clock.elapsed().as_secs_f32());
     }
-    fine.drop_crumbs((scale * scale) as f64 * (0.3 * cfg.filter_speckle as f64).max(0.8));
+    // Compression leaves spots along edges. A real dot shows its own ink in at least one pixel.
+    let cell = (scale * scale) as f64;
+    let shows = |cells: &[usize], own: u16, other: u16| {
+        let (a, b) = (cw[own as usize], cw[other as usize]);
+        cells.iter().any(|&c| mix(raw[c / fine_w / scale * w + c % fine_w / scale], a, b).0 > SHOWS)
+    };
+    fine.drop_crumbs(cell * (0.3 * cfg.filter_speckle as f64).max(0.8), if compressed { 12.0 * cell } else { 0.0 }, shows);
 
     // Only inks that are still used.
     let mut used = vec![0usize; col.len()];
