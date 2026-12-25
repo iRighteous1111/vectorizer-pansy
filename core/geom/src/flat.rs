@@ -339,7 +339,11 @@ fn segment_painted(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, La
     // do not run into each other, it has none.
     // Only the places where the gradients would be count.
     let there: Vec<bool> = img.rgba.chunks_exact(4).zip(painted.image.rgba.chunks_exact(4)).map(|p| p.0 != p.1).collect();
-    let plain = painted.restless.then(|| segment_opaque(img, cfg, 0, Some(&there))).flatten();
+    let plain = if painted.doubtful {
+        segment_opaque(img, cfg, 0, None)
+    } else {
+        painted.restless.then(|| segment_opaque(img, cfg, 0, Some((&there, if painted.noisy { FADES } else { FADES_CLEAN })))).flatten()
+    };
     plain.or_else(|| read_painted(img, painted, cfg)).or_else(|| segment_opaque(img, cfg, 0, None))
 }
 
@@ -405,9 +409,11 @@ const SHARED: f32 = 0.33;
 const SLIDE: f64 = 0.008;
 /// What [`fading`] gives for gradients: 4 and more. Plain areas stay below 2.5.
 const FADES: f64 = 3.0;
+/// Without noise, plain areas give next to nothing, and a very gentle gradient has but two bands.
+const FADES_CLEAN: f64 = 0.5;
 
 /// `painted`: number of gradients that were painted over, which leaves traces along their borders.
-fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: usize, still: Option<&[bool]>) -> Option<(Palette, LabelMap)> {
+fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: usize, still: Option<(&[bool], f64)>) -> Option<(Palette, LabelMap)> {
     let (w, h) = (img.width as usize, img.height as usize);
     if w < 16 || h < 16 || !matches!(cfg.profile.as_str(), "auto" | "logo" | "poster") {
         return None;
@@ -633,7 +639,7 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: usize, still: 
         }
     }
     let slide = slides as f64 / seeds.max(1) as f64;
-    let moves = still.is_some_and(|part| fading(&core, &seed, part, w, h) > FADES);
+    let moves = still.is_some_and(|(part, most)| fading(&core, &seed, part, w, h) > most);
 
     let raw_px: Vec<C3> = source.rgba.chunks_exact(4).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
     let (blur, colour_blur) = measure_blur(&raw_px, &seed, &col, w, h, compressed);

@@ -11,6 +11,10 @@ pub struct Flattened {
     pub image: RasterImage,
     /// The picture is so noisy that even plain areas may look like gentle gradients.
     pub restless: bool,
+    /// The noise is everywhere, not just along the edges.
+    pub noisy: bool,
+    /// Part of a clean picture stayed unexplained, so there may be no gradients at all.
+    pub doubtful: bool,
     /// Stand-in ink and what it stands for, in pixel coordinates of the image.
     pub fields: Vec<(C3, Gradient)>,
 }
@@ -261,7 +265,7 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
     for (p, c) in image.rgba.chunks_exact_mut(4).zip(rows.iter().flatten()) {
         p[..3].copy_from_slice(c);
     }
-    Some(Flattened { restless: rippled, image, fields: stand_ins.into_iter().zip(fields).collect() })
+    Some(Flattened { restless: rippled, noisy: limit > 10.0, doubtful: limit <= 10.0 && lost * 50 > total, image, fields: stand_ins.into_iter().zip(fields).collect() })
 }
 
 /// The pixel as it would look if the gradients were plain areas in their stand-in ink.
