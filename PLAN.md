@@ -95,7 +95,8 @@ her dalda ve PR'da çalışan CI (derlenen `.exe` 14 gün saklanır); EPS ve say
 ve EPS'ye yazılması (DXF'te orta renk); README ve ekran görüntüsü; sunucunun yabancı sitelere kapatılması.
 
 Son eklenenler: `dxf-cut` biçimi (kesim için, ortak kenar tek çizgi); `batch` bozuk dosyada durmuyor ve hiçbir görselin
-üstüne yazmıyor; sürüm paketi `--locked` derleniyor ve üçüncü taraf lisanslarını içeriyor. Bekleyen iş yok.
+üstüne yazmıyor; sürüm paketi `--locked` derleniyor ve üçüncü taraf lisanslarını içeriyor; Split'in solunda ve
+Inspect'in yuvarlak büyütecinde düğümlerin arkasında özgün görsel duruyor (A ekledi, hataları görmek için). Bekleyen iş yok.
 
 Arayüz kuralları: tek renk, siyaha yakın zemin, köşeleri yuvarlatılmamış dikdörtgenler, İngilizce
 etiketler, gereksiz düğme yok. Fit/100%/200%/400% düğmeleri, motor seçimi ve palet seçimi geri gelmeyecek.

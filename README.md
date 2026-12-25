@@ -29,7 +29,7 @@ A larger, cleaner original always gives a better result.
 
 | Tab | What you can do |
 | --- | --- |
-| Result, Split, Inspect | Look at the drawing, its outlines and nodes |
+| Result, Split, Inspect | Look at the drawing; compare its outlines and nodes with your original picture |
 | Corners | Make a corner sharp or round, for one or for all |
 | Shapes, Symmetry, Repeats | Switch recognised shapes, symmetry and repeated outlines on or off |
 | Regions | Recolour or remove regions. `Shift` selects more, *Select same colour* takes all of one colour |

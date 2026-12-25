@@ -80,7 +80,8 @@
   main { position: relative; overflow: hidden; background: #0b0b0b; user-select: none; touch-action: none; }
   main.pan { cursor: grabbing; }
   .sheet { position: absolute; left: 0; top: 0; background: repeating-conic-gradient(#8f8f8f 0 25%, #a3a3a3 0 50%) 0 0 / 16px 16px; }
-  .sheet svg { display: block; width: 100%; height: 100%; }
+  .sheet svg, .sheet img { display: block; width: 100%; height: 100%; }
+  .sheet.pixels img { image-rendering: pixelated; }
   canvas, #wires { position: absolute; left: 0; top: 0; pointer-events: none; }
   #sheet, #art, #ink { transform-origin: 0 0; }
   #sheet.drawn svg { display: none; }
@@ -88,7 +89,7 @@
   #bar { position: absolute; top: 0; bottom: 0; width: 17px; margin-left: -8px; cursor: ew-resize; display: none; }
   #bar::before { content: ""; position: absolute; inset: 0 8px; background: #000; box-shadow: 0 0 0 1px #fff; }
   #bar::after { content: ""; position: absolute; left: 4px; top: calc(50% - 14px); width: 9px; height: 28px; background: #fff; box-shadow: 0 0 0 1px #000; }
-  #lens { position: absolute; width: 340px; height: 340px; border: 1px solid #000; outline: 1px solid #fff; overflow: hidden; display: none; pointer-events: none; background: #0b0b0b; }
+  #lens { position: absolute; width: 340px; height: 340px; border-radius: 50%; border: 1px solid #000; outline: 1px solid #fff; overflow: hidden; display: none; pointer-events: none; background: #0b0b0b; }
   #empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); }
 
   footer { grid-column: 1 / -1; display: flex; gap: 20px; align-items: center; padding: 0 16px; border-top: 1px solid var(--line); color: var(--muted); }
@@ -136,11 +137,11 @@
   </section>
 
   <section data-panel="result"><p>Scroll to zoom, drag to move, double-click to fit.</p></section>
-  <section data-panel="split"><h2>Split</h2><p>Left: result with its lines and nodes. Right: plain result. Drag the divider.</p></section>
+  <section data-panel="split"><h2>Split</h2><p>Left: your picture with the lines and nodes of the result. Right: the result. Drag the divider.</p></section>
   <section data-panel="inspect">
     <h2>Inspect</h2>
-    <p>Lines and nodes under the cursor, enlarged. Click to hold the lens in place.</p>
-    <label class="stack"><span>Magnification <output></output></span><input type="range" id="lensZoom" min="2" max="16" step="1" value="5" /></label>
+    <p>The lens shows your picture under the lines and nodes of the result. Scroll to zoom, click to hold the lens in place.</p>
+    <label class="stack"><span>Magnification <output></output></span><input type="range" id="lensZoom" min="1" max="16" step="1" value="1" /></label>
   </section>
   <section data-panel="corners">
     <h2>Corners</h2>
@@ -205,10 +206,10 @@
 <main id="view">
   <div class="sheet" id="sheet" hidden></div>
   <canvas id="art"></canvas>
-  <div id="wires"><canvas id="ink"></canvas></div>
+  <div id="wires"><div class="sheet" id="photo" hidden><img alt="" /></div><canvas id="ink"></canvas></div>
   <canvas id="mark"></canvas>
   <div id="bar"></div>
-  <div id="lens"><div class="sheet"></div><canvas></canvas></div>
+  <div id="lens"><div class="sheet"><img alt="" /></div><canvas></canvas></div>
   <div id="empty" role="alert">Drop a PNG, JPG or WEBP image, or press Ctrl+V</div>
   <div id="busy" role="status">
     <div>
@@ -232,7 +233,7 @@ const DEFAULTS = {
   profile: "auto", strip_background: false, preserve_primitives: true, symmetry: true, repeats: true,
   corner_mode: "auto", corner_sharpness: 0.5, corner_radius: 1, edits: [],
 };
-const view = $("#view"), sheet = $("#sheet"), art = $("#art"), ink = $("#ink"), mark = $("#mark"), bar = $("#bar"), lens = $("#lens");
+const view = $("#view"), sheet = $("#sheet"), art = $("#art"), ink = $("#ink"), mark = $("#mark"), bar = $("#bar"), lens = $("#lens"), photo = $("#photo");
 const lensSheet = $(".sheet", lens), lensInk = $("canvas", lens);
 
 let cfg = structuredClone(DEFAULTS);
@@ -335,6 +336,9 @@ function open(file) {
   }
   image = file;
   imageId = null;
+  const old = $("img", photo).src;
+  $("img", photo).src = $("img", lens).src = URL.createObjectURL(file);
+  if (old) URL.revokeObjectURL(old);
   name = (file.name || "image").replace(/\.[^.]+$/, "");
   run++;
   doc = null; hover = null; held = false; renumbered = false; history = []; future = [];
@@ -557,6 +561,12 @@ function place(el, c) {
   el.style.transform = `translate(${c.x}px, ${c.y}px)`;
 }
 
+/** Puts the original picture where the result lies; enlarged, its pixels stay visible. */
+function placePhoto(el, c) {
+  place(el, c);
+  el.classList.toggle("pixels", c.z >= 3);
+}
+
 function prepare(canvas, w, h) {
   const r = devicePixelRatio || 1;
   if (canvas.width !== Math.round(w * r) || canvas.height !== Math.round(h * r)) {
@@ -616,14 +626,17 @@ function nodesOf(g, c, list, size, handles) {
   g.stroke();
 }
 
-/** Lines and nodes. Outlines whose nodes would cover them, like small print, show none until enlarged. */
-function wires(g, c, w, h, handles) {
+/**
+ * Lines and nodes. Outlines whose nodes would cover them, like small print, show none until enlarged;
+ * the lens shows `every` node.
+ */
+function wires(g, c, w, h, every) {
   const list = visible(c, w, h);
   const sparse = k => k.gap * c.z;
-  strokeAll(g, c, list, "rgba(255,255,255,.85)", 3);
-  strokeAll(g, c, list, "#0066ff", 1.2);
-  for (const [from, to, size] of [[10, 18, 3], [18, 34, 4], [34, Infinity, 6]]) {
-    nodesOf(g, c, list.filter(k => sparse(k) >= from && sparse(k) < to), size, handles && from > 10);
+  strokeAll(g, c, list, "rgba(255,255,255,.6)", 2.2);
+  strokeAll(g, c, list, "#0066ff", 1);
+  for (const [from, to, size] of [[every ? 0 : Infinity, 10, 1.5], [10, 18, 3], [18, 34, 4], [34, Infinity, 6]]) {
+    nodesOf(g, c, list.filter(k => sparse(k) >= from && sparse(k) < to), size, every && from > 10);
   }
 }
 
@@ -725,8 +738,10 @@ function draw() {
   $("#wires").style.right = tab === "split" ? (1 - split) * w + "px" : 0;
   const lensOn = doc && tab === "inspect" && cursor;
   lens.style.display = lensOn ? "block" : "none";
+  photo.hidden = !doc || tab !== "split";
   const m = prepare(mark, w, h);
   if (!doc) { prepare(ink, w, h); prepare(art, w, h); return; }
+  if (tab === "split") placePhoto(photo, cam);
   if (moving) {
     const s = cam.z / base.z;
     sheet.style.transform = `translate(${cam.x}px, ${cam.y}px) scale(${s})`;
@@ -747,10 +762,8 @@ function draw() {
     const px = (cursor.x - cam.x) / cam.z, py = (cursor.y - cam.y) / cam.z;
     const c = { z, x: s / 2 - px * z, y: s / 2 - py * z };
     lens.style.transform = `translate(${cursor.x - s / 2}px, ${cursor.y - s / 2}px)`;
-    place(lensSheet, c);
-    const g = prepare(lensInk, s, s);
-    picture(g, c, s, s);
-    wires(g, c, s, s, true);
+    placePhoto(lensSheet, c);
+    wires(prepare(lensInk, s, s), c, s, s, true);
   }
 }
 
