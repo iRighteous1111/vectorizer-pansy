@@ -291,6 +291,7 @@ async function redraw() {
   working = true;
   const mine = run;
   const started = performance.now();
+  const numbering = analysis(cfg);
   $("#status").textContent = "Working";
   try {
     const job = await (await ask("/api/jobs/vectorize")).json();
@@ -298,7 +299,7 @@ async function redraw() {
       const state = await (await answer("/api/jobs/" + job.job_id)).json();
       if (mine !== run) break;
       if (state.status === "error") throw new Error(state.error || "Vectorizing failed");
-      if (state.status === "done") { show(state.result); break; }
+      if (state.status === "done") { show(state.result, numbering); break; }
       const ms = performance.now() - started;
       if (ms > 1200) {
         $("#busy").style.display = "grid";
@@ -348,10 +349,11 @@ function open(file) {
   redraw();
 }
 
-function show(result) {
+function show(result, numbering) {
   const first = !doc;
   doc = result;
-  renumbered = false;
+  // An answer to older settings: its numbers are not the ones to come.
+  renumbered = numbering !== analysis(cfg);
   for (const c of doc.contours) {
     c.path = new Path2D(c.d);
     c.closed = c.d.endsWith("Z");

@@ -131,6 +131,9 @@ impl Gradient {
     /// Exact colour (0..255 per channel) at a position.
     pub fn rgb_at(&self, t: f64) -> [f64; 3] {
         let rgb = |c: Rgba8| [c.r as f64, c.g as f64, c.b as f64];
+        if self.stops.is_empty() {
+            return [0.0; 3];
+        }
         let k = self.stops.iter().position(|s| s.0 >= t).unwrap_or(self.stops.len() - 1);
         if k == 0 {
             return rgb(self.stops[0].1);

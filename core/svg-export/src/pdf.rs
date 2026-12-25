@@ -78,7 +78,8 @@ pub(crate) fn shading(g: &Gradient) -> String {
     let step = |a: Rgba8, b: Rgba8| format!("<< /FunctionType 2 /Domain [0 1] /C0 {} /C1 {} /N 1 >>", rgb(a), rgb(b));
     // The function has to cover 0..1 without a jump at either end.
     let mut stops = g.stops.clone();
-    let (first, last) = (stops[0], stops[stops.len() - 1]);
+    let black = (0.5, Rgba8::rgb(0, 0, 0));
+    let (first, last) = (*stops.first().unwrap_or(&black), *stops.last().unwrap_or(&black));
     if first.0 > 0.0 {
         stops.insert(0, (0.0, first.1));
     }
@@ -86,7 +87,7 @@ pub(crate) fn shading(g: &Gradient) -> String {
         stops.push((1.0, last.1));
     }
     let parts: Vec<String> = stops.windows(2).map(|w| step(w[0].1, w[1].1)).collect();
-    let bounds: Vec<String> = stops[1..stops.len() - 1].iter().map(|s| fmt(s.0)).collect();
+    let bounds: Vec<String> = stops[1..stops.len() - 1].iter().map(|s| crate::fmt_share(s.0)).collect();
     let function = format!(
         "<< /FunctionType 3 /Domain [0 1] /Functions [{}] /Bounds [{}] /Encode [{}] >>",
         parts.join(" "),
@@ -115,7 +116,7 @@ fn write_pdf_shape(out: &mut String, shape: &Shape, gradients: &[&Gradient]) {
         push_rgb(out, "RG", st.color);
         let _ = writeln!(out, "{} w 1 J 1 j", fmt(st.width));
     }
-
+    let start = out.len();
     match &shape.primitive {
         Primitive::Circle { cx, cy, r } => push_ellipse_path(out, *cx, *cy, *r, *r, 0.0),
         Primitive::Ellipse { cx, cy, rx, ry, rotation_deg } => {
@@ -194,7 +195,15 @@ fn write_pdf_shape(out: &mut String, shape: &Shape, gradients: &[&Gradient]) {
         // The shading covers everything, so the shape becomes the clip.
         let clip = if shape.fill_rule == FillRule::EvenOdd { "W*" } else { "W" };
         let k = gradients.iter().position(|x| *x == g).unwrap_or(0);
+        // The outline is drawn on top, without the clip that would cut it in half.
+        let outline = has_stroke.then(|| out[start..].to_string());
+        if outline.is_some() {
+            out.insert_str(start, "q\n");
+        }
         let _ = writeln!(out, "{clip} n\n/Sh{k} sh\nQ");
+        if let Some(path) = outline {
+            let _ = write!(out, "{path}S\nQ\n");
+        }
         return;
     }
     let paint_op = match (has_fill, has_stroke, shape.fill_rule) {

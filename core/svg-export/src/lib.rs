@@ -21,6 +21,12 @@ fn fmt_num(v: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
+/// A share from 0 to 1, finer than coordinates need to be.
+pub(crate) fn fmt_share(v: f64) -> String {
+    let s = format!("{:.5}", v.clamp(0.0, 1.0));
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 fn escape_attr(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('"', "&quot;")
@@ -162,7 +168,7 @@ fn write_gradient(out: &mut String, k: usize, g: &Gradient) {
     };
     let _ = write!(out, "    <{tag} id=\"gradient_{k}\" gradientUnits=\"userSpaceOnUse\" {place}>");
     for (t, c) in &g.stops {
-        let _ = write!(out, "<stop offset=\"{}\" stop-color=\"{}\" />", fmt_num(*t), c.to_hex_rgb());
+        let _ = write!(out, "<stop offset=\"{}\" stop-color=\"{}\" />", fmt_share(*t), c.to_hex_rgb());
     }
     let _ = writeln!(out, "</{tag}>");
 }
@@ -194,6 +200,16 @@ fn write_shape(out: &mut String, shape: &Shape, gradients: &[&Gradient]) {
             ry,
             rotation_deg,
         } => {
+            if rotation_deg.abs() > 1e-4 && matches!(shape.fill, Some(FillStyle::Gradient(_))) {
+                // A transform would turn the gradient along with the shape.
+                let (dx, dy) = (rx * rotation_deg.to_radians().cos(), rx * rotation_deg.to_radians().sin());
+                let half = |x: f64, y: f64| {
+                    format!("A {} {} {} 0 1 {} {}", fmt_num(*rx), fmt_num(*ry), fmt_num(*rotation_deg), fmt_num(x), fmt_num(y))
+                };
+                let (there, back) = (half(cx - dx, cy - dy), half(cx + dx, cy + dy));
+                let _ = writeln!(out, "  <path{id_attr} d=\"M {} {}{there}{back}Z\"{paint} />", fmt_num(cx + dx), fmt_num(cy + dy));
+                return;
+            }
             let transform = if rotation_deg.abs() > 1e-4 {
                 format!(
                     " transform=\"rotate({} {} {})\"",
@@ -539,10 +555,43 @@ mod tests {
         assert_eq!(pdf.matches("W n\n/Sh0 sh\nQ").count(), 2);
         let eps = export_eps(&doc);
         assert!(eps.contains("%%LanguageLevel: 3") && eps.contains("/Sh0 << /ShadingType 2"));
-        assert_eq!(export_dxf(&doc).matches("0\nPOLYLINE\n").count(), 2);
+        let dxf = export_dxf(&doc);
+        assert_eq!(dxf.matches("0\nPOLYLINE\n").count(), 2);
+        // DXF has no gradients; the middle colour stands for it.
+        let middle = g.color_at(0.5);
+        let rgb = (middle.r as u32) << 16 | (middle.g as u32) << 8 | middle.b as u32;
+        assert!(dxf.contains(&format!("420\n{rgb}\n")), "{rgb}");
 
         doc.scale(2.0);
         let FillStyle::Gradient(g) = doc.shapes[0].fill.clone().unwrap() else { unreachable!() };
         assert_eq!(g.color_at(g.position(Point::new(60.0, 5.0))), Rgba8::rgb(0, 255, 0));
+    }
+
+    /// Odd gradients: close stops, no stops, an outline on top, a turned ellipse.
+    #[test]
+    fn unusual_gradients_are_written_correctly() {
+        let across = GradientKind::Linear { from: Point::new(10.0, 0.0), to: Point::new(90.0, 0.0) };
+        let (red, blue) = (Rgba8::rgb(255, 0, 0), Rgba8::rgb(0, 0, 255));
+        let ellipse = Primitive::Ellipse { cx: 50.0, cy: 50.0, rx: 30.0, ry: 10.0, rotation_deg: 90.0 };
+        let mut doc = VectorDocument::new(100.0, 100.0);
+        doc.shapes.push(Shape {
+            fill: Some(FillStyle::Gradient(Gradient { kind: across, stops: vec![(0.0, red), (0.4996, red), (0.5004, blue), (1.0, blue)] })),
+            stroke: Some(StrokeStyle { color: Rgba8::rgb(0, 0, 0), width: 2.0 }),
+            ..Shape::solid(None, ellipse, red)
+        });
+        let svg = export_svg(&doc);
+        assert!(svg.contains("offset=\"0.4996\"") && svg.contains("offset=\"0.5004\""), "{svg}");
+        assert!(!svg.contains("transform") && svg.contains("d=\"M 50 80A 30 10 90 0 1 50 20A 30 10 90 0 1 50 80Z\""), "{svg}");
+        let pdf = String::from_utf8_lossy(&export_pdf(&doc)).into_owned();
+        assert!(pdf.contains("/Bounds [0.4996 0.5004]"));
+        let (fill, line) = (pdf.find("/Sh0 sh").unwrap(), pdf.rfind("\nS\n").expect("the outline is drawn too"));
+        assert!(fill < line);
+
+        let empty = Gradient { kind: across, stops: Vec::new() };
+        doc.shapes[0].fill = Some(FillStyle::Gradient(empty));
+        export_svg(&doc);
+        export_pdf(&doc);
+        export_eps(&doc);
+        export_dxf(&doc);
     }
 }

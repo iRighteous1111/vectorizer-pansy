@@ -113,6 +113,14 @@ fn bbox_area(pts: &[Point]) -> f64 {
     (max_x - min_x).max(0.0) * (max_y - min_y).max(0.0)
 }
 
+/// Whether one of the points, sorted from top to bottom, lies inside the outline.
+fn encloses_any(outline: &[Point], points: &[Point]) -> bool {
+    let range = |v: fn(&Point) -> f64| outline.iter().map(v).fold((f64::MAX, f64::MIN), |r, v| (r.0.min(v), r.1.max(v)));
+    let ((x0, x1), (y0, y1)) = (range(|p| p.x), range(|p| p.y));
+    let first = points.partition_point(|p| p.y < y0);
+    points[first..].iter().take_while(|p| p.y <= y1).any(|&p| p.x >= x0 && p.x <= x1 && encloses(outline, p))
+}
+
 fn encloses(outline: &[Point], p: Point) -> bool {
     let mut inside = false;
     for (k, b) in outline.iter().enumerate() {
@@ -530,13 +538,14 @@ pub fn build_vector_graph(
     // 4. Trace boundary loops for every non-skipped component and assemble isoline points from canonical GraphEdges.
     let mut comp_mask = vec![false; w * h];
     let mut regions = Vec::new();
-    // A spot inside every enclosed gap of the picture.
-    let gaps: Vec<Point> = raw_comps
+    // A spot inside every enclosed gap of the picture, from top to bottom.
+    let mut gaps: Vec<Point> = raw_comps
         .iter()
         .filter(|c| c.skipped && !c.touches_border)
         .map(|c| c.pixels[c.pixels.len() / 2])
         .map(|pos| Point::new((pos % w) as f64 + 0.5, (pos / w) as f64 + 0.5))
         .collect();
+    gaps.sort_by(|a, b| a.y.total_cmp(&b.y));
 
     for comp in raw_comps {
         if comp.skipped {
@@ -704,7 +713,7 @@ pub fn build_vector_graph(
         // A hole filled by other regions may stay covered, unless a gap further in must show
         // through all of them: rings within rings.
         let holes: Vec<RegionLoop> =
-            loops.into_iter().filter(|h| h.must_cut || gaps.iter().any(|&g| encloses(&h.points, g))).collect();
+            loops.into_iter().filter(|h| h.must_cut || encloses_any(&h.points, &gaps)).collect();
         let b_area = bbox_area(&outer.points);
 
         regions.push(Region {

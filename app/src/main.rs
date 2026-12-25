@@ -596,10 +596,19 @@ fn answer<T: Serialize>(result: Result<T, ApiError>) -> Response<std::io::Cursor
 /// this computer; those name another origin, or reach us under a foreign host name.
 fn is_own_request(req: &Request, local_only: bool) -> bool {
     let header = |name: &'static str| req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str());
-    let host = header("Host").unwrap_or_default();
-    let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
-    (!local_only || matches!(name, "127.0.0.1" | "localhost" | "[::1]"))
-        && header("Origin").is_none_or(|o| o.strip_prefix("http://") == Some(host))
+    is_own_address(header("Host").unwrap_or_default(), header("Origin"), local_only)
+}
+
+fn is_own_address(host: &str, origin: Option<&str>, local_only: bool) -> bool {
+    let name = host.rsplit_once(':').filter(|h| !h.1.ends_with(']')).map_or(host, |h| h.0);
+    // Opened to the network on purpose, this computer goes by its address or its short name. A
+    // name with a domain could belong to a website that points it here.
+    let in_network = || {
+        let address = name.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok();
+        address || !name.is_empty() && (!name.contains('.') || name.to_ascii_lowercase().ends_with(".local"))
+    };
+    (matches!(name, "127.0.0.1" | "localhost" | "[::1]") || !local_only && in_network())
+        && origin.is_none_or(|o| o.strip_prefix("http://") == Some(host))
 }
 
 fn handle_request(mut req: Request, store: &Arc<Mutex<JobStore>>, local_only: bool) {
@@ -699,7 +708,7 @@ fn run_server(server: tiny_http::Server) {
 
 fn serve_ui(host: &str, port: Option<u16>, no_open: bool) -> Result<()> {
     let (server, port) = bind_server(host, port)?;
-    let url = format!("http://{host}:{port}");
+    let url = if host.contains(':') { format!("http://[{host}]:{port}") } else { format!("http://{host}:{port}") };
     println!("Local Vectorizer Web UI running at {url}");
     println!("Press Ctrl+C to stop");
     if !no_open {
@@ -1003,6 +1012,35 @@ mod tests {
         assert_eq!(call(port, "GET", "/api/jobs/job_99", b"").0, 404);
     }
 
+    /// Rings within rings: nothing may cover the gaps, in the middle and between the rings, in
+    /// either name of the main engine.
+    #[test]
+    fn gaps_of_a_transparent_logo_stay_open() {
+        let mut picture = image::RgbaImage::new(160, 160);
+        for (x, y, p) in picture.enumerate_pixels_mut() {
+            let r = (x as f64 + 0.5 - 80.0).hypot(y as f64 + 0.5 - 80.0);
+            // Share of the pixel each ring covers; the first two touch.
+            let ring = |a: f64, b: f64| (r - a + 0.5).clamp(0.0, 1.0) * (b - r + 0.5).clamp(0.0, 1.0);
+            let (white, navy, outer) = (ring(12.0, 24.0), ring(24.0, 38.0), ring(52.0, 66.0));
+            let all = white + navy + outer;
+            let mix = |a: f64, b: f64| if all > 0.0 { ((a * white + b * (navy + outer)) / all).round() as u8 } else { 0 };
+            *p = image::Rgba([mix(255.0, 20.0), mix(255.0, 42.0), mix(255.0, 86.0), (255.0 * all.min(1.0)).round() as u8]);
+        }
+        let raster = ir::RasterImage { width: 160, height: 160, rgba: picture.into_raw() };
+        for engine in ["vector_graph_ai", "vector_graph"] {
+            let doc = create_engine(engine).unwrap().vectorize(&raster, &EngineConfig::default()).unwrap();
+            let drawn = image::load_from_memory(&export_png(&doc).unwrap()).unwrap().to_rgba8();
+            let k = drawn.width() as f64 / 160.0;
+            let at = |r: f64| drawn.get_pixel((k * (80.0 + r)) as u32, (k * 80.0) as u32).0;
+            assert_eq!([0.0, 8.0, 45.0, 72.0].map(|r| at(r)[3]), [0; 4], "{engine}: the gaps");
+            assert_eq!(at(18.0), [255; 4], "{engine}");
+            for r in [31.0, 59.0] {
+                let c = at(r);
+                assert!(c[3] == 255 && c[0].abs_diff(20) < 6 && c[2].abs_diff(86) < 6, "{engine}: {c:?} at {r}");
+            }
+        }
+    }
+
     #[test]
     fn other_websites_cannot_use_the_server() {
         let port = test_server();
@@ -1012,6 +1050,12 @@ mod tests {
         assert_eq!(send(format!("Host: 127.0.0.1:{port}\r\nOrigin: https://example.com")), 403);
         assert_eq!(send(format!("Host: 127.0.0.1:{port}\r\nOrigin: null")), 403);
         assert_eq!(send(format!("Host: example.com:{port}")), 403);
+
+        for (host, own) in [("192.168.1.20:3000", true), ("[fe80::1]:3000", true), ("studio-pc:3000", true), ("studio.local", true), ("evil.example:3000", false), ("", false)] {
+            assert_eq!(is_own_address(host, None, false), own, "{host}");
+            assert!(!is_own_address(host, None, true), "{host}");
+        }
+        assert!(!is_own_address("192.168.1.20:3000", Some("http://evil.example"), false));
     }
 
     #[test]
