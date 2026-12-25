@@ -30,6 +30,8 @@ enum End {
 pub struct Line {
     pub label: u16,
     ink: Rgba8,
+    /// Lighter than its ground.
+    light: bool,
     /// Centre line and the distances of both outlines from it (left, right of the way).
     path: Vec<(Point, f64, f64)>,
     ends: [End; 2],
@@ -397,26 +399,47 @@ fn foreign(x: &Measured, ink: Rgba) -> bool {
 /// The ink that explains a line best: spread over the measured width and blurred like the picture,
 /// it must give the colour on the centre line. A black hair and a grey one differ in this way even
 /// if both are the same grey in the middle: the black one is thinner.
-fn find_ink(m: &[&Measured], palette: &Palette, solid: &[usize], blur: f64) -> Option<(Result<usize, Rgba>, f32)> {
+fn find_ink(m: &[&Measured], palette: &Palette, solid: &[usize], blur: f64, light: bool) -> Option<(Result<usize, Rgba>, f32)> {
     let miss = |ink: Rgba| -> f32 { median(&mut m.iter().map(|x| misfit(x, ink, blur)).collect::<Vec<_>>()) as f32 };
     // Blur only makes a line paler: its ink is at least as dark as its darkest stretch.
     let mut tones: Vec<f64> = m.iter().map(|x| luma(x.core) as f64).collect();
     let k = tones.len() / 8;
     let darkest = *tones.select_nth_unstable_by(k, f64::total_cmp).1 as f32;
-    let all: Vec<f32> =
-        palette.colors.iter().map(|&c| miss(rgb(c)) + 2.0 * (luma(rgb(c)) - darkest - 14.0).max(0.0)).collect();
+    let ground = m.iter().map(|x| 0.5 * (luma(x.sides[0].ground) + luma(x.sides[1].ground))).sum::<f32>() / m.len() as f32;
+    // A faint dark line is a pen running dry. A faint light one is a gleam, not a hair of white.
+    let most = if light { 1.6 * (ground - darkest) } else { 255.0 };
+    let all: Vec<f32> = palette
+        .colors
+        .iter()
+        .map(|&c| {
+            let ink = luma(rgb(c));
+            miss(rgb(c)) + 2.0 * (ink - darkest - 14.0).max(ground - ink - most).max(0.0)
+        })
+        .collect();
     let least = all.iter().copied().fold(f32::MAX, f32::min);
     // Among inks that do equally well the darkest, but no stray shade that only blends made.
     let common = solid.iter().sum::<usize>() / 2000;
-    let ground = m.iter().map(|x| 0.5 * (luma(x.sides[0].ground) + luma(x.sides[1].ground))).sum::<f32>() / m.len() as f32;
     let close = (0.035 * (ground - darkest)).clamp(0.5, 6.0);
     let best = (0..all.len()).filter(|&k| all[k] <= least + close).min_by(|&a, &b| {
         (solid[a] < common).cmp(&(solid[b] < common)).then(luma(rgb(palette.colors[a])).total_cmp(&luma(rgb(palette.colors[b]))))
     })?;
-    if least > 10.0 {
+    // A faint line differs little from its ground: the ink must be nearer to it than that.
+    if least > if light { 10f32.min(0.15 * (ground - darkest)) } else { 10.0 } {
         let mut core: Vec<Rgba> = m.iter().map(|x| x.core).collect();
         core.sort_by(|a, b| luma(*a).total_cmp(&luma(*b)));
-        let own = median_colour(&core[..(core.len() / 5).max(1)]);
+        let mut own = median_colour(&core[..(core.len() / 5).max(1)]);
+        if light {
+            // The ink that shows this colour through the blur, at the width the line has in it.
+            let mut shown: Vec<f64> = m
+                .iter()
+                .filter_map(|x| half_widths(x, luma(own)))
+                .map(|w| erf((w[0] + w[1]) / (8f64.sqrt() * blur)))
+                .collect();
+            if !shown.is_empty() {
+                let grounds: Vec<Rgba> = m.iter().map(|x| mix(x.sides[0].ground, x.sides[1].ground, 0.5)).collect();
+                own = mix(median_colour(&grounds), own, 1.0 / (median(&mut shown) as f32).max(0.65)).map(|v| v.clamp(0.0, 255.0));
+            }
+        }
         let e = miss(own);
         if e < 0.7 * least {
             return Some((Err(own), e));
@@ -428,7 +451,7 @@ fn find_ink(m: &[&Measured], palette: &Palette, solid: &[usize], blur: f64) -> O
 /// Finds the thin lines of a picture, and gives the picture without them and the pixels where they
 /// were. Their labels are not valid
 /// before [`match_inks`].
-pub fn take_lines(img: &RasterImage, palette: &Palette) -> (Vec<Line>, RasterImage, Vec<bool>) {
+pub fn take_lines(img: &RasterImage, palette: &Palette, light: bool) -> (Vec<Line>, RasterImage, Vec<bool>) {
     let s = crate::style::raw_scale() as f64;
     let (w, h) = (img.width as usize, img.height as usize);
     let mut clean = img.clone();
@@ -437,7 +460,7 @@ pub fn take_lines(img: &RasterImage, palette: &Palette) -> (Vec<Line>, RasterIma
     }
     let pic = Picture::new(img);
     let cartoon = crate::style::get() == crate::style::Style::Cartoon;
-    let (start, least) = if cartoon { (9.0, 3.5) } else { (18.0, 7.0) };
+    let (start, least) = if light { (5.0, 2.5) } else if cartoon { (9.0, 3.5) } else { (18.0, 7.0) };
     let found = spots(&pic, (0.9 * s) as f32, least);
     let mut traced = trace(&found, w, h, s, start);
     traced.retain(|t| t.0.len() as f64 >= 5.0 * s);
@@ -469,13 +492,13 @@ pub fn take_lines(img: &RasterImage, palette: &Palette) -> (Vec<Line>, RasterIma
         .collect();
     let misses = parallel(11, |k| {
         let blur = (0.4 + 0.05 * k as f64) * s;
-        let e = tests.iter().filter_map(|t| find_ink(t, palette, &solid, blur)).map(|(_, e)| e.min(60.0)).sum::<f32>();
+        let e = tests.iter().filter_map(|t| find_ink(t, palette, &solid, blur, light)).map(|(_, e)| e.min(60.0)).sum::<f32>();
         (e, blur)
     });
     let blur = if tests.len() < 3 { 0.6 * s } else { misses.iter().min_by(|a, b| a.0.total_cmp(&b.0)).unwrap().1 };
 
     let gate = if cartoon { 9.0 } else { 30.0 };
-    let pieces = parallel(measured.len(), |k| cut(&pic, &measured[k], traced[k].1, palette, &solid, blur, s, gate, 0.0));
+    let pieces = parallel(measured.len(), |k| cut(&pic, &measured[k], traced[k].1, palette, &solid, blur, s, gate, 0.0, light));
     let mut lines = Vec::new();
     let mut cover = vec![f32::MAX; w * h];
     // Share of ink at a pixel that no line accounts for.
@@ -543,6 +566,24 @@ pub fn take_lines(img: &RasterImage, palette: &Palette) -> (Vec<Line>, RasterIma
     (lines, clean, painted)
 }
 
+/// Dark lines, and then light ones, which are dark in the negative. The light ones come second: the
+/// bright rim beside a dark line has left the picture with it. They are listed first, to be drawn
+/// under the dark ones that cross them.
+pub fn take_all_lines(img: &RasterImage, palette: &Palette) -> (Vec<Line>, RasterImage, Vec<bool>) {
+    let (dark, clean, mut painted) = take_lines(img, palette, false);
+    let turned = |c: Rgba8| Rgba8 { r: 255 - c.r, g: 255 - c.g, b: 255 - c.b, a: c.a };
+    let turn = |img: &mut RasterImage| img.rgba.chunks_exact_mut(4).for_each(|p| p[..3].iter_mut().for_each(|v| *v = 255 - *v));
+    let mut film = clean;
+    turn(&mut film);
+    let inks = Palette { colors: palette.colors.iter().map(|&c| turned(c)).collect(), ..palette.clone() };
+    let (mut lines, mut clean, also) = take_lines(&film, &inks, true);
+    turn(&mut clean);
+    lines.iter_mut().for_each(|l| (l.ink, l.light) = (turned(l.ink), true));
+    lines.extend(dark);
+    painted.iter_mut().zip(also).for_each(|(p, a)| *p |= a);
+    (lines, clean, painted)
+}
+
 /// Several shades of one ink may be in use: a line takes the one of the areas it touches, or else
 /// the most common one.
 pub fn match_inks(lines: &mut [Line], labels: &[u16], width: usize, palette: &mut Palette) {
@@ -556,7 +597,9 @@ pub fn match_inks(lines: &mut [Line], labels: &[u16], width: usize, palette: &mu
     for line in lines {
         let own = ir::color::srgb_to_oklab(line.ink);
         // Near black, shades differ in numbers only.
-        let alike = if luma(rgb(line.ink)) < 60.0 { 0.09 } else { 0.03 };
+        let alike = if line.light {
+            0.015
+        } else if luma(rgb(line.ink)) < 60.0 { 0.09 } else { 0.03 };
         let near: Vec<bool> = palette.oklab.iter().map(|&c| crate::palette::perceptual_dist(c, own) < alike).collect();
         let mut touched = vec![0usize; used.len()];
         for &(p, a, b) in &line.path {
@@ -630,8 +673,8 @@ fn stroke(widths: &[f64], depths: &[f64], met: [bool; 2], long: f64, apart: f64,
 }
 
 /// Splits a traced line where it gets so wide that it is an area, or stops being a line.
-fn cut(pic: &Picture, m: &[Measured], met: [bool; 2], palette: &Palette, solid: &[usize], blur: f64, s: f64, gate: f32, joined: f64) -> Vec<Piece> {
-    let Some((ink, _)) = find_ink(&inner(m, s), palette, solid, blur) else { return Vec::new() };
+fn cut(pic: &Picture, m: &[Measured], met: [bool; 2], palette: &Palette, solid: &[usize], blur: f64, s: f64, gate: f32, joined: f64, light: bool) -> Vec<Piece> {
+    let Some((ink, _)) = find_ink(&inner(m, s), palette, solid, blur, light) else { return Vec::new() };
     let tone = luma(match ink {
         Ok(k) => rgb(palette.colors[k]),
         Err(c) => c,
@@ -658,7 +701,7 @@ fn cut(pic: &Picture, m: &[Measured], met: [bool; 2], palette: &Palette, solid: 
                 let mut out = Vec::new();
                 for (a, b) in [(0, from), (from, k), (k, n)] {
                     if b - a > least / 2 {
-                        let part = cut(pic, &m[a..b], [a > 0 || met[0], b < n || met[1]], palette, solid, blur, s, gate, whole);
+                        let part = cut(pic, &m[a..b], [a > 0 || met[0], b < n || met[1]], palette, solid, blur, s, gate, whole, light);
                         out.extend(part.into_iter().map(|p| Piece { from: p.from + a, to: p.to + a, ..p }));
                     }
                 }
@@ -724,7 +767,7 @@ fn cut(pic: &Picture, m: &[Measured], met: [bool; 2], palette: &Palette, solid: 
         let long: f64 = part.windows(2).map(|p| dist(p[0].p, p[1].p)).sum();
         // The ink of this part, which may be another one.
         let spots = inner(part, s);
-        let Some((mut own, mut e)) = find_ink(&spots, palette, solid, blur) else { continue };
+        let Some((mut own, mut e)) = find_ink(&spots, palette, solid, blur, light) else { continue };
         // One line has one ink, as long as that explains all of it.
         let whole = median(&mut spots.iter().map(|x| misfit(x, colour, blur)).collect::<Vec<_>>()) as f32;
         if whole < e + 8.0 {
@@ -781,7 +824,23 @@ fn cut(pic: &Picture, m: &[Measured], met: [bool; 2], palette: &Palette, solid: 
         // On one and the same ground a line shares no edges with anything.
         let mut apart: Vec<f64> = part.iter().map(|x| gap(x.sides[0].ground, x.sides[1].ground) as f64).collect();
         let most = if median(&mut apart) < 24.0 { 1.2 * WIDE } else { THIN };
-        if usual > most * s || turn > 0.13 || depth < gate as f64 || e > 24.0 {
+        // A rule across the page may be ever so faint: nothing else is as long and even.
+        let even = light && long > 40.0 * s && spotty < 0.1 * depth;
+        // A light line is ruled. What swells and thins out is an area between dark ones.
+        let sorted = |q: usize| *all.clone().select_nth_unstable_by(all.len() * q / 10, f64::total_cmp).1;
+        let steady = sorted(9) < 1.6 * sorted(1);
+        // The way along the middle rounds the corners of a frame. Read as an area it keeps them,
+        // unless it is too thin for that.
+        let arm = (4.0 * s) as usize;
+        let sharp = usual > 1.3 * s
+            && (arm..part.len().saturating_sub(arm)).any(|k| {
+                contour::angle_between(sub(part[k].p, part[k - arm].p), sub(part[k + arm].p, part[k].p)) > 1.05
+            });
+        let ruled = steady && most != THIN && long > 28.0 * s;
+        if light && (most == THIN || !steady) || sharp && ruled {
+            continue;
+        }
+        if usual > most * s || turn > 0.13 || depth < gate as f64 && !(even && depth > 9.0) || e > 24.0 {
             continue;
         }
         // A short one must lie on open ground: not the gap inside a ring, nor a prong of an area.
@@ -793,8 +852,14 @@ fn cut(pic: &Picture, m: &[Measured], met: [bool; 2], palette: &Palette, solid: 
         let mostly = |f: &dyn Fn(&&Measured) -> bool| part.iter().filter(f).count() * 4 >= 3 * part.len();
         let slim = long > 8.0 * usual && !(met[0] && met[1]) && mostly(&|x| open(x, 0) || open(x, 1));
         let alone = from == 0 && to == n - 1 && (slim || !met[0] && !met[1] && mostly(&|x| open(x, 0) && open(x, 1)));
-        let reaching = long.max(if long > 5.0 * s { joined } else { 0.0 }) >= (9.0 * s).max(6.5 * usual);
-        if !(reaching && spotty <= 0.21 * depth || alone && stroke(&all, &part_depths, met, long, median(&mut apart), e, usual, s)) {
+        // Light print on a dark ground is made of short lines: only what no letter is long enough for.
+        let reaching = if light {
+            long >= (28.0 * s).max(14.0 * usual)
+        } else {
+            long.max(if long > 5.0 * s { joined } else { 0.0 }) >= (9.0 * s).max(6.5 * usual)
+        };
+        let short = !light && alone && stroke(&all, &part_depths, met, long, median(&mut apart), e, usual, s);
+        if !(reaching && spotty <= 0.21 * depth || short) {
             continue;
         }
         let end = |edge: bool, met: bool| if edge && !met { End::Point } else { End::Under };
@@ -934,7 +999,7 @@ fn finish(pic: &Picture, m: &[Measured], piece: Piece, colour: Rgba8, s: f64) ->
             path.reverse();
         }
     }
-    Line { label: 0, ink: colour, path: even_out(&path, s), ends }
+    Line { label: 0, ink: colour, light: false, path: even_out(&path, s), ends }
 }
 
 /// Equal steps along the line, with the noise of single pixels averaged away.
@@ -1139,6 +1204,60 @@ impl Line {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On a dark ground: a pale frame of one pixel, and an upright as short as a letter's.
+    #[test]
+    fn a_pale_frame_is_one_line_and_a_letter_is_none() {
+        let (w, h) = (160usize, 120usize);
+        let frame = |x: usize, y: usize| {
+            (20..=120).contains(&x) && (20..=90).contains(&y) && (x == 20 || x == 120 || y == 20 || y == 90)
+        };
+        let (ground, ink) = ([19, 27, 46, 255], [95, 110, 146, 255]);
+        let rgba: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                if frame(x, y) || (140..142).contains(&x) && (40..54).contains(&y) { ink } else { ground }
+            })
+            .collect();
+        let img = RasterImage::new_rgba(w as u32, h as u32, rgba).unwrap();
+        crate::style::set(crate::style::Style::Cartoon);
+        crate::style::set_scale(1);
+        let palette = crate::palette::extract_palette(&img, &ir::EngineConfig::default());
+        let (lines, clean, _) = take_all_lines(&img, &palette);
+        assert!(!lines.is_empty() && lines.iter().all(|l| l.light));
+        let long: f64 = lines.iter().map(|l| l.path.windows(2).map(|p| dist(p[0].0, p[1].0)).sum::<f64>()).sum();
+        assert!((320.0..350.0).contains(&long), "{long}");
+        // The frame has left the picture, the upright has not.
+        let at = |x: usize, y: usize| clean.rgba[(y * w + x) * 4];
+        assert!(at(60, 20) < 40 && at(20, 60) < 40, "{} {}", at(60, 20), at(20, 60));
+        assert_eq!(at(140, 47), 95);
+    }
+
+    /// Drawn along its middle a frame would lose its corners: it stays an area, a rule does not.
+    #[test]
+    fn a_frame_with_sharp_corners_stays_an_area() {
+        let (w, h) = (320i32, 240i32);
+        // At twice the size, as the engine measures: four pixels with soft edges, by the distance from the middle.
+        let taken = |away: &dyn Fn(i32, i32) -> i32| {
+            let (ink, ground) = ([40, 40, 60], [240, 230, 190]);
+            let rgba: Vec<u8> = (0..w * h)
+                .flat_map(|i| {
+                    let share = [6, 6, 3, 1, 0][away(i % w, i / w).min(4) as usize];
+                    let mix = |c: usize| ((ink[c] * share + ground[c] * (6 - share)) / 6) as u8;
+                    [mix(0), mix(1), mix(2), 255]
+                })
+                .collect();
+            let img = RasterImage::new_rgba(w as u32, h as u32, rgba).unwrap();
+            crate::style::set(crate::style::Style::Cartoon);
+            crate::style::set_scale(2);
+            let palette = crate::palette::extract_palette(&img, &ir::EngineConfig::default());
+            let found = take_all_lines(&img, &palette).0.len();
+            crate::style::set_scale(1);
+            found
+        };
+        assert_eq!(taken(&|x, y| if (40..=240).contains(&x) { (y - 100).abs() } else { 4 }), 1);
+        assert_eq!(taken(&|x, y| ((x - 140).abs() - 100).max((y - 110).abs() - 70).abs()), 0);
+    }
 
     #[test]
     fn a_lash_is_a_stroke_and_a_stem_is_not() {

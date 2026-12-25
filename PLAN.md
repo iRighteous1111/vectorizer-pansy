@@ -78,12 +78,15 @@ ince çizgilerin piksel lekesi değil çizgi olarak ölçülmesi (`lines.rs`: me
 uyuyorsa birleştirilmesi (`Evidence`); keskinleştirmenin koyu çizgi yanında bıraktığı parlak kırıntılar (`settle_remains`);
 düz grafik yolunun sonucunun orijinalle karşılaştırılması (`engines/judge.rs`): hatalıysa resim genel yoldan da
 çizilir, hata × düğüm yarıya iniyorsa o seçilir; açık zemindeki kısa ince çizgiler (kirpik, tırtık, kaş ucu);
-küçük alanların da kenarından uzakta gösterdiği kendi rengini alması (`refine_region_colours`).
+küçük alanların da kenarından uzakta gösterdiği kendi rengini alması (`refine_region_colours`); koyu zemindeki uzun, eşit kalınlıktaki açık çizgiler
+(`take_all_lines`: aynı ölçüm resmin negatifinde);
+keskin köşeli çerçevelerin köşesini koruması (alan olarak okunuyor).
 
 Kalan:
 1. Genel yolda (çizgi film, fotoğraf) harflerin iç köşeleri, ör. "k", hâlâ yuvarlanabiliyor.
 2. Çok ince ve sık çizgiler (gitar telleri, sap parçaları) ile iki ucu da başka çizgiye değen kısa ince çizgiler hâlâ
-   alan olarak okunuyor, parçalı çıkabiliyor. Koyu zemindeki açık ince çizgiler de `lines.rs`'ye girmiyor.
+   alan olarak okunuyor, parçalı çıkabiliyor. Çok soluk ayraç çizgilerini
+   (zeminden ~15 ton farklı) hiç bulunmuyor: iz aşamasında çıkmıyorlar, nedeni henüz ölçülmedi.
 3. Düşük çözünürlüklü ve bozuk JPEG'lerde kalan fazla düğüm (ör. `fluent_rocket_lowres_q35`: 480 düğüm).
 4. Eski çizici (`fit.rs`, `optimize.rs`) yalnızca piksel art ve tam paletli görsellerde kullanılıyor; bunlar da
    yeni çiziciye geçince silinecek.
@@ -93,6 +96,7 @@ Kalan:
 7. Doku ve ton dolu büyük görsellerde (fotoğraf gibi) genel yol yavaş: 4 megapiksel için yaklaşık 12 sn.
 8. Düz yolda sticker gölgeleri kırıntılı çıkabiliyor; genel yolda ise kalın siyah çizginin kenarında gri saçak
    kalabiliyor ve gradyanlar bantlanıyor.
+9. Genel yolda koyu zemindeki küçük açık yazılar (ekran görüntüsü, ~10 piksel) bozuluyor: "total", "sharp".
 
 Son ölçüm (`bench`, `vector_graph_ai`, 25.12.2026): kapsama hatası gerçek 0.0023 → 0.0016, sentetik 0.0011 → 0.0006.
 

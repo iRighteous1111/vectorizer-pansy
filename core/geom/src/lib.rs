@@ -585,7 +585,7 @@ impl VectorGraphEngine {
         let mut palette = palette;
         // Thin lines are measured first and leave the picture: pixels cannot tell their ink.
         let drawn = !is_pixel_mode && !palette.exact && style::get() != style::Style::Photo;
-        let (mut thin, without) = match drawn.then(|| lines::take_lines(image, &palette)) {
+        let (mut thin, without) = match drawn.then(|| lines::take_all_lines(image, &palette)) {
             Some((thin, clean, painted)) => (thin, Some((clean, painted))),
             None => (Vec::new(), None),
         };
@@ -769,7 +769,7 @@ mod tests {
         style::set(style::Style::Cartoon);
         style::set_scale(1);
         let palette = extract_palette(&img, &EngineConfig::default());
-        let (mut thin, clean, _) = lines::take_lines(&img, &palette);
+        let (mut thin, clean, _) = lines::take_lines(&img, &palette, false);
         assert_eq!(thin.len(), 4);
         let darkest = clean.rgba.chunks_exact(4).skip(300 * 29).map(|p| p[0]).min().unwrap();
         assert!(darkest > 200, "left behind: {darkest}");
