@@ -466,7 +466,12 @@ fn run_batch(input_dir: &Path, output_dir: &Path, fmt: &'static str, engine: &st
         let convert = || -> Result<()> {
             let raster = decode_raster_bytes(&fs::read(src)?)?;
             let doc = eng.vectorize(&raster, cfg).map_err(|e| anyhow!("vectorization failed: {e}"))?;
-            Ok(fs::write(&dst, encode_doc_format(&doc, fmt)?.1)?)
+            // Moved into place when it is complete. That replaces an older result, but never writes
+            // through a link into some other file.
+            let part = dst.with_extension("part");
+            fs::write(&part, encode_doc_format(&doc, fmt)?.1)?;
+            fs::rename(&part, &dst).inspect_err(|_| drop(fs::remove_file(&part)))?;
+            Ok(())
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(convert)).unwrap_or_else(|_| Err(anyhow!("internal error")));
         match result {
@@ -951,6 +956,10 @@ mod tests {
         let failed = run_batch(&from, &to, "dxf-cut", "vector_graph_ai", &EngineConfig::default()).unwrap();
         let mut made: Vec<String> = fs::read_dir(&to).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         made.sort();
+        fs::write(from.join("linked.png"), &good).unwrap();
+        fs::hard_link(from.join("linked.png"), to.join("linked.cut.dxf")).unwrap();
+        assert_eq!(run_batch(&from, &to, "dxf-cut", "vector_graph_ai", &EngineConfig::default()).unwrap(), 1);
+        assert_eq!(fs::read(from.join("linked.png")).unwrap(), good, "written through a link");
         // Next to the pictures: one that is called like a result stays as it is.
         fs::write(from.join("logo.webp.png"), &good).unwrap();
         run_batch(&from, &from, "png", "vector_graph_ai", &EngineConfig::default()).unwrap();

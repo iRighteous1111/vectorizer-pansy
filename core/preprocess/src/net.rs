@@ -125,7 +125,7 @@ impl VectorCleanNet {
         let clean_chw = if pw <= 160 && ph <= 160 {
             self.forward_chw(&src_chw, ph, pw, ir::threads())
         } else {
-            self.run_tiled_chw(&src_chw, ph, pw)
+            self.run_tiled_chw(&src_chw, ph, pw, ir::threads())
         };
 
         let mut opaque_count = 0usize;
@@ -196,7 +196,7 @@ impl VectorCleanNet {
         }
     }
 
-    fn run_tiled_chw(&self, src: &[f32], h: usize, w: usize) -> Vec<f32> {
+    pub(crate) fn run_tiled_chw(&self, src: &[f32], h: usize, w: usize, threads: usize) -> Vec<f32> {
         let tile = 128usize;
         let overlap = 16usize;
         let stride = tile - overlap;
@@ -228,7 +228,7 @@ impl VectorCleanNet {
                 self.forward_chw(&patch, th_even, tw_even, 1)
             };
             // Tiles side by side, one thread each; they are added up in order.
-            for (&x0, pred) in xs.iter().zip(side_by_side(&xs, predict)) {
+            for (&x0, pred) in xs.iter().zip(side_by_side(&xs, threads, predict)) {
                 let tw = (w - x0).min(tile);
                 let tw_even = (tw + (tw & 1)).max(2);
                 let tplane = tw_even * th_even;
@@ -261,11 +261,12 @@ impl VectorCleanNet {
 }
 
 /// Applies `work` to every item on all threads and returns the results in order.
-fn side_by_side(items: &[usize], work: impl Fn(usize) -> Vec<f32> + Sync) -> Vec<Vec<f32>> {
+fn side_by_side(items: &[usize], threads: usize, work: impl Fn(usize) -> Vec<f32> + Sync) -> Vec<Vec<f32>> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let slots: Vec<OnceLock<Vec<f32>>> = items.iter().map(|_| OnceLock::new()).collect();
     std::thread::scope(|scope| {
-        for _ in 0..ir::threads().min(items.len()) {
+        // Every tile in work takes some 16 MB.
+        for _ in 0..threads.min(items.len()).min(16) {
             scope.spawn(|| {
                 loop {
                     let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

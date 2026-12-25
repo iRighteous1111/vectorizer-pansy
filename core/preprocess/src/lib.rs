@@ -260,7 +260,10 @@ mod tests {
         let fixture: ParityFixture = serde_json::from_str(json).expect("valid parity fixture JSON");
         let net = VectorCleanNet::global();
         let rust_out = net.forward_chw(&fixture.input_chw, fixture.height, fixture.width, 1);
-        assert_eq!(rust_out, net.forward_chw(&fixture.input_chw, fixture.height, fixture.width, 5));
+        // Several tiles, one after the other and side by side.
+        let (w, h) = (300, 140);
+        let picture: Vec<f32> = (0..3 * w * h).map(|i| ((i * 7919) % 256) as f32 / 255.0).collect();
+        assert!(net.run_tiled_chw(&picture, h, w, 1) == net.run_tiled_chw(&picture, h, w, 5));
         assert_eq!(rust_out.len(), fixture.output_chw.len());
 
         let mut max_abs_diff = 0.0f32;
