@@ -843,8 +843,11 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, Lab
     // Isolated plateaus of low-contrast steps are fine; pictures full of them are paintings.
     // Print is mostly thin strokes on perfectly even paper; shaded drawings have outlines too,
     // but their fills drift.
-    let thin_limit = small * if slide < 0.001 { 0.16 } else { 0.06 };
-    let flat = slide < 0.008 && left_share < 0.006 * small && thin_share < thin_limit && col.len() <= 48;
+    // Compression ruffles every edge of a small logo. As long as few inks explain the rest, it
+    // is still one.
+    let ruffled = if compressed && col.len() <= 8 { 3.0 } else { 1.0 };
+    let thin_limit = small * ruffled * if slide < 0.001 { 0.16 } else { 0.06 };
+    let flat = slide < 0.008 && left_share < 0.006 * small * ruffled && thin_share < thin_limit && col.len() <= 48;
     if debug {
         eprintln!(
             "flat={flat} core={:.3} t_core={t_core:.1} inks={} slide={slide:.4} thin={thin_share:.4} left={left_share:.4}",
