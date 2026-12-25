@@ -85,7 +85,7 @@ keskin köşeli çerçevelerin köşesini koruması (alan olarak okunuyor).
 Kalan:
 1. Genel yolda (çizgi film, fotoğraf) harflerin iç köşeleri, ör. "k", hâlâ yuvarlanabiliyor.
 2. Çok ince ve sık çizgiler (gitar telleri, sap parçaları) ile iki ucu da başka çizgiye değen kısa ince çizgiler hâlâ
-   alan olarak okunuyor, parçalı çıkabiliyor. Çok soluk ayraç çizgilerini
+   alan olarak okunuyor, parçalı çıkabiliyor. Çok soluk ayraç çizgileri
    (zeminden ~15 ton farklı) hiç bulunmuyor: iz aşamasında çıkmıyorlar, nedeni henüz ölçülmedi.
 3. Düşük çözünürlüklü ve bozuk JPEG'lerde kalan fazla düğüm (ör. `fluent_rocket_lowres_q35`: 480 düğüm).
 4. Eski çizici (`fit.rs`, `optimize.rs`) yalnızca piksel art ve tam paletli görsellerde kullanılıyor; bunlar da
