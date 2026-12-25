@@ -77,11 +77,12 @@ ince çizgilerin piksel lekesi değil çizgi olarak ölçülmesi (`lines.rs`: me
 çizgi resimden çıkarılır, üstüne sivri uçlu dolu şekil olarak çizilir); küçük alanların ancak resmin piksellerine
 uyuyorsa birleştirilmesi (`Evidence`); keskinleştirmenin koyu çizgi yanında bıraktığı parlak kırıntılar (`settle_remains`);
 düz grafik yolunun sonucunun orijinalle karşılaştırılması (`engines/judge.rs`): hatalıysa resim genel yoldan da
-çizilir, hata × düğüm yarıya iniyorsa o seçilir; tek başına duran kısa ince çizgiler (kirpik, tırtık).
+çizilir, hata × düğüm yarıya iniyorsa o seçilir; açık zemindeki kısa ince çizgiler (kirpik, tırtık, kaş ucu);
+küçük alanların da kenarından uzakta gösterdiği kendi rengini alması (`refine_region_colours`).
 
 Kalan:
 1. Genel yolda (çizgi film, fotoğraf) harflerin iç köşeleri, ör. "k", hâlâ yuvarlanabiliyor.
-2. Çok ince ve sık çizgiler (gitar telleri, sap parçaları) ile başka çizgilere değen kısa ince çizgiler (kaş) hâlâ
+2. Çok ince ve sık çizgiler (gitar telleri, sap parçaları) ile iki ucu da başka çizgiye değen kısa ince çizgiler hâlâ
    alan olarak okunuyor, parçalı çıkabiliyor. Koyu zemindeki açık ince çizgiler de `lines.rs`'ye girmiyor.
 3. Düşük çözünürlüklü ve bozuk JPEG'lerde kalan fazla düğüm (ör. `fluent_rocket_lowres_q35`: 480 düğüm).
 4. Eski çizici (`fit.rs`, `optimize.rs`) yalnızca piksel art ve tam paletli görsellerde kullanılıyor; bunlar da

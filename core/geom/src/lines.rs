@@ -611,7 +611,8 @@ fn inner(m: &[Measured], s: f64) -> Vec<&Measured> {
 
 /// A short stroke of a pen, such as an eyelash: on one ground, swelling once and running out thin.
 /// The stem of a letter is as wide at its ends as in the middle.
-fn stroke(widths: &[f64], depths: &[f64], long: f64, apart: f64, e: f32, usual: f64, s: f64) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn stroke(widths: &[f64], depths: &[f64], met: [bool; 2], long: f64, apart: f64, e: f32, usual: f64, s: f64) -> bool {
     let n = widths.len();
     if n < 8 || long < (5.0 * s).max(4.0 * usual) || apart > 24.0 || e > 14.0 {
         return false;
@@ -623,7 +624,9 @@ fn stroke(widths: &[f64], depths: &[f64], long: f64, apart: f64, e: f32, usual: 
     let climbs = five.windows(2).map(|d| (d[1] - d[0]).abs()).sum::<f64>() - (2.0 * most - five[0] - five[4]);
     let middle = part(widths, n / 3, 2 * n / 3);
     let ends = [part(widths, 0, n / 8), part(widths, n - n / 8, n)];
-    climbs < 0.12 * most && ends[0].min(ends[1]) < 0.6 * middle && ends[0].max(ends[1]) < 1.15 * middle
+    // Where it runs into another line, its width there says nothing.
+    let free: Vec<f64> = (0..2).filter(|&q| !met[q]).map(|q| ends[q]).collect();
+    climbs < 0.12 * most && free.iter().any(|&w| w < 0.6 * middle) && free.iter().all(|&w| w < 1.15 * middle)
 }
 
 /// Splits a traced line where it gets so wide that it is an area, or stops being a line.
@@ -781,14 +784,17 @@ fn cut(pic: &Picture, m: &[Measured], met: [bool; 2], palette: &Palette, solid: 
         if usual > most * s || turn > 0.13 || depth < gate as f64 || e > 24.0 {
             continue;
         }
-        // A short one must lie by itself on open ground: not run into anything, nor be the gap
-        // inside a ring.
-        let open = |x: &&Measured| {
-            [1.0, -1.0].iter().zip(&x.sides).all(|(q, d)| gap(pic.at(add(x.p, mul(x.n, q * (d.shoulder + 2.5 * s)))), d.ground) < 24.0)
+        // A short one must lie on open ground: not the gap inside a ring, nor a prong of an area.
+        // Only a slim one may run out from another line, or have one close by.
+        let open = |x: &&Measured, q: usize| {
+            let far = [1.0, -1.0][q] * (x.sides[q].shoulder + 2.5 * s);
+            gap(pic.at(add(x.p, mul(x.n, far))), x.sides[q].ground) < 24.0
         };
-        let alone = from == 0 && to == n - 1 && !met[0] && !met[1] && part.iter().filter(open).count() * 4 >= 3 * part.len();
+        let mostly = |f: &dyn Fn(&&Measured) -> bool| part.iter().filter(f).count() * 4 >= 3 * part.len();
+        let slim = long > 8.0 * usual && !(met[0] && met[1]) && mostly(&|x| open(x, 0) || open(x, 1));
+        let alone = from == 0 && to == n - 1 && (slim || !met[0] && !met[1] && mostly(&|x| open(x, 0) && open(x, 1)));
         let reaching = long.max(if long > 5.0 * s { joined } else { 0.0 }) >= (9.0 * s).max(6.5 * usual);
-        if !(reaching && spotty <= 0.21 * depth || alone && stroke(&all, &part_depths, long, median(&mut apart), e, usual, s)) {
+        if !(reaching && spotty <= 0.21 * depth || alone && stroke(&all, &part_depths, met, long, median(&mut apart), e, usual, s)) {
             continue;
         }
         let end = |edge: bool, met: bool| if edge && !met { End::Point } else { End::Under };
@@ -1139,7 +1145,7 @@ mod tests {
         let along = |f: &dyn Fn(f64) -> f64| (0..=28).map(|k| f(k as f64 / 28.0)).collect::<Vec<f64>>();
         let swell = |t: f64| (std::f64::consts::PI * t).sin().max(0.0);
         let (lash, deep) = (along(&|t| 1.4 * swell(t)), along(&|t| 150.0 * swell(t)));
-        let test = |widths: &[f64], depths: &[f64], long: f64, apart: f64| stroke(widths, depths, long, apart, 5.0, 1.0, 1.0);
+        let test = |widths: &[f64], depths: &[f64], long: f64, apart: f64| stroke(widths, depths, [false; 2], long, apart, 5.0, 1.0, 1.0);
         assert!(test(&lash, &deep, 7.0, 0.0));
         // As wide at the ends as in the middle; dotted; round; between two grounds.
         assert!(!test(&along(&|_| 1.4), &deep, 7.0, 0.0));

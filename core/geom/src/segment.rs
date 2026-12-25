@@ -2039,10 +2039,17 @@ fn around(i: usize, w: usize, h: usize) -> impl Iterator<Item = usize> {
 
 /// A large area whose pixels clearly differ from its palette colour gets a colour of its own: a
 /// dark grey coat must not turn as brown as the hat above it. Areas of one shade share the entry.
+/// A small area shows its own colour only away from its edges, and must differ more.
 pub fn refine_region_colours(img: &RasterImage, lm: &mut LabelMap, palette: &mut Palette) {
     let (w, h) = (lm.width, lm.height);
     let least = (w * h / 400).max(64);
     let src = |i: usize| Rgba8::rgb(img.rgba[i * 4], img.rgba[i * 4 + 1], img.rgba[i * 4 + 2]);
+    let scale = crate::style::raw_scale();
+    // Pixels out of reach of the blur of their area's edges.
+    let mut pure: Vec<bool> = (0..w * h).map(|i| around(i, w, h).all(|j| lm.labels[j] == lm.labels[i])).collect();
+    for _ in 1..(3 * scale).div_ceil(2) {
+        pure = (0..w * h).map(|i| pure[i] && around(i, w, h).all(|j| pure[j])).collect();
+    }
     let mut seen = vec![false; w * h];
     let mut found: Vec<(Vec<usize>, Rgba8)> = Vec::new();
     for start in 0..w * h {
@@ -2053,10 +2060,14 @@ pub fn refine_region_colours(img: &RasterImage, lm: &mut LabelMap, palette: &mut
         seen[start] = true;
         let mut comp = vec![start];
         let mut inner = Vec::new();
+        let mut heart = Vec::new();
         let mut q = 0;
         while q < comp.len() {
             let i = comp[q];
             q += 1;
+            if pure[i] {
+                heart.push(rgb_f(src(i)));
+            }
             let (x, y) = (i % w, i / w);
             let mut all = true;
             for j in [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)]
@@ -2074,12 +2085,19 @@ pub fn refine_region_colours(img: &RasterImage, lm: &mut LabelMap, palette: &mut
                 inner.push(rgb_f(src(i)));
             }
         }
-        if inner.len() < least {
+        let small = inner.len() < least;
+        if small && heart.len() < 5 * (scale * scale) as usize {
             continue;
         }
-        let m = median_rgb(inner);
+        let m = median_rgb(if small { heart } else { inner });
         let c = Rgba8::rgb(m[0] as u8, m[1] as u8, m[2] as u8);
-        if crate::palette::perceptual_dist(srgb_to_oklab(c), palette.oklab[own as usize]) > 0.035 {
+        // Compression lets the colours beside a black outline run into it.
+        let old = rgb_f(palette.colors[own as usize]);
+        let tint = |c: [f32; 3]| c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
+        if small && luma(m).max(luma(old)) < 60.0 && tint(m) > tint(old) + 8.0 {
+            continue;
+        }
+        if crate::palette::perceptual_dist(srgb_to_oklab(c), palette.oklab[own as usize]) > if small { 0.05 } else { 0.035 } {
             found.push((comp, c));
         }
     }
@@ -2292,5 +2310,42 @@ pub fn verify_slivers(img: &RasterImage, lm: &mut LabelMap, palette: &Palette) {
                 run.width = run.width.max(wide.max(0.8 * scale as f64));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_small_area_gets_the_colour_it_has() {
+        crate::style::set_scale(1);
+        let inks = [Rgba8::rgb(250, 250, 250), Rgba8::rgb(77, 72, 95), Rgba8::rgb(30, 31, 32)];
+        let mut palette = Palette {
+            colors: inks.to_vec(),
+            oklab: inks.iter().map(|&c| srgb_to_oklab(c)).collect(),
+            background_idx: None,
+            clear_idx: None,
+            gradients: Vec::new(),
+            has_transparency: false,
+            interior_ratio: 1.0,
+            exact: false,
+        };
+        // A grey strap read as navy, and a black bar that the green beside it has run into.
+        let (w, h) = (120, 60);
+        let label = |x: usize, y: usize| match (x, y) {
+            (10..=23, 10..=14) => 1,
+            (60..=73, 10..=14) => 2,
+            _ => 0u16,
+        };
+        let shown = [inks[0], Rgba8::rgb(72, 75, 72), Rgba8::rgb(24, 46, 16)];
+        let labels: Vec<u16> = (0..w * h).map(|i| label(i % w, i / w)).collect();
+        let rgba = labels.iter().flat_map(|&l| [shown[l as usize].r, shown[l as usize].g, shown[l as usize].b, 255]).collect();
+        let img = RasterImage::new_rgba(w as u32, h as u32, rgba).unwrap();
+        let mut lm = LabelMap { width: w, height: h, labels, line_mask: Vec::new(), line_runs: Vec::new(), blur: 0.0, fine: None };
+        refine_region_colours(&img, &mut lm, &mut palette);
+        assert_eq!(palette.colors[lm.get(15, 12) as usize], shown[1]);
+        assert_eq!(lm.get(65, 12), 2);
+        assert_eq!(lm.get(0, 0), 0);
     }
 }
