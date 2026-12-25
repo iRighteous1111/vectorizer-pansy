@@ -48,139 +48,124 @@ fn srgb_dist_sq(a: Rgba8, b: Rgba8) -> i32 {
 pub fn segment_image(img: &RasterImage, palette: &Palette, cfg: &EngineConfig) -> LabelMap {
     let w = img.width as usize;
     let h = img.height as usize;
-    let mut flat_rgb = Vec::with_capacity(w * h);
-    let mut labels = vec![0u16; w * h];
-
-    for y in 0..h {
-        for x in 0..w {
-            let idx = y * w + x;
-            let raw = pixel_rgba(img, x, y);
-            if raw.a < 24 {
-                flat_rgb.push(Rgba8::rgb(0, 0, 0));
-                labels[idx] = TRANSPARENT_LABEL;
-                continue;
-            }
-
-            let c = if raw.a == 255 {
-                raw
-            } else {
-                composite_on_white(raw)
-            };
-            flat_rgb.push(c);
-
-            let lab = srgb_to_oklab(c);
-            let mut best_k = 0u16;
-            let mut best_d = f32::MAX;
-            for (ci, &clab) in palette.oklab.iter().enumerate() {
-                let d = oklab_distance(lab, clab);
-                if d < best_d {
-                    best_d = d;
-                    best_k = ci as u16;
-                }
-            }
-            labels[idx] = best_k;
+    let nearest = |x: usize, y: usize| {
+        let raw = pixel_rgba(img, x, y);
+        if raw.a < 24 {
+            return (Rgba8::rgb(0, 0, 0), TRANSPARENT_LABEL);
         }
-    }
+        let c = if raw.a == 255 { raw } else { composite_on_white(raw) };
+        let lab = srgb_to_oklab(c);
+        let mut best_k = 0u16;
+        let mut best_d = f32::MAX;
+        for (ci, &clab) in palette.oklab.iter().enumerate() {
+            let d = oklab_distance(lab, clab);
+            if d < best_d {
+                best_d = d;
+                best_k = ci as u16;
+            }
+        }
+        (c, best_k)
+    };
+    let rows = crate::relations::parallel(h, |y| (0..w).map(|x| nearest(x, y)).collect::<Vec<_>>());
+    let (flat_rgb, mut labels): (Vec<Rgba8>, Vec<u16>) = rows.into_iter().flatten().unzip();
 
     // Anti-halo pass: resolve transition pixels along the sRGB line segment between 5x5 neighbor labels.
     if cfg.profile != "pixel" && palette.colors.len() > 2 {
-        let mut next_labels = labels.clone();
         for _pass in 0..3 {
-            for y in 0..h {
-                for x in 0..w {
-                    let idx = y * w + x;
-                    let cur = labels[idx];
-                    if cur == TRANSPARENT_LABEL {
-                        continue;
-                    }
-                    let px = flat_rgb[idx];
-                    let cur_dist_sq = srgb_dist_sq(px, palette.colors[cur as usize]);
-                    if cur_dist_sq <= 100 {
-                        continue;
-                    }
+            let snapped = |x: usize, y: usize| {
+                let idx = y * w + x;
+                let cur = labels[idx];
+                if cur == TRANSPARENT_LABEL {
+                    return cur;
+                }
+                let px = flat_rgb[idx];
+                let cur_dist_sq = srgb_dist_sq(px, palette.colors[cur as usize]);
+                if cur_dist_sq <= 100 {
+                    return cur;
+                }
 
-                    // Collect unique opaque labels in 5x5 neighborhood
-                    let mut nbrs: [u16; 25] = [0; 25];
-                    let mut ncnt = 0usize;
-                    for dy in -2isize..=2 {
-                        let ny = y as isize + dy;
-                        if ny < 0 || ny >= h as isize {
+                // Collect unique opaque labels in 5x5 neighborhood
+                let mut nbrs: [u16; 25] = [0; 25];
+                let mut ncnt = 0usize;
+                for dy in -2isize..=2 {
+                    let ny = y as isize + dy;
+                    if ny < 0 || ny >= h as isize {
+                        continue;
+                    }
+                    for dx in -2isize..=2 {
+                        let nx = x as isize + dx;
+                        if nx < 0 || nx >= w as isize {
                             continue;
                         }
-                        for dx in -2isize..=2 {
-                            let nx = x as isize + dx;
-                            if nx < 0 || nx >= w as isize {
-                                continue;
-                            }
-                            let nl = labels[ny as usize * w + nx as usize];
-                            if nl != TRANSPARENT_LABEL && !nbrs[..ncnt].contains(&nl) {
-                                nbrs[ncnt] = nl;
-                                ncnt += 1;
-                            }
+                        let nl = labels[ny as usize * w + nx as usize];
+                        if nl != TRANSPARENT_LABEL && !nbrs[..ncnt].contains(&nl) {
+                            nbrs[ncnt] = nl;
+                            ncnt += 1;
                         }
                     }
-                    if ncnt < 2 {
-                        continue;
-                    }
+                }
+                if ncnt < 2 {
+                    return cur;
+                }
 
-                    let mut best_pair_err = cur_dist_sq;
-                    let mut best_snap = cur;
+                let mut best_pair_err = cur_dist_sq;
+                let mut best_snap = cur;
 
-                    for i in 0..ncnt {
-                        for j in (i + 1)..ncnt {
-                            let a = nbrs[i];
-                            let b = nbrs[j];
-                            let ca = palette.colors[a as usize];
-                            let cb = palette.colors[b as usize];
-                            let t = solve_srgb_coverage(px, ca, cb);
-                            let blended = srgb_linear_blend(ca, cb, t);
-                            let err = srgb_dist_sq(px, blended);
-                            if err + 48 < best_pair_err && err <= 22 * 22 * 3 {
-                                best_pair_err = err;
-                                // Thin features (strings, outlines, dots) are the minority ink
-                                // in their neighbourhood; give them the benefit of the doubt on
-                                // partially covered pixels so they stay connected.
-                                let (mut na, mut nb) = (0u32, 0u32);
-                                for dy in -2isize..=2 {
-                                    let ny = y as isize + dy;
-                                    if ny < 0 || ny >= h as isize {
+                for i in 0..ncnt {
+                    for j in (i + 1)..ncnt {
+                        let a = nbrs[i];
+                        let b = nbrs[j];
+                        let ca = palette.colors[a as usize];
+                        let cb = palette.colors[b as usize];
+                        let t = solve_srgb_coverage(px, ca, cb);
+                        let blended = srgb_linear_blend(ca, cb, t);
+                        let err = srgb_dist_sq(px, blended);
+                        if err + 48 < best_pair_err && err <= 22 * 22 * 3 {
+                            best_pair_err = err;
+                            // Thin features (strings, outlines, dots) are the minority ink
+                            // in their neighbourhood; give them the benefit of the doubt on
+                            // partially covered pixels so they stay connected.
+                            let (mut na, mut nb) = (0u32, 0u32);
+                            for dy in -2isize..=2 {
+                                let ny = y as isize + dy;
+                                if ny < 0 || ny >= h as isize {
+                                    continue;
+                                }
+                                for dx in -2isize..=2 {
+                                    let nx = x as isize + dx;
+                                    if nx < 0 || nx >= w as isize {
                                         continue;
                                     }
-                                    for dx in -2isize..=2 {
-                                        let nx = x as isize + dx;
-                                        if nx < 0 || nx >= w as isize {
-                                            continue;
-                                        }
-                                        let nl = labels[ny as usize * w + nx as usize];
-                                        if nl == a {
-                                            na += 1;
-                                        } else if nl == b {
-                                            nb += 1;
-                                        }
+                                    let nl = labels[ny as usize * w + nx as usize];
+                                    if nl == a {
+                                        na += 1;
+                                    } else if nl == b {
+                                        nb += 1;
                                     }
                                 }
-                                let high_contrast = oklab_distance(
-                                    palette.oklab[a as usize],
-                                    palette.oklab[b as usize],
-                                ) > 0.25;
-                                let cut = if !high_contrast {
-                                    0.5
-                                } else if na * 2 < nb {
-                                    0.36
-                                } else if nb * 2 < na {
-                                    0.64
-                                } else {
-                                    0.5
-                                };
-                                best_snap = if t >= cut { a } else { b };
                             }
+                            let high_contrast = oklab_distance(
+                                palette.oklab[a as usize],
+                                palette.oklab[b as usize],
+                            ) > 0.25;
+                            let cut = if !high_contrast {
+                                0.5
+                            } else if na * 2 < nb {
+                                0.36
+                            } else if nb * 2 < na {
+                                0.64
+                            } else {
+                                0.5
+                            };
+                            best_snap = if t >= cut { a } else { b };
                         }
                     }
-
-                    next_labels[idx] = best_snap;
                 }
-            }
-            labels.copy_from_slice(&next_labels);
+
+                best_snap
+            };
+            let rows = crate::relations::parallel(h, |y| (0..w).map(|x| snapped(x, y)).collect::<Vec<u16>>());
+            labels = rows.concat();
         }
     }
 
