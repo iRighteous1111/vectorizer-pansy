@@ -162,8 +162,9 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
         }
     }
     let lost: usize = rest.iter().filter(|&&a| field_of[a] == FREE).map(|&a| areas[a].pixels.len()).sum();
-    // In a restless picture some patches always stay unexplained.
-    if fields.is_empty() || fields.len() > 24 || lost * if limit > 10.0 { 16 } else { 50 } > total {
+    // Some patches may stay unexplained, as long as the gradients explain far more.
+    let found: usize = (0..areas.len()).filter(|&a| field_of[a] != FREE).map(|a| areas[a].pixels.len()).sum();
+    if fields.is_empty() || fields.len() > 24 || lost * 16 > total || lost * 50 > total && lost * 4 > found {
         return None;
     }
 
@@ -249,8 +250,11 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
 
     let solid = |i: usize| id[i] != FREE && owner[i] == FREE && areas[id[i] as usize].pixels.len() >= small;
     let close = |i: usize| if rippled && loud[i] { (3.0 * fit as f32).max(26.0) } else { 3.0 * fit as f32 };
+    // Compression smears colour over blocks of eight pixels. In a small picture the next shape is
+    // often closer than that.
+    let reach = if rippled && w.max(h) > 800 { 9 } else { 5 };
     let rows = crate::relations::parallel(h, |y| {
-        let paint = |x| repaint(x, y, w, h, &px, &owner, &solid, &fields, &stand_ins, close(y * w + x));
+        let paint = |x| repaint(x, y, w, h, &px, &owner, &solid, &fields, &stand_ins, close(y * w + x), reach);
         (0..w).map(paint).map(|c| c.map(|v| v.round().clamp(0.0, 255.0) as u8)).collect::<Vec<[u8; 3]>>()
     });
     let mut image = img.clone();
@@ -262,7 +266,7 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
 
 /// The pixel as it would look if the gradients were plain areas in their stand-in ink.
 #[allow(clippy::too_many_arguments)]
-fn repaint(x: usize, y: usize, w: usize, h: usize, px: &[C3], owner: &[u32], solid: &impl Fn(usize) -> bool, fields: &[Gradient], ink: &[C3], close: f32) -> C3 {
+fn repaint(x: usize, y: usize, w: usize, h: usize, px: &[C3], owner: &[u32], solid: &impl Fn(usize) -> bool, fields: &[Gradient], ink: &[C3], close: f32, reach: usize) -> C3 {
     let i = y * w + x;
     let p = px[i];
     let level = |f: usize, x: usize, y: usize| -> C3 {
@@ -280,7 +284,7 @@ fn repaint(x: usize, y: usize, w: usize, h: usize, px: &[C3], owner: &[u32], sol
         (y.saturating_sub(r)..=(y + r).min(h - 1)).flat_map(move |yy| (x.saturating_sub(r)..=(x + r).min(w - 1)).map(move |xx| (xx, yy)))
     };
     let gap = |q: &(usize, usize)| q.0.abs_diff(x).pow(2) + q.1.abs_diff(y).pow(2);
-    let near = around(5).filter(|q| owner[q.1 * w + q.0] != FREE).min_by_key(gap).map(|q| owner[q.1 * w + q.0] as usize);
+    let near = around(reach).filter(|q| owner[q.1 * w + q.0] != FREE).min_by_key(gap).map(|q| owner[q.1 * w + q.0] as usize);
     let Some(f) = near else { return p };
     let here = level(f, x, y);
     if d2(p, here) < close * close {
