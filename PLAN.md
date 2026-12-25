@@ -42,7 +42,7 @@ Bunları yalnızca A değiştirir; değişiklik ayrı commit olur ve başlığı
 - `POST /api/images` gövde: dosyanın kendisi → `{image_id, width, height}`; aynı dosya aynı kimliği alır, son 4 dosya saklanır
 - `POST /api/jobs/vectorize` `{image_id, config}` → `{job_id}`; kimlik bilinmiyorsa 404, sayfa görseli yeniden yükler
 - `GET /api/jobs/{id}` → `{status: running|done|error, stage, percent, result, error}`
-- `POST /api/export` `{image_id, config, format: svg|pdf|eps|dxf|png}` → dosya
+- `POST /api/export` `{image_id, config, format: svg|pdf|eps|dxf|dxf-cut|png}` → dosya
 - İkisi de `image_id` yerine `image_base64` kabul eder. Hatalar `{error}` ile 400, 404 ya da 413 döner
 - `result`: `width, height, svg, svg_bytes, runtime_ms, stats, contours[]`
 - `contours[]`: `{id, d, fitted, axes: [[x0,y0,x1,y1]], turn, group, corners: [{x, y, sharp, radius}]}`
@@ -69,7 +69,8 @@ gürültülü kenarlarda fazla düğüm, deneme anahtarları ve kullanılmayan y
 (yalnızca tanı çıktısı veren `VZ_DEBUG` kaldı); saydam logoların düz grafik yoluna girmesi; doğrusal ve dairesel
 gradyanlar (`gradient.rs`), küçük yazılarda ortak ölçüm; yarı saydam ve solan yüzeyler (`glass.rs`, beyaz kâğıttaki
 renkleriyle çizilir); küçük ve JPEG logolarda düz grafik yolu; siyaha çok yakın tonların tek mürekkep sayılması;
-JPEG'de birkaç piksellik dış çizgiler ve saf beyaz/siyah; iç içe halkalarda boşluklar.
+JPEG'de birkaç piksellik dış çizgiler ve saf beyaz/siyah; iç içe halkalarda boşluklar; eliptik ve dönük gradyanlar,
+kenarsız birleşen gradyanların ayrılması, çok hafif ve çok dik gradyanlar; kenar çözücü yaklaşık iki kat hızlandı.
 
 Kalan:
 1. Genel yolda (çizgi film, fotoğraf) harflerin iç köşeleri, ör. "k", hâlâ yuvarlanabiliyor.
@@ -79,7 +80,8 @@ Kalan:
    yeni çiziciye geçince silinecek.
 
 5. Kısa kenarı 40 pikselin altındaki, çok renkli ve sıkıştırılmış logolar (ör. 200×42 JPEG) hâlâ kötü.
-6. Gradyanın hem dönük hem farklı eksenli (elips) türleri tanınmıyor, bantlara bölünüyor.
+6. Serbest ışık gölge (üst üste binen birçok yarı saydam gradyan, ağ gradyanı) hâlâ bantlara bölünüyor.
+7. Doku ve ton dolu büyük görsellerde (fotoğraf gibi, 4 megapikselden büyük) genel yol yavaş: 4 megapiksel için yaklaşık 30 sn.
 
 Son ölçüm (`bench`, `vector_graph_ai`, 25.12.2026): kapsama hatası gerçek 0.0023 → 0.0016, sentetik 0.0011 → 0.0006.
 
@@ -90,7 +92,8 @@ Shift ile ve renge göre çoklu bölge seçimi; dolu portta boş porta geçme; D
 her dalda ve PR'da çalışan CI (derlenen `.exe` 14 gün saklanır); EPS ve saydam PNG çıktısı; gradyanların SVG, PDF
 ve EPS'ye yazılması (DXF'te orta renk); README ve ekran görüntüsü; sunucunun yabancı sitelere kapatılması.
 
-1. DXF: bitişik şekillerin ortak kenarı iki kez yazılıyor; kesim için tek çizgi seçeneği.
+Son eklenenler: `dxf-cut` biçimi (kesim için, ortak kenar tek çizgi); `batch` bozuk dosyada durmuyor ve hiçbir görselin
+üstüne yazmıyor; sürüm paketi `--locked` derleniyor ve üçüncü taraf lisanslarını içeriyor. Bekleyen iş yok.
 
 Arayüz kuralları: tek renk, siyaha yakın zemin, köşeleri yuvarlatılmamış dikdörtgenler, İngilizce
 etiketler, gereksiz düğme yok. Fit/100%/200%/400% düğmeleri, motor seçimi ve palet seçimi geri gelmeyecek.
