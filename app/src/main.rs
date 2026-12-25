@@ -468,9 +468,13 @@ fn run_batch(input_dir: &Path, output_dir: &Path, fmt: &'static str, engine: &st
             let doc = eng.vectorize(&raster, cfg).map_err(|e| anyhow!("vectorization failed: {e}"))?;
             // Moved into place when it is complete. That replaces an older result, but never writes
             // through a link into some other file.
-            let part = dst.with_extension("part");
-            fs::write(&part, encode_doc_format(&doc, fmt)?.1)?;
-            fs::rename(&part, &dst).inspect_err(|_| drop(fs::remove_file(&part)))?;
+            let bytes = encode_doc_format(&doc, fmt)?.1;
+            let parts = (0..100).map(|n| output_dir.join(format!("{name}.{}-{n}.part", std::process::id())));
+            let new = |part: PathBuf| fs::OpenOptions::new().write(true).create_new(true).open(&part).ok().map(|f| (f, part));
+            let (mut file, part) = parts.into_iter().find_map(new).with_context(|| format!("cannot write to {}", output_dir.display()))?;
+            let done = std::io::Write::write_all(&mut file, &bytes);
+            drop(file);
+            done.and_then(|()| fs::rename(&part, &dst)).inspect_err(|_| drop(fs::remove_file(&part)))?;
             Ok(())
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(convert)).unwrap_or_else(|_| Err(anyhow!("internal error")));
@@ -960,6 +964,7 @@ mod tests {
         fs::hard_link(from.join("linked.png"), to.join("linked.cut.dxf")).unwrap();
         assert_eq!(run_batch(&from, &to, "dxf-cut", "vector_graph_ai", &EngineConfig::default()).unwrap(), 1);
         assert_eq!(fs::read(from.join("linked.png")).unwrap(), good, "written through a link");
+        assert!(fs::read_dir(&to).unwrap().all(|e| e.unwrap().path().extension().unwrap() == "dxf"), "nothing left behind");
         // Next to the pictures: one that is called like a result stays as it is.
         fs::write(from.join("logo.webp.png"), &good).unwrap();
         run_batch(&from, &from, "png", "vector_graph_ai", &EngineConfig::default()).unwrap();
@@ -1118,7 +1123,7 @@ mod tests {
         let gradients = doc.shapes.iter().filter(|s| matches!(s.fill, Some(ir::FillStyle::Gradient(_)))).count();
         assert_eq!(gradients, 0);
         // A ring and two halves with holes, and a few flaws.
-        assert!(doc.structural_stats().shape_count <= 9, "{}", doc.structural_stats().shape_count);
+        assert!((3..=9).contains(&doc.structural_stats().shape_count), "{}", doc.structural_stats().shape_count);
     }
 
     #[test]
