@@ -449,12 +449,20 @@ fn run_batch(input_dir: &Path, output_dir: &Path, fmt: &'static str, engine: &st
     fs::create_dir_all(output_dir)?;
     let stem = |p: &Path| p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let ending = if fmt == "dxf-cut" { "cut.dxf" } else { fmt };
+    let full_name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    // The results may go to the folder of the pictures, but never over one of them.
+    let same_folder = fs::canonicalize(input_dir)? == fs::canonicalize(output_dir)?;
+    let mut taken: std::collections::HashSet<String> =
+        if same_folder { entries.iter().map(|p| full_name(p).to_lowercase()).collect() } else { Default::default() };
+    let mut stems: std::collections::HashMap<String, usize> = Default::default();
+    entries.iter().for_each(|p| *stems.entry(stem(p).to_lowercase()).or_default() += 1);
     let mut failed = 0;
     for (k, src) in entries.iter().enumerate() {
         // logo.png and logo.jpg must not end up in the same file.
-        let shared = entries.iter().filter(|p| stem(p).eq_ignore_ascii_case(&stem(src))).count() > 1;
-        let name = if shared { src.file_name().unwrap_or_default().to_string_lossy().into_owned() } else { stem(src) };
-        let dst = output_dir.join(format!("{name}.{ending}"));
+        let name = if stems[&stem(src).to_lowercase()] > 1 { full_name(src) } else { stem(src) };
+        let names = std::iter::once(format!("{name}.{ending}")).chain((2..).map(|n| format!("{name} ({n}).{ending}")));
+        let free = names.into_iter().find(|n| taken.insert(n.to_lowercase())).expect("endless names");
+        let dst = output_dir.join(free);
         let convert = || -> Result<()> {
             let raster = decode_raster_bytes(&fs::read(src)?)?;
             let doc = eng.vectorize(&raster, cfg).map_err(|e| anyhow!("vectorization failed: {e}"))?;
@@ -943,6 +951,13 @@ mod tests {
         let failed = run_batch(&from, &to, "dxf-cut", "vector_graph_ai", &EngineConfig::default()).unwrap();
         let mut made: Vec<String> = fs::read_dir(&to).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         made.sort();
+        // Next to the pictures: one that is called like a result stays as it is.
+        fs::write(from.join("logo.webp.png"), &good).unwrap();
+        run_batch(&from, &from, "png", "vector_graph_ai", &EngineConfig::default()).unwrap();
+        for name in ["b.png", "logo.png", "logo.webp", "logo.webp.png"] {
+            assert_eq!(fs::read(from.join(name)).unwrap(), good, "{name} was overwritten");
+        }
+        assert!(from.join("b (2).png").exists() && from.join("logo.webp (2).png").exists());
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!((failed, made), (1, vec!["b.cut.dxf".to_string(), "logo.png.cut.dxf".into(), "logo.webp.cut.dxf".into()]));
     }
