@@ -89,7 +89,7 @@
   #bar { position: absolute; top: 0; bottom: 0; width: 17px; margin-left: -8px; cursor: ew-resize; display: none; }
   #bar::before { content: ""; position: absolute; inset: 0 8px; background: #000; box-shadow: 0 0 0 1px #fff; }
   #bar::after { content: ""; position: absolute; left: 4px; top: calc(50% - 14px); width: 9px; height: 28px; background: #fff; box-shadow: 0 0 0 1px #000; }
-  #lens { position: absolute; width: 340px; height: 340px; border-radius: 50%; border: 1px solid #000; outline: 1px solid #fff; overflow: hidden; display: none; pointer-events: none; background: #0b0b0b; }
+  #lens { position: absolute; border-radius: 50%; border: 1px solid #000; outline: 1px solid #fff; overflow: hidden; display: none; pointer-events: none; background: #0b0b0b; }
   #empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); }
 
   footer { grid-column: 1 / -1; display: flex; gap: 20px; align-items: center; padding: 0 16px; border-top: 1px solid var(--line); color: var(--muted); }
@@ -141,7 +141,7 @@
   <section data-panel="inspect">
     <h2>Inspect</h2>
     <p>The lens shows your picture under the lines and nodes of the result. Scroll to zoom, click to hold the lens in place.</p>
-    <label class="stack"><span>Magnification <output></output></span><input type="range" id="lensZoom" min="1" max="16" step="1" value="1" /></label>
+    <label class="stack"><span>Lens size <output></output></span><input type="range" id="lensSize" min="120" max="900" step="20" value="340" /></label>
   </section>
   <section data-panel="corners">
     <h2>Corners</h2>
@@ -510,7 +510,7 @@ function syncPanel() {
 function label(el) {
   const v = Number(el.value);
   $("output", el.parentNode).textContent =
-    el.id === "lensZoom" ? v + "×" : el.dataset.cfg === "corner_sharpness" ? Math.round(v * 100) + "%" : v.toFixed(1) + "×";
+    el.id === "lensSize" ? v + " px" : el.dataset.cfg === "corner_sharpness" ? Math.round(v * 100) + "%" : v.toFixed(1) + "×";
 }
 
 function counts() {
@@ -758,10 +758,11 @@ function draw() {
   }
   if (MARKS[tab]) MARKS[tab](m);
   if (lensOn) {
-    const s = 338, z = cam.z * Number($("#lensZoom").value);
-    const px = (cursor.x - cam.x) / cam.z, py = (cursor.y - cam.y) / cam.z;
-    const c = { z, x: s / 2 - px * z, y: s / 2 - py * z };
-    lens.style.transform = `translate(${cursor.x - s / 2}px, ${cursor.y - s / 2}px)`;
+    // Same scale as the result around it, so that both lie exactly on each other.
+    const size = Number($("#lensSize").value), s = size - 2;
+    const c = { z: cam.z, x: cam.x - cursor.x + s / 2, y: cam.y - cursor.y + s / 2 };
+    lens.style.width = lens.style.height = size + "px";
+    lens.style.transform = `translate(${cursor.x - size / 2}px, ${cursor.y - size / 2}px)`;
     placePhoto(lensSheet, c);
     wires(prepare(lensInk, s, s), c, s, s, true);
   }

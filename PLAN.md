@@ -23,7 +23,7 @@ görsel ─► prepare (yavaş: 10-60 sn) ─► Prepared ─► draw (hızlı: 
 | | **A: Motor** | **B: Uygulama** |
 | --- | --- | --- |
 | Klasörler | `core/geom`, `core/engines`, `core/preprocess`, `core/ir`, `bench`, `ml`, `models` | `app`, `ui`, `core/svg-export`, `README.md`, `start.bat`, `.github` |
-| Dal | `feat/contour-engine` | `feat/app` (`feat/contour-engine` üzerinden açılır) |
+| Dal | `main` (25.12.2026'dan beri) | `feat/app` (`main` üzerinden açılır) |
 
 - Diğer tarafın klasöründe değişiklik yapma. Gerekiyorsa bu dosyanın altındaki **İstekler** bölümüne yaz.
 - `Cargo.toml` / `Cargo.lock`: yeni bağımlılık ayrı ve küçük bir commit olsun. Lisansı `LICENSES.md`'ye
@@ -105,16 +105,16 @@ etiketler, gereksiz düğme yok. Fit/100%/200%/400% düğmeleri, motor seçimi v
 
 ```powershell
 git fetch
-git switch feat/contour-engine
+git switch main
 git switch -c feat/app          # yalnızca B, ilk kez
 cargo test --workspace
 cargo run --release -p vectorizer-app
 ```
 
 - Her orta boy değişiklikten sonra test et, commit'le, gönder. Commit biçimi: `feat(UI): ...`, `fix(App): ...`.
-- B her gün başında ve büyük bir işten önce `git fetch` + `git merge origin/feat/contour-engine` yapar.
+- B her gün başında ve büyük bir işten önce `git fetch` + `git merge origin/main` yapar.
   A, B'nin biten işlerini `feat/app` dalından alır.
-- Geçmişi yeniden yazma (`push --force` yok). `main` dalına yalnızca ikisi birlikte sınandıktan sonra birleştirilir.
+- Geçmişi yeniden yazma (`push --force` yok). `main` dalına yalnızca testleri geçen iş gönderilir.
 - Windows'ta uygulama açıkken `target\release\vectorizer-app.exe` kilitlidir. Derlemeden önce kapat ya da
   `CARGO_TARGET_DIR` ile `target-dev` klasörünü kullan.
 - Arayüz `app` içine gömülüdür: `ui/index.html` değişince yeniden derlemek gerekir.
