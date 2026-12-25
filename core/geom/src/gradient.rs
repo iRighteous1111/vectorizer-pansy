@@ -36,7 +36,7 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
     let px: Vec<C3> = img.rgba.chunks_exact(4).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
     let (calm, limit) = calm_pixels(&px, w, h)?;
     let fit = FIT * (limit as f64 / 8.0).min(2.2);
-    let (mut areas, id) = connected(&px, &calm, limit, w, h);
+    let (areas, id) = connected(&px, &calm, limit, w, h);
     let small = (total / 4000).max(24);
     let mut order: Vec<usize> = (0..areas.len()).filter(|&a| areas[a].pixels.len() >= small).collect();
     order.sort_by_key(|&a| std::cmp::Reverse(areas[a].pixels.len()));
@@ -74,28 +74,43 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
         return None;
     }
 
-    // Colours the stand-ins must not be mistaken for: every plain area, and each other.
-    let mut taken: Vec<C3> = order.iter().filter(|&&a| field_of[a] == FREE).map(|&a| areas[a].mean).collect();
-    let mut stand_ins: Vec<C3> = Vec::new();
-    for g in &fields {
-        let c = stand_in(g.color_at(0.5), &taken);
-        taken.push(c);
-        stand_ins.push(c);
-    }
-
     let mut owner = vec![FREE; total];
-    for (a, area) in areas.iter_mut().enumerate() {
+    for (a, area) in areas.iter().enumerate() {
         if field_of[a] != FREE {
             area.pixels.iter().for_each(|&i| owner[i as usize] = field_of[a]);
         }
     }
+    // Colours the stand-ins must not be mistaken for: everything drawn besides the gradients,
+    // thin strokes included, and each other.
+    let mut bins: crate::HashMap<[u8; 3], usize> = Default::default();
+    for i in (0..total).filter(|&i| owner[i] == FREE) {
+        *bins.entry(px[i].map(|v| v as u8 >> 4)).or_default() += 1;
+    }
+    let often = (total / 8000).max(4);
+    let drawn: Vec<C3> = {
+        let mut d: Vec<_> = bins.iter().filter(|b| *b.1 >= often).map(|b| *b.0).collect();
+        d.sort_unstable();
+        d.into_iter().map(|b| b.map(|v| v as f32 * 16.0 + 8.0)).collect()
+    };
+    // Pixels in between count here only if they fill an area: every gradient has some in nearly
+    // its own colour around it. In a clean picture an even spot of any size is drawn on purpose.
+    let on_purpose = |a: usize| areas[a].pixels.len() >= small || limit <= 8.0 && areas[a].spread == 0.0 && areas[a].pixels.len() >= 4;
+    let mut plain: Vec<C3> = (0..areas.len()).filter(|&a| field_of[a] == FREE && on_purpose(a)).map(|a| areas[a].mean).collect();
+    let mut stand_ins: Vec<C3> = Vec::new();
+    for g in &fields {
+        let c = stand_in(g.color_at(0.5), &plain, &drawn);
+        plain.push(c);
+        stand_ins.push(c);
+    }
+
     let solid = |i: usize| id[i] != FREE && owner[i] == FREE && areas[id[i] as usize].pixels.len() >= small;
     let rows = crate::relations::parallel(h, |y| {
-        (0..w).map(|x| repaint(x, y, w, h, &px, &owner, &solid, &fields, &stand_ins, 3.0 * fit as f32)).collect::<Vec<C3>>()
+        let paint = |x| repaint(x, y, w, h, &px, &owner, &solid, &fields, &stand_ins, 3.0 * fit as f32);
+        (0..w).map(paint).map(|c| c.map(|v| v.round().clamp(0.0, 255.0) as u8)).collect::<Vec<[u8; 3]>>()
     });
     let mut image = img.clone();
     for (p, c) in image.rgba.chunks_exact_mut(4).zip(rows.iter().flatten()) {
-        (0..3).for_each(|k| p[k] = c[k].round().clamp(0.0, 255.0) as u8);
+        p[..3].copy_from_slice(c);
     }
     Some(Flattened { image, fields: stand_ins.into_iter().zip(fields).collect() })
 }
@@ -383,13 +398,17 @@ fn with_stops(kind: GradientKind, pts: &[(Point, C3)]) -> Option<Gradient> {
     Some(Gradient { kind, stops: keep.into_iter().map(|k| (line[k].0, color(line[k].1))).collect() })
 }
 
-/// The gradient's own middle colour when nothing else looks like it, else one far from the rest.
-fn stand_in(own: Rgba8, taken: &[C3]) -> C3 {
+/// The gradient's own middle colour when no plain area looks like it. Otherwise the colour
+/// nearest to it that stands clear of everything drawn.
+fn stand_in(own: Rgba8, plain: &[C3], drawn: &[C3]) -> C3 {
     let own = [own.r as f32, own.g as f32, own.b as f32];
-    let room = |c: C3| taken.iter().map(|&t| d2(work(t, 1.0), work(c, 1.0)).sqrt()).fold(400.0, f32::min);
-    if room(own) > 90.0 {
+    let off = |a: C3, b: C3| d2(work(a, 1.0), work(b, 1.0)).sqrt();
+    let room = |c: C3, taken: &[C3]| taken.iter().map(|&t| off(t, c)).fold(400.0, f32::min);
+    if room(own, plain) > 60.0 {
         return own;
     }
-    let steps = [10.0f32, 128.0, 245.0];
-    (0..27).map(|k| [steps[k / 9], steps[k / 3 % 3], steps[k % 3]]).max_by(|a, b| room(*a).total_cmp(&room(*b))).unwrap()
+    let steps = [10.0f32, 69.0, 128.0, 186.0, 245.0];
+    let grid = (0..125).map(|k| [steps[k / 25], steps[k / 5 % 5], steps[k % 5]]);
+    let scored = grid.map(|c| (room(c, plain).min(room(c, drawn)).min(150.0), -off(c, own), c));
+    scored.max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))).unwrap().2
 }

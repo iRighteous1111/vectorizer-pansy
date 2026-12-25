@@ -453,6 +453,9 @@ impl VectorGraphEngine {
         config: &EngineConfig,
         progress: Option<ProgressFn<'_>>,
     ) -> Result<VectorDocument, EngineError> {
+        if let Some(flat) = self.prepare_flat(image, config, progress) {
+            return Ok(flat.draw(config));
+        }
         Ok(self.prepare(image, config, progress)?.draw(config))
     }
 
@@ -1440,6 +1443,37 @@ mod tests {
         assert_eq!(g.len(), 1);
         let ir::GradientKind::Radial { center, .. } = g[0].kind else { panic!("{:?}", g[0].kind) };
         assert!((center.x - 55.0).hypot(center.y - 50.0) < 2.0, "{center:?}");
+    }
+
+    /// What is painted over a gradient must keep clear of everything else in the picture: thin
+    /// strokes without a calm inside, and small spots in one of the gradient's own colours.
+    #[test]
+    fn small_things_next_to_a_gradient_stay_what_they_are() {
+        let white = Rgba8::rgb(255, 255, 255);
+        let ramp = |t: f64| {
+            let t = t.clamp(0.0, 1.0);
+            Rgba8::rgb((20.0 + 200.0 * t) as u8, (150.0 - 60.0 * t) as u8, (60.0 + 120.0 * t) as u8)
+        };
+        let config = EngineConfig::default();
+        let img = render_cutout(200, 200, |x, y| {
+            let line = (x - 80.0).abs() < 0.9 && (y - 80.0).abs() < 40.0 || (y - 80.0).abs() < 0.9 && (x - 80.0).abs() < 40.0;
+            let badge = (20.0..140.0).contains(&x) && (20.0..140.0).contains(&y);
+            // Two spots outside in the colours the gradient has in its middle and at a quarter.
+            let spot = |cx: f64| (x - cx).hypot(y - 170.0) < 4.0;
+            Some(if spot(60.0) { ramp(0.5) } else if spot(110.0) { ramp(0.25) } else if badge && !line { ramp((x - 20.0) / 120.0) } else { white })
+        });
+        let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("flat but for the gradient").draw(&config);
+        assert_eq!(gradients(&doc).len(), 1, "{:?}", fills(&doc));
+        let near = |c: &str, want: Rgba8| {
+            let c = Rgba8::from_hex(c).unwrap();
+            c.r.abs_diff(want.r).max(c.g.abs_diff(want.g)).max(c.b.abs_diff(want.b)) <= 12
+        };
+        let plain: Vec<String> =
+            doc.shapes.iter().filter_map(|s| if let Some(FillStyle::Solid(c)) = &s.fill { Some(c.to_hex_rgb()) } else { None }).collect();
+        for want in [ramp(0.5), ramp(0.25)] {
+            assert_eq!(plain.iter().filter(|c| near(c, want)).count(), 1, "one plain spot {want:?}: {plain:?}");
+        }
+        assert!(plain.iter().all(|c| [white, ramp(0.5), ramp(0.25)].iter().any(|w| near(c, *w))), "no other ink: {plain:?}");
     }
 
     /// Neither soft steps between plain colours nor picture-like shading may turn into a gradient.
