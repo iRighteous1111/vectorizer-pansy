@@ -35,6 +35,10 @@ impl LabelMap {
     }
 }
 
+/// Squared error that a pixel of outline is worth, for an area and for a crumb.
+const SPARE: f32 = 900.0;
+const CRUMB: f32 = 2500.0;
+
 #[inline]
 fn srgb_dist_sq(a: Rgba8, b: Rgba8) -> i32 {
     let dr = a.r as i32 - b.r as i32;
@@ -471,6 +475,82 @@ pub fn refine_stroke_colours(img: &RasterImage, lm: &LabelMap, palette: &mut Pal
     }
 }
 
+/// Compares a choice of labels with the picture: inks painted as flat areas and blurred like the
+/// picture is must give its pixels. Every guess of the cleanup has to pass here, so that it can
+/// simplify a drawing but never paint something the picture does not show.
+struct Evidence<'a> {
+    w: usize,
+    h: usize,
+    rgb: &'a [Rgba8],
+    palette: &'a Palette,
+    reach: isize,
+    kernel: Vec<f32>,
+    stamp: Vec<u32>,
+    turn: u32,
+}
+
+impl<'a> Evidence<'a> {
+    fn new(w: usize, h: usize, rgb: &'a [Rgba8], palette: &'a Palette) -> Self {
+        // The blur of an ordinary picture: about 0.6 pixels.
+        let sigma = 0.6 * crate::style::raw_scale() as f32;
+        let reach = (2.0 * sigma).ceil() as isize;
+        let mut kernel = Vec::new();
+        for dy in -reach..=reach {
+            for dx in -reach..=reach {
+                kernel.push((-((dx * dx + dy * dy) as f32) / (2.0 * sigma * sigma)).exp());
+            }
+        }
+        Evidence { w, h, rgb, palette, reach, kernel, stamp: vec![0; w * h], turn: 0 }
+    }
+
+    /// Squared error around the pixels of a component with its present labels and with new ones.
+    fn compare(&mut self, labels: &[u16], pixels: &[u32], inside: impl Fn(usize) -> bool, new: impl Fn(usize) -> u16) -> (f32, f32) {
+        self.turn += 1;
+        let (w, h, r) = (self.w as isize, self.h as isize, self.reach);
+        let mut sum = (0.0f32, 0.0f32);
+        for &p in pixels {
+            let (px, py) = (p as isize % w, p as isize / w);
+            for (ox, oy) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let (x, y) = (px + ox, py + oy);
+                if x < 0 || y < 0 || x >= w || y >= h {
+                    continue;
+                }
+                let i = (y * w + x) as usize;
+                if self.stamp[i] == self.turn || labels[i] == TRANSPARENT_LABEL {
+                    continue;
+                }
+                self.stamp[i] = self.turn;
+                let (mut a, mut b, mut total) = ([0f32; 3], [0f32; 3], 0f32);
+                let mut k = 0;
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        let g = self.kernel[k];
+                        k += 1;
+                        let j = ((y + dy).clamp(0, h - 1) * w + (x + dx).clamp(0, w - 1)) as usize;
+                        let l = labels[j];
+                        if l == TRANSPARENT_LABEL {
+                            continue;
+                        }
+                        let old = rgb_f(self.palette.colors[l as usize]);
+                        let now = if inside(j) { rgb_f(self.palette.colors[new(j) as usize]) } else { old };
+                        total += g;
+                        for c in 0..3 {
+                            a[c] += g * old[c];
+                            b[c] += g * now[c];
+                        }
+                    }
+                }
+                let t = rgb_f(self.rgb[i]);
+                for c in 0..3 {
+                    sum.0 += (a[c] / total - t[c]).powi(2);
+                    sum.1 += (b[c] / total - t[c]).powi(2);
+                }
+            }
+        }
+        sum
+    }
+}
+
 /// Content-aware cleanup of the label map. Flat areas end up split into small islands of
 /// near-identical shades (compression blotches, film grain, gradient dithering) which read as
 /// stains and "watercolour" mottling. Small, low-contrast islands are absorbed into their most
@@ -487,6 +567,7 @@ fn merge_minor_regions(
     let n = w * h;
     let mut comp = vec![u32::MAX; n];
     let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut ev = Evidence::new(w, h, flat_rgb, palette);
     for _pass in 0..3 {
         comp.fill(u32::MAX);
         let mut areas: Vec<u32> = Vec::new();
@@ -622,6 +703,13 @@ fn merge_minor_regions(
             [0, 1, 2].map(|k| px.iter().map(|p| p[k]).sum::<f32>() / px.len() as f32)
         };
         let mut target: Vec<Option<u16>> = vec![None; areas.len()];
+        // Another ink must explain the pixels at least as well as the present one. Giving in to a
+        // neighbour may cost a little for every pixel of outline that it saves.
+        let better = |ev: &mut Evidence, c: usize, to: u16, spare: f32| {
+            let (now, then) = ev.compare(labels, &pixels[first[c]..first[c + 1]], |j| comp[j] == c as u32, |_| to);
+            let edge: u32 = nbrs[c].iter().map(|e| e.1).sum();
+            then <= now + spare * edge as f32
+        };
         let mut dissolve: Vec<(u32, u16, u16)> = Vec::new();
         let mut changed = false;
         for c in 0..areas.len() {
@@ -643,11 +731,11 @@ fn merge_minor_regions(
                 let nl = comp_label[nb as usize];
                 let d = merge_dist(palette, lab, nl);
                 min_d = min_d.min(d);
-                let better = match best {
+                let closer = match best {
                     None => true,
                     Some((_, bd, bl)) => d < bd - 0.01 || (d <= bd + 0.01 && len > bl),
                 };
-                if better {
+                if closer {
                     best = Some((nl, d, len));
                 }
             }
@@ -686,7 +774,14 @@ fn merge_minor_regions(
                     // a shading patch leaning on one outline is artwork.
                     let hugs_both = bl[1].1 * 3 >= total;
                     let ok = t.is_some() && (thin || (near_side < 0.12 && hugs_both));
-                    if ok {
+                    if ok && {
+                        let (a, b) = (bl[0].0, bl[1].0);
+                        let side = |j: usize| {
+                            if gamma_project(flat_rgb[j], palette.colors[a as usize], palette.colors[b as usize]) >= 0.5 { a } else { b }
+                        };
+                        let (now, then) = ev.compare(labels, &pixels[first[c]..first[c + 1]], |j| comp[j] == c as u32, side);
+                        then <= now + SPARE * total as f32
+                    } {
                         dissolve.push((c as u32, bl[0].0, bl[1].0));
                         changed = true;
                         continue;
@@ -733,7 +828,7 @@ fn merge_minor_regions(
                         }
                     }
                 }
-                if let Some((pi, _)) = best {
+                if let Some((pi, _)) = best.filter(|b| better(&mut ev, c, b.0, 0.0)) {
                     target[c] = Some(pi);
                     changed = true;
                     continue;
@@ -793,7 +888,7 @@ fn merge_minor_regions(
                             ink = Some((pi, e));
                         }
                     }
-                    if let Some((pi, _)) = ink {
+                    if let Some((pi, _)) = ink.filter(|b| better(&mut ev, c, b.0, 0.0)) {
                         target[c] = Some(pi);
                         changed = true;
                         continue;
@@ -836,7 +931,7 @@ fn merge_minor_regions(
                         }
                     }
                 }
-                if let Some((pi, _)) = ink {
+                if let Some((pi, _)) = ink.filter(|b| better(&mut ev, c, b.0, 0.0)) {
                     target[c] = Some(pi);
                     changed = true;
                     continue;
@@ -860,7 +955,7 @@ fn merge_minor_regions(
             // Small, coreless crumbs (ringing / grain beside strong edges): only a genuinely
             // bright-on-dark or dark-on-bright dot survives.
             if area_eq < 20 && interior[c] * 6 < area {
-                if min_d > 0.6 {
+                if min_d > 0.6 || !better(&mut ev, c, nl, CRUMB) {
                     continue;
                 }
                 target[c] = Some(nl);
@@ -872,7 +967,7 @@ fn merge_minor_regions(
             if area_eq >= 3 && min_d > if area_eq < 12 { 0.45 } else { 0.3 } {
                 continue;
             }
-            if d <= tol {
+            if d <= tol && better(&mut ev, c, nl, SPARE) {
                 target[c] = Some(nl);
                 changed = true;
             }
@@ -1855,6 +1950,91 @@ fn trace_line_skeletons(
         });
     }
     (out_mask, runs)
+}
+
+/// Two kinds of small areas that nobody painted: what is left where a line was taken out, and the
+/// bright rim that sharpening leaves along dark edges, a trace lighter than the colour around it.
+pub fn settle_remains(lm: &mut LabelMap, palette: &Palette, img: &RasterImage, painted: &[bool]) {
+    let (w, h) = (lm.width, lm.height);
+    let s = crate::style::raw_scale();
+    let (crumb, rim) = (36 * s * s, 576 * s * s);
+    let tone = |l: u16| {
+        let c = rgb_f(palette.colors[l as usize]);
+        0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+    };
+    let apart = |a: [f32; 3], b: [f32; 3]| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt();
+    let mut seen = vec![false; w * h];
+    let mut parts: Vec<Vec<u32>> = Vec::new();
+    for start in 0..w * h {
+        if seen[start] || lm.labels[start] == TRANSPARENT_LABEL {
+            continue;
+        }
+        seen[start] = true;
+        let mut comp = vec![start as u32];
+        let mut q = 0;
+        while q < comp.len() {
+            let i = comp[q] as usize;
+            q += 1;
+            for j in around(i, w, h) {
+                if !seen[j] && lm.labels[j] == lm.labels[start] {
+                    seen[j] = true;
+                    comp.push(j as u32);
+                }
+            }
+        }
+        if comp.len() < rim {
+            parts.push(comp);
+        }
+    }
+    parts.sort_by_key(|p| p.len());
+    for comp in parts {
+        let own = lm.labels[comp[0] as usize];
+        let mut contact: Vec<(u16, usize)> = Vec::new();
+        for &i in &comp {
+            for j in around(i as usize, w, h) {
+                let l = lm.labels[j];
+                if l != own && l != TRANSPARENT_LABEL {
+                    match contact.iter_mut().find(|c| c.0 == l) {
+                        Some(c) => c.1 += 1,
+                        None => contact.push((l, 1)),
+                    }
+                }
+            }
+        }
+        let total: usize = contact.iter().map(|c| c.1).sum();
+        if total == 0 {
+            continue;
+        }
+        let near = |colour: [f32; 3], share: usize| {
+            contact
+                .iter()
+                .filter(|c| c.1 * share >= total)
+                .map(|c| (c.0, apart(rgb_f(palette.colors[c.0 as usize]), colour)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+        };
+        let gone = comp.iter().filter(|&&i| painted[i as usize]).count();
+        let to = if comp.len() < crumb && gone * 5 > comp.len() * 3 {
+            let mut mean = [0f32; 3];
+            for &i in &comp {
+                (0..3).for_each(|k| mean[k] += img.rgba[i as usize * 4 + k] as f32 / comp.len() as f32);
+            }
+            near(mean, 6)
+        } else {
+            let dark: usize = contact.iter().filter(|c| tone(c.0) < tone(own) - 80.0).map(|c| c.1).sum();
+            near(rgb_f(palette.colors[own as usize]), 12).filter(|n| n.1 < 24.0 && tone(n.0) < tone(own) && dark * 4 > total)
+        };
+        if let Some((l, _)) = to {
+            comp.iter().for_each(|&i| lm.labels[i as usize] = l);
+        }
+    }
+}
+
+/// The up to four direct neighbours of a pixel.
+fn around(i: usize, w: usize, h: usize) -> impl Iterator<Item = usize> {
+    let (x, y) = (i % w, i / w);
+    [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i.wrapping_sub(w)), (y + 1 < h).then(|| i + w)]
+        .into_iter()
+        .flatten()
 }
 
 /// A large area whose pixels clearly differ from its palette colour gets a colour of its own: a

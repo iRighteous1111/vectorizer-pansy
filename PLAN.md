@@ -72,11 +72,15 @@ renkleriyle çizilir); küçük ve JPEG logolarda düz grafik yolu; siyaha çok 
 JPEG'de birkaç piksellik dış çizgiler ve saf beyaz/siyah; iç içe halkalarda boşluklar; eliptik ve dönük gradyanlar,
 kenarsız birleşen gradyanların ayrılması, çok hafif ve çok dik gradyanlar; kenar çözücü yaklaşık iki kat hızlandı; JPEG gürültüsünün gradyan sanılmaması
 (`fading`), kenar dalgalarının ve lekelerin temizlenmesi, kaybolan ince renkli parçaların geri gelmesi (`rescue_tints`),
-şekiller arasında ışık sızmaması (dikiş her boyda 0,9 piksel), AI temizliğinin karoları yan yana işlemesi.
+şekiller arasında ışık sızmaması (dikiş her boyda 0,9 piksel), AI temizliğinin karoları yan yana işlemesi;
+ince çizgilerin piksel lekesi değil çizgi olarak ölçülmesi (`lines.rs`: merkez hattı, her noktada genişlik, tek mürekkep;
+çizgi resimden çıkarılır, üstüne sivri uçlu dolu şekil olarak çizilir); küçük alanların ancak resmin piksellerine
+uyuyorsa birleştirilmesi (`Evidence`); keskinleştirmenin koyu çizgi yanında bıraktığı parlak kırıntılar (`settle_remains`).
 
 Kalan:
 1. Genel yolda (çizgi film, fotoğraf) harflerin iç köşeleri, ör. "k", hâlâ yuvarlanabiliyor.
-2. Çok ince ve sık çizgiler (gitar telleri, sap parçaları) parçalı çıkabiliyor.
+2. Çok ince ve sık çizgiler (gitar telleri, sap parçaları) ve 10 pikselden kısa ince çizgiler (kaş, kirpik) hâlâ alan
+   olarak okunuyor, parçalı çıkabiliyor. Koyu zemindeki açık ince çizgiler de `lines.rs`'ye girmiyor.
 3. Düşük çözünürlüklü ve bozuk JPEG'lerde kalan fazla düğüm (ör. `fluent_rocket_lowres_q35`: 480 düğüm).
 4. Eski çizici (`fit.rs`, `optimize.rs`) yalnızca piksel art ve tam paletli görsellerde kullanılıyor; bunlar da
    yeni çiziciye geçince silinecek.

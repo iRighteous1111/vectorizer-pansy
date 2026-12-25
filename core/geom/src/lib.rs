@@ -4,6 +4,7 @@ pub mod flat;
 mod glass;
 pub mod gradient;
 pub mod graph;
+mod lines;
 pub mod near;
 pub mod optimize;
 pub mod palette;
@@ -218,6 +219,7 @@ fn prepare_flat(image: &RasterImage, config: &EngineConfig, report: &dyn Fn(&str
         blur: labels.blur,
         reduce: labels.fine.as_ref().map_or(1, |f| f.scale) as f64,
         lines: Vec::new(),
+        thin: Vec::new(),
         style: style::settings(),
         vg,
         palette,
@@ -243,6 +245,8 @@ pub struct Outlines {
     reduce: f64,
     /// Hairlines drawn as strokes on top.
     lines: Vec<segment::LineRun>,
+    /// Thin lines of varying width, drawn on top.
+    thin: Vec<lines::Line>,
     /// What the analysis ran with. Later drawings may happen on another thread.
     style: style::Settings,
 }
@@ -419,6 +423,27 @@ fn solve_contours(
         })
         .collect();
     draw_strokes(&mut doc, &o.lines, palette, &opts, vg.edges.len(), &corners);
+    let outlines = relations::parallel(o.thin.len(), |k| o.thin[k].outline(&opts));
+    for (k, (line, edge)) in o.thin.iter().zip(outlines).enumerate() {
+        let Some(edge) = edge else { continue };
+        let segments = edge_path(&edge, true);
+        doc.contours.push(ContourInfo {
+            id: vg.edges.len() + k,
+            segments: segments.clone(),
+            fitted: false,
+            axes: Vec::new(),
+            turn_symmetric: false,
+            group: None,
+            corners: Vec::new(),
+        });
+        doc.shapes.push(Shape {
+            id: Some(format!("line_{k}")),
+            primitive: Primitive::Path { segments },
+            fill: Some(FillStyle::Solid(palette.colors[line.label as usize])),
+            fill_rule: FillRule::NonZero,
+            stroke: None,
+        });
+    }
     doc
 }
 
@@ -558,7 +583,18 @@ impl VectorGraphEngine {
         let palette = extract_palette(image, config);
         report("Segmenting regions & anti-halo pass", 70);
         let mut palette = palette;
+        // Thin lines are measured first and leave the picture: pixels cannot tell their ink.
+        let drawn = !is_pixel_mode && !palette.exact && style::get() != style::Style::Photo;
+        let (mut thin, without) = match drawn.then(|| lines::take_lines(image, &palette)) {
+            Some((thin, clean, painted)) => (thin, Some((clean, painted))),
+            None => (Vec::new(), None),
+        };
+        let image = without.as_ref().map_or(image, |t| &t.0);
         let mut label_map = segment_image(image, &palette, config);
+        if let Some((_, painted)) = &without {
+            label_map.line_runs.clear();
+            segment::settle_remains(&mut label_map, &palette, image, painted);
+        }
         if !is_pixel_mode && !palette.exact {
             // Ragged borders between neighbouring tones of one surface (shading bands on a
             // tooth, cloth, skin) read as noise; grainy inputs get a stronger pass.
@@ -578,6 +614,7 @@ impl VectorGraphEngine {
             }
             segment::refine_stroke_colours(image, &label_map, &mut palette);
         }
+        lines::match_inks(&mut thin, &label_map.labels, label_map.width as usize, &mut palette);
         report("Building shared-edge Vector Graph", 78);
         let vg = build_vector_graph(image, &label_map, &palette, config);
 
@@ -588,6 +625,7 @@ impl VectorGraphEngine {
                 blur: 0.7,
                 reduce: 1.0,
                 lines: label_map.line_runs,
+                thin,
                 style: style::settings(),
                 vg,
                 palette,
@@ -677,6 +715,100 @@ impl VectorizerEngine for VectorGraphEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Black curved hairs on a pale ground, each thinning out from 2 pixels to nothing, blurred, and
+    /// a black square of the same ink.
+    fn hairs(n: usize) -> RasterImage {
+        let (w, h) = (300usize, 200usize);
+        let k = 4;
+        let mut fine = vec![0f32; w * k * h * k];
+        for i in 0..n {
+            for t in 0..4000 {
+                let t = t as f64 / 4000.0;
+                let (x, y) = (40.0 + 60.0 * i as f64 + 40.0 * t * t, 30.0 + 130.0 * t);
+                let r = 1.0 * (1.0 - t);
+                for v in ((y - r) * k as f64) as usize..=((y + r) * k as f64) as usize {
+                    for u in ((x - r) * k as f64) as usize..=((x + r) * k as f64) as usize {
+                        if ((u as f64 + 0.5) / k as f64 - x).hypot((v as f64 + 0.5) / k as f64 - y) <= r {
+                            fine[v * w * k + u] = 1.0;
+                        }
+                    }
+                }
+            }
+        }
+        for v in 5 * k..25 * k {
+            fine[v * w * k + 5 * k..v * w * k + 25 * k].fill(1.0);
+        }
+        let cover: Vec<f32> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w * k, i / w * k);
+                (0..k * k).map(|j| fine[(y + j / k) * w * k + x + j % k]).sum::<f32>() / (k * k) as f32
+            })
+            .collect();
+        let at = |x: isize, y: isize| cover[y.clamp(0, h as isize - 1) as usize * w + x.clamp(0, w as isize - 1) as usize];
+        let mut rgba = Vec::new();
+        for i in 0..(w * h) as isize {
+            let (x, y) = (i % w as isize, i / w as isize);
+            let mut c = 0.0;
+            for (dy, a) in [(-1, 0.2), (0, 0.6), (1, 0.2)] {
+                for (dx, b) in [(-1, 0.2), (0, 0.6), (1, 0.2)] {
+                    c += a * b * at(x + dx, y + dy);
+                }
+            }
+            let v = |g: f32| (g + c * (12.0 - g)).round() as u8;
+            rgba.extend([v(244.0), v(238.0), v(240.0), 255]);
+        }
+        RasterImage { width: w as u32, height: h as u32, rgba }
+    }
+
+    /// Pixels of a hair are any grey between ground and ink. It must still come out as one line of
+    /// one ink that ends in a point, and nothing may be left of it in the picture.
+    #[test]
+    fn a_thinning_hair_is_one_line_of_one_ink() {
+        let img = hairs(4);
+        style::set(style::Style::Cartoon);
+        style::set_scale(1);
+        let palette = extract_palette(&img, &EngineConfig::default());
+        let (mut thin, clean, _) = lines::take_lines(&img, &palette);
+        assert_eq!(thin.len(), 4);
+        let darkest = clean.rgba.chunks_exact(4).skip(300 * 29).map(|p| p[0]).min().unwrap();
+        assert!(darkest > 200, "left behind: {darkest}");
+        let mut palette = palette;
+        lines::match_inks(&mut thin, &[0; 300 * 200], 300, &mut palette);
+        let opts = contour::FitOptions {
+            px: 1.0,
+            unit: 1.0,
+            sigma: 0.1,
+            blur: 0.6,
+            mode: contour::CornerMode::Auto,
+            sharpness: 0.5,
+            radius: 1.0,
+            overrides: Vec::new(),
+            tol: 0.05,
+        };
+        for line in &thin {
+            let ink = palette.colors[line.label as usize];
+            assert!(ink.r < 60 && ink.g < 60 && ink.b < 60, "{ink:?}");
+            let edge = line.outline(&opts).unwrap();
+            assert!(edge.segments.len() <= 16, "{} segments", edge.segments.len());
+            let p = contour::flatten(&edge, 8);
+            let (top, low) = p.iter().fold((f64::MAX, f64::MIN), |a, p| (a.0.min(p.y), a.1.max(p.y)));
+            assert!(top < 32.0 && low > 145.0, "{top} {low}");
+            // Width across at a height, from the crossings of the outline.
+            let wide = |y: f64| {
+                let x: Vec<f64> = p
+                    .windows(2)
+                    .filter(|q| (q[0].y < y) != (q[1].y < y))
+                    .map(|q| q[0].x + (y - q[0].y) / (q[1].y - q[0].y) * (q[1].x - q[0].x))
+                    .collect();
+                assert_eq!(x.len(), 2, "bulges at {y}");
+                (x[0] - x[1]).abs()
+            };
+            assert!((1.2..2.4).contains(&wide(50.0)), "{}", wide(50.0));
+            assert!((0.5..1.4).contains(&wide(100.0)), "{}", wide(100.0));
+            assert!(wide(50.0) > wide(100.0) && wide(100.0) > wide(140.0));
+        }
+    }
     use crate::optimize::score_primitive_srgb;
     use ir::color::{oklab_to_srgb, srgb_linear_blend, srgb_to_oklab};
     use ir::Point;

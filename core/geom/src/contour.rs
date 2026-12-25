@@ -96,25 +96,25 @@ struct Joint {
     bend: f64,
 }
 
-fn sub(a: Point, b: Point) -> Point {
+pub(crate) fn sub(a: Point, b: Point) -> Point {
     Point::new(a.x - b.x, a.y - b.y)
 }
-fn add(a: Point, b: Point) -> Point {
+pub(crate) fn add(a: Point, b: Point) -> Point {
     Point::new(a.x + b.x, a.y + b.y)
 }
-fn mul(a: Point, k: f64) -> Point {
+pub(crate) fn mul(a: Point, k: f64) -> Point {
     Point::new(a.x * k, a.y * k)
 }
-fn dot(a: Point, b: Point) -> f64 {
+pub(crate) fn dot(a: Point, b: Point) -> f64 {
     a.x * b.x + a.y * b.y
 }
-fn cross(a: Point, b: Point) -> f64 {
+pub(crate) fn cross(a: Point, b: Point) -> f64 {
     a.x * b.y - a.y * b.x
 }
-fn dist(a: Point, b: Point) -> f64 {
+pub(crate) fn dist(a: Point, b: Point) -> f64 {
     (a.x - b.x).hypot(a.y - b.y)
 }
-fn unit_vec(a: Point) -> Point {
+pub(crate) fn unit_vec(a: Point) -> Point {
     let l = a.x.hypot(a.y);
     if l < 1e-12 {
         Point::new(1.0, 0.0)
@@ -122,7 +122,7 @@ fn unit_vec(a: Point) -> Point {
         mul(a, 1.0 / l)
     }
 }
-fn angle_between(a: Point, b: Point) -> f64 {
+pub(crate) fn angle_between(a: Point, b: Point) -> f64 {
     cross(a, b).abs().atan2(dot(a, b))
 }
 
@@ -655,7 +655,7 @@ fn build_sequence_dirs(s: &[Point], closed: bool, o: &FitOptions, step: f64, dir
 }
 
 /// Best single cubic through `pts` with fixed end tangents: (c1, c2, sum of squares, max error).
-fn best_cubic(pts: &[Point], t0: Point, t1: Point) -> (Point, Point, f64, f64) {
+pub(crate) fn best_cubic(pts: &[Point], t0: Point, t1: Point) -> (Point, Point, f64, f64) {
     let n = pts.len();
     let mut u = vec![0.0; n];
     for i in 1..n {
