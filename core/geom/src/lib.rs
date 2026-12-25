@@ -1485,6 +1485,29 @@ mod tests {
         assert_eq!(gradient::flatten(&ramp).expect("a gradient").fields.len(), 1);
     }
 
+    /// Compression ripples along the border of a panel. Faint bars far from it are no ripples.
+    #[test]
+    fn faint_marks_on_a_rippled_gradient_stay() {
+        let panel = |x: f64, y: f64| (20.0..180.0).contains(&x) && (20.0..120.0).contains(&y);
+        let bar = |x: f64, y: f64| (60.0..140.0).contains(&x) && (55.0..85.0).contains(&y) && (x - 60.0) % 25.0 < 3.0;
+        let mut img = render_cutout(200, 140, |x, y| {
+            let ground = blend(Rgba8::rgb(20, 30, 60), Rgba8::rgb(120, 150, 210), (x - 20.0) / 160.0);
+            Some(if bar(x, y) { Rgba8::rgb(ground.r + 12, ground.g + 12, ground.b + 12) } else if panel(x, y) { ground } else { Rgba8::rgb(255, 255, 255) })
+        });
+        let mut state = 5u32;
+        for (i, p) in img.rgba.chunks_exact_mut(4).enumerate() {
+            let (x, y) = ((i % 200) as f64, (i / 200) as f64);
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            if panel(x, y) && !((27.0..173.0).contains(&x) && (27.0..113.0).contains(&y)) {
+                let d = (state >> 24) as i32 % 9 - 4;
+                p[..3].iter_mut().for_each(|v| *v = (*v as i32 + d).clamp(0, 255) as u8);
+            }
+        }
+        let config = EngineConfig::default();
+        let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("a panel with bars").draw(&config);
+        assert_eq!(doc.structural_stats().shape_count, 5, "{:?}", fills(&doc));
+    }
+
     /// Two gradients that touch, and run into each other without an edge at one end, stay two.
     #[test]
     fn touching_gradients_are_told_apart() {

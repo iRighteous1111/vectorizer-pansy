@@ -151,7 +151,9 @@ pub fn path_data(segments: &[PathSegment]) -> String {
 pub(crate) fn gradients_of(doc: &VectorDocument) -> Vec<&Gradient> {
     let mut all: Vec<&Gradient> = Vec::new();
     for shape in &doc.shapes {
-        if let Some(FillStyle::Gradient(g)) = &shape.fill {
+        let fill = if let Some(FillStyle::Gradient(g)) = &shape.fill { Some(g) } else { None };
+        let stroke = shape.stroke.as_ref().and_then(|s| s.gradient.as_ref());
+        for g in fill.into_iter().chain(stroke) {
             if !all.contains(&g) {
                 all.push(g);
             }
@@ -631,6 +633,10 @@ mod tests {
         let (pdf, eps) = (String::from_utf8_lossy(&export_pdf(&doc)).into_owned(), export_eps(&doc));
         assert!(pdf.contains(&format!("/Matrix {at}")) && pdf.contains("/Pattern CS /P0 SCN"), "{pdf}");
         assert!(eps.contains(&format!("{at} makepattern def")) && eps.contains("/Pattern CS /P0 SCN"));
+
+        doc.shapes[0].fill = None;
+        assert!(export_svg(&doc).contains("<radialGradient") && export_svg(&doc).contains("stroke=\"url(#gradient_0)\""));
+        assert!(export_eps(&doc).contains("/P0 SCN"), "also without a fill that uses it");
 
         let empty = Gradient { kind: across, stops: Vec::new() };
         doc.shapes[0].fill = Some(FillStyle::Gradient(empty));

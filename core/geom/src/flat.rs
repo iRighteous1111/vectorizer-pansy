@@ -391,6 +391,7 @@ fn recolour(palette: &mut Palette, map: &LabelMap, img: &RasterImage, painted: &
 
 /// Share of its own ink that the clearest pixel of a small spot must have.
 const SHOWS: f32 = 0.6;
+const SHARED: f32 = 0.33;
 
 /// `painted`: gradients were painted over, which leaves traces along their borders.
 fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: bool) -> Option<(Palette, LabelMap)> {
@@ -990,7 +991,12 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: bool) -> Optio
     let cell = (scale * scale) as f64;
     let shows = |cells: &[usize], own: u16, other: u16| {
         let (a, b) = (cw[own as usize], cw[other as usize]);
-        cells.iter().any(|&c| mix(raw[c / fine_w / scale * w + c % fine_w / scale], a, b).0 > SHOWS)
+        let share = |x: usize, y: usize| mix(raw[y.min(h - 1) * w + x.min(w - 1)], a, b).0;
+        // A dot in the corner between four pixels shares itself out among them.
+        cells.iter().any(|&c| {
+            let (x, y) = (c % fine_w / scale, c / fine_w / scale);
+            share(x, y) > SHOWS || share(x, y).min(share(x + 1, y)).min(share(x, y + 1)).min(share(x + 1, y + 1)) > SHARED
+        })
     };
     fine.drop_crumbs(cell * (0.3 * cfg.filter_speckle as f64).max(0.8), if compressed { 12.0 * cell } else { 0.0 }, shows);
 

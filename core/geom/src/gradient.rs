@@ -183,10 +183,13 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
     if std::env::var("VZ_DEBUG").is_ok() {
         eprintln!("gradients={} limit={limit} rippled={rippled} ({bent} of {seen})", fields.len());
     }
+    // Ripples only reach as far as the block of eight pixels that holds the edge. Faint lettering
+    // elsewhere is really there.
+    let loud = if rippled { near_edges(&px, w, h) } else { Vec::new() };
     // Spots next to a gradient in nearly its colour are such ripples too.
     if rippled {
         for (a, area) in areas.iter().enumerate().filter(|a| a.1.pixels.len() < large) {
-            if field_of[a] != FREE {
+            if field_of[a] != FREE || area.pixels.iter().filter(|&&i| loud[i as usize]).count() * 2 < area.pixels.len() {
                 continue;
             }
             let best = (0..fields.len()).map(|f| (misfit(&fields[f], area, &px, w), f)).min_by(|x, y| x.0.total_cmp(&y.0));
@@ -230,9 +233,9 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
     }
 
     let solid = |i: usize| id[i] != FREE && owner[i] == FREE && areas[id[i] as usize].pixels.len() >= small;
-    let close = if rippled { (3.0 * fit as f32).max(26.0) } else { 3.0 * fit as f32 };
+    let close = |i: usize| if rippled && loud[i] { (3.0 * fit as f32).max(26.0) } else { 3.0 * fit as f32 };
     let rows = crate::relations::parallel(h, |y| {
-        let paint = |x| repaint(x, y, w, h, &px, &owner, &solid, &fields, &stand_ins, close);
+        let paint = |x| repaint(x, y, w, h, &px, &owner, &solid, &fields, &stand_ins, close(y * w + x));
         (0..w).map(paint).map(|c| c.map(|v| v.round().clamp(0.0, 255.0) as u8)).collect::<Vec<[u8; 3]>>()
     });
     let mut image = img.clone();
@@ -297,6 +300,23 @@ fn repaint(x: usize, y: usize, w: usize, h: usize, px: &[C3], owner: &[u32], sol
     let far = if owner[j] != FREE { ink[owner[j] as usize] } else { far };
     let rest: C3 = std::array::from_fn(|c| ink[f][c] + (far[c] - ink[f][c]) * share);
     rest
+}
+
+/// Pixels within reach of a strong edge.
+fn near_edges(px: &[C3], w: usize, h: usize) -> Vec<bool> {
+    const REACH: usize = 7;
+    let step = |i: usize, j: usize| (0..3).any(|c| (px[i][c] - px[j][c]).abs() > 40.0);
+    let edge = |i: usize| i % w + 1 < w && step(i, i + 1) || i + w < px.len() && step(i, i + w);
+    let mut near: Vec<bool> = (0..px.len()).map(edge).collect();
+    // Widened along rows, then along columns.
+    for (len, count, stride, next) in [(w, h, 1, w), (h, w, w, 1)] {
+        for line in 0..count {
+            let at = |k: usize| line * next + k * stride;
+            let hits: Vec<usize> = (0..len).filter(|&k| near[at(k)]).collect();
+            hits.into_iter().for_each(|k| (k.saturating_sub(REACH)..=(k + REACH).min(len - 1)).for_each(|k| near[at(k)] = true));
+        }
+    }
+    near
 }
 
 /// Pixels without an edge in their 3x3 neighbourhood, and the step up to which neighbours belong
