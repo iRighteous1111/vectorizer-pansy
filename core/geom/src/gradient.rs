@@ -53,7 +53,7 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
     let px: Vec<C3> = img.rgba.chunks_exact(4).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
     let (calm, limit) = calm_pixels(&px, w, h)?;
     let fit = FIT * (limit as f64 / 8.0).min(2.2);
-    let (mut areas, mut id) = connected(&px, &calm, limit, w, h);
+    let (mut areas, mut id) = connected(&px, &calm, if limit <= 10.0 { 16.0 } else { limit }, w, h);
     let small = (total / 4000).max(24);
     divide(&mut areas, &mut id, &px, w, h, limit, fit);
     let mut order: Vec<usize> = (0..areas.len()).filter(|&a| areas[a].pixels.len() >= small).collect();
@@ -108,7 +108,9 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
     }
     for &a in rest.iter().filter(|&&a| areas[a].pixels.len() >= large) {
         if field_of[a] == FREE {
-            if let Some(g) = measure(&areas[a], &px, w, LOOSE * fit) {
+            // A part of a larger area may be too gentle to pass for a gradient on its own.
+            let gentle = || explain(&areas[a], &px, w, fit).map(|r| r.inside);
+            if let Some(g) = measure(&areas[a], &px, w, LOOSE * fit).or_else(gentle) {
                 field_of[a] = fields.len() as u32;
                 fields.push(g);
             }
@@ -265,19 +267,31 @@ fn calm_pixels(px: &[C3], w: usize, h: usize) -> Option<(Vec<bool>, f32)> {
         (0..3).map(|c| hi[c] - lo[c]).fold(0.0, f32::max)
     };
     let all: Vec<f32> = crate::relations::parallel(h, |y| (0..w).map(|x| range(x, y)).collect::<Vec<f32>>()).into_iter().flatten().collect();
+    // How far the pixels around stray from an even slope, up to `far` pixels away. A gradient may
+    // change a lot from pixel to pixel, but it does so in even steps. Edges and noise do not.
+    let bend = |i: usize, far: usize| {
+        let (x, y) = (i % w, i / w);
+        if x < far || y < far || x + far >= w || y + far >= h {
+            return f32::MAX;
+        }
+        let along = |d: usize| (1..=far).flat_map(move |n| (0..3).map(move |c| (n * d, c)));
+        [1, w, w + 1, w - 1].into_iter().flat_map(along).map(|(d, c)| (px[i - d][c] + px[i + d][c] - 2.0 * px[i][c]).abs()).fold(0.0, f32::max)
+    };
     let mut low: Vec<f32> = all.iter().copied().filter(|&r| r < 40.0).collect();
     if low.len() * 10 < all.len() * 4 {
         return None;
     }
     let m = low.len() / 2;
-    let limit = (2.0 * *low.select_nth_unstable_by(m, f32::total_cmp).1 + 6.0).clamp(8.0, 22.0);
-    // A steep gradient changes a lot from pixel to pixel, but in even steps. Edges never do.
-    let even = |i: usize| {
-        let (x, y) = (i % w, i / w);
-        let straight = |d: usize| (1..=2).all(|n| (0..3).all(|c| (px[i - n * d][c] + px[i + n * d][c] - 2.0 * px[i][c]).abs() <= 3.0));
-        x >= 2 && y >= 2 && x + 2 < w && y + 2 < h && [1, w, w + 1, w - 1].into_iter().all(straight)
-    };
-    let calm: Vec<bool> = all.iter().enumerate().map(|(i, &r)| r <= limit || limit <= 10.0 && r <= 32.0 && even(i)).collect();
+    let mut limit = (2.0 * *low.select_nth_unstable_by(m, f32::total_cmp).1 + 6.0).clamp(8.0, 22.0);
+    // Colours that change everywhere but bend nowhere are no noise.
+    if limit > 8.0 {
+        let mut bends: Vec<f32> = (0..all.len()).step_by((all.len() / 50_000).max(1)).filter(|&i| all[i] < 40.0).map(|i| all[i].min(bend(i, 1))).collect();
+        let m = bends.len() / 2;
+        if bends.get(m).is_some() && *bends.select_nth_unstable_by(m, f32::total_cmp).1 <= 1.0 {
+            limit = 8.0;
+        }
+    }
+    let calm: Vec<bool> = all.iter().enumerate().map(|(i, &r)| r <= limit || limit <= 10.0 && r <= 32.0 && bend(i, 2) <= 3.0).collect();
     (calm.iter().filter(|c| **c).count() * 10 >= px.len() * 4).then_some((calm, limit))
 }
 
@@ -311,7 +325,9 @@ fn connected(px: &[C3], calm: &[bool], limit: f32, w: usize, h: usize) -> (Vec<A
 
 fn is_plain(area: &Area, px: &[C3], w: usize, fit: f64) -> bool {
     let kind = GradientKind::Linear { from: Point::new(0.0, 0.0), to: Point::new(1.0, 0.0) };
-    area.spread < 12.0 || misfit(&Gradient { kind, stops: vec![(0.0, rgb(area.mean)); 2] }, area, px, w) < fit
+    let even = |fit: f64| misfit(&Gradient { kind, stops: vec![(0.0, rgb(area.mean)); 2] }, area, px, w) < fit;
+    // A gentle gradient strays no further from its mean than noise does, but a gradient explains it.
+    area.spread < 12.0 || even(fit) && (area.pixels.len() < 400 || measure(area, px, w, fit).is_none())
 }
 
 /// Splits areas in which several gradients meet without a clear edge into one area for each.
@@ -324,7 +340,11 @@ fn divide(areas: &mut Vec<Area>, id: &mut [u32], px: &[C3], w: usize, h: usize, 
         }
         let parts = pieces(&areas[a], px, w, h, limit, fit);
         // Better one or two gradients that are a few levels off than bands.
-        if parts.is_empty() && measure(&areas[a], px, w, LOOSE * fit).is_none() { pieces(&areas[a], px, w, h, limit, LOOSE * fit) } else { parts }
+        if parts.is_empty() && measure(&areas[a], px, w, LOOSE * fit).is_none() {
+            Some(pieces(&areas[a], px, w, h, limit, LOOSE * fit)).filter(|p| p.len() <= 6).unwrap_or_default()
+        } else {
+            parts
+        }
     };
     let found = crate::relations::parallel(areas.len(), split);
     for (a, parts) in found.into_iter().enumerate().filter(|f| f.1.len() > 1) {
@@ -360,7 +380,13 @@ fn pieces(area: &Area, px: &[C3], w: usize, h: usize, limit: f32, fit: f64) -> V
     let mut covered = 0;
     let mut count = 0u8;
     let mut tried = vec![false; bw * bh];
-    while covered * 50 < area.pixels.len() * 49 {
+    // Each start costs a look at the whole box. Shading without any gradient in it would go on
+    // like that forever.
+    let mut starts = (300_000_000 / part.len()).clamp(4, 60);
+    let mut misses = 0;
+    while covered * 50 < area.pixels.len() * 49 && starts > 0 && misses < 12 {
+        starts -= 1;
+        misses += 1;
         // Start in the middle of the widest free spot.
         let room = room_inside(&part, bw, |j, p| p == NONE && !tried[j]);
         let (seed, &wide) = room.iter().enumerate().max_by_key(|r| (r.1, std::cmp::Reverse(r.0))).unwrap();
@@ -408,6 +434,7 @@ fn pieces(area: &Area, px: &[C3], w: usize, h: usize, limit: f32, fit: f64) -> V
         }
         pixels.iter().for_each(|&i| part[inner(i)] = count);
         covered += pixels.len();
+        misses = 0;
         count += 1;
     }
     if count < 2 || covered * 10 < area.pixels.len() * 9 {
@@ -561,7 +588,9 @@ fn measure(area: &Area, px: &[C3], w: usize, fit: f64) -> Option<Gradient> {
     // The gradient has to explain the changes, not just run through the middle of some noise.
     let from_mean = |c: &C3| d2(*c, area.mean) as f64 / 3.0;
     let changes = pts.iter().map(|p| from_mean(&p.1)).sum::<f64>() / pts.len() as f64;
-    let fit = fit.min((0.2 * changes).sqrt());
+    // Noise takes its share, though.
+    let share = if fit > FIT { 0.4 } else { 0.2 };
+    let fit = fit.min((share * changes).sqrt());
     let line = linear_axis(&pts).and_then(|kind| with_stops(kind, &pts));
     let line = line.map(|g| (0.85 * misfit(&g, area, px, w), g));
     // Rings are only worth a look where a line is not good enough.
@@ -632,7 +661,8 @@ fn rings(area: &Area, px: &[C3], w: usize) -> [Option<GradientKind>; 2] {
     let mut m = [[0.0f64; 5]; 4];
     for &i in area.pixels.iter().step_by((area.pixels.len() / 3000).max(1)) {
         let row = reach * w as u32;
-        if (i % w as u32) < reach || i < row {
+        let x = i % w as u32;
+        if x < reach || x + reach >= w as u32 || i < row {
             continue;
         }
         let q = [i - reach, i + reach, i - row, i + row];
@@ -762,8 +792,10 @@ fn blend(kind: GradientKind, pts: &[(Point, C3)], least: f64) -> Option<Gradient
         s[3] += t;
         s[4] += 1.0;
     }
+    // Averages of a few pixels jump about.
+    let least_seen = (pts.len() / (8 * BINS)).max(3) as f64;
     let mut line: Vec<(f64, [f64; 3])> =
-        sums.iter().filter(|s| s[4] >= 3.0).map(|s| (s[3] / s[4], std::array::from_fn(|k| s[k] / s[4]))).collect();
+        sums.iter().filter(|s| s[4] >= least_seen).map(|s| (s[3] / s[4], std::array::from_fn(|k| s[k] / s[4]))).collect();
     if line.len() < 4 {
         return None;
     }

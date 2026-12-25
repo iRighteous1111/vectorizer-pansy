@@ -121,6 +121,11 @@ fn placing(g: &Gradient) -> String {
 
 fn write_pdf_shape(out: &mut String, shape: &Shape, gradients: &[&Gradient]) {
     let has_fill = shape.fill.is_some();
+    // PDF cannot stroke with a shading. The only strokes that ask for one hide seams, and a plain
+    // colour would show instead.
+    if shape.is_seam_underlay() && shape.stroke.as_ref().is_some_and(|st| st.gradient.is_some()) {
+        return;
+    }
     let has_stroke = shape.stroke.is_some();
     if !has_fill && !has_stroke {
         return;

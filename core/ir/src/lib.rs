@@ -182,6 +182,9 @@ impl Gradient {
 pub struct StrokeStyle {
     pub color: Rgba8,
     pub width: f64,
+    /// Drawn instead of the plain colour where the format can do it.
+    #[serde(default)]
+    pub gradient: Option<Gradient>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -327,6 +330,9 @@ impl VectorDocument {
         for shape in &mut self.shapes {
             if let Some(st) = &mut shape.stroke {
                 st.width *= s;
+                if let Some(g) = &mut st.gradient {
+                    g.scale(s);
+                }
             }
             if let Some(FillStyle::Gradient(g)) = &mut shape.fill {
                 g.scale(s);
@@ -631,6 +637,7 @@ mod tests {
             stroke: Some(StrokeStyle {
                 color: Rgba8::rgb(0, 0, 0),
                 width: 2.0,
+                gradient: None,
             }),
         });
 

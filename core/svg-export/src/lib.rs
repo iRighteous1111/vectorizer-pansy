@@ -64,10 +64,12 @@ fn write_paint_attrs(
     }
 
     if let Some(st) = stroke {
+        let known = st.gradient.as_ref().and_then(|g| gradients.iter().position(|x| *x == g));
+        let stroke_paint = known.map_or_else(|| st.color.to_hex_rgb(), |k| format!("url(#gradient_{k})"));
         let _ = write!(
             out,
             " stroke=\"{}\" stroke-width=\"{}\"",
-            st.color.to_hex_rgb(),
+            stroke_paint,
             fmt_num(st.width)
         );
         if st.color.a < 255 {
@@ -391,6 +393,7 @@ mod tests {
             stroke: Some(StrokeStyle {
                 color: Rgba8::rgb(17, 17, 17),
                 width: 3.0,
+                gradient: None,
             }),
         });
 
@@ -476,7 +479,7 @@ mod tests {
             },
             fill: None,
             fill_rule: FillRule::NonZero,
-            stroke: Some(ir::StrokeStyle { color: Rgba8::rgb(10, 20, 30), width: 0.9 }),
+            stroke: Some(ir::StrokeStyle { color: Rgba8::rgb(10, 20, 30), width: 0.9, gradient: None }),
         };
         let square = |id: &str, x: f64| {
             let points = vec![
@@ -588,7 +591,7 @@ mod tests {
         let mut doc = VectorDocument::new(100.0, 100.0);
         doc.shapes.push(Shape {
             fill: Some(FillStyle::Gradient(Gradient { kind: across, stops: vec![(0.0, red), (0.4996, red), (0.5004, blue), (1.0, blue)] })),
-            stroke: Some(StrokeStyle { color: Rgba8::rgb(0, 0, 0), width: 2.0 }),
+            stroke: Some(StrokeStyle { color: Rgba8::rgb(0, 0, 0), width: 2.0, gradient: None }),
             ..Shape::solid(None, ellipse, red)
         });
         let svg = export_svg(&doc);
@@ -640,7 +643,8 @@ mod tests {
                     length += line.windows(2).map(|w| (w[0].0 - w[1].0).hypot(w[0].1 - w[1].1)).sum::<f64>();
                 }
                 ("0", "CIRCLE") => {
-                    length += 2.0 * std::f64::consts::PI * value(7);
+                    let radius = (1..9).find(|&at| codes[(k + at) * 2] == "40").map(value).unwrap();
+                    length += 2.0 * std::f64::consts::PI * radius;
                     closed += 1;
                 }
                 _ => {}
@@ -678,6 +682,17 @@ mod tests {
         ];
         let (length, closed) = cut_length(&export_dxf_cut(&doc));
         assert!((length - 40.0 * std::f64::consts::PI).abs() < 0.1 && closed == 1, "{length} {closed}");
+
+        // Lines that cross at a flat angle are both kept whole.
+        let line = |y0: f64, y1: f64| {
+            let segments = vec![PathSegment::MoveTo { to: Point::new(10.0, y0) }, PathSegment::LineTo { to: Point::new(90.0, y1) }];
+            Shape::solid(None, Primitive::Path { segments }, black)
+        };
+        doc.shapes = vec![line(50.0, 50.0), line(27.0, 73.0)];
+        let (length, _) = cut_length(&export_dxf_cut(&doc));
+        assert!((length - 80.0 - 80f64.hypot(46.0)).abs() < 0.01, "{length}");
+        doc.shapes = vec![Shape::solid(None, Primitive::Circle { cx: 5.0, cy: 5.0, r: 2.0 }, Rgba8::rgb(200, 20, 30))];
+        assert!(export_dxf_cut(&doc).contains("CIRCLE\n8\n0\n62\n1\n10\n"), "nearest basic colour, nothing newer than R12");
 
         // Lines that merely cross are both kept.
         doc.shapes = vec![half(10.0), Shape::solid(None, Primitive::Rect { x: 0.0, y: 40.0, width: 90.0, height: 20.0, rx: 0.0, ry: 0.0 }, black)];

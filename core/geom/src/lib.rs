@@ -142,7 +142,7 @@ fn build_shapes(
         // Seam underlay: a thin stroke along edges shared with a region painted later, so its
         // anti-aliased edge blends with the true neighbour colour (no hairline seams). Edges
         // toward the background get nothing, so no colour leaks out as a rim.
-        if !is_pixel_mode && gradient.is_none() {
+        if !is_pixel_mode {
             let mut seam = Vec::new();
             for l in std::iter::once(&region.outer).chain(region.holes.iter()) {
                 for se in &l.edges {
@@ -157,7 +157,7 @@ fn build_shapes(
                     primitive: Primitive::Path { segments: seam },
                     fill: None,
                     fill_rule: FillRule::NonZero,
-                    stroke: Some(StrokeStyle { color, width: 0.9 }),
+                    stroke: Some(StrokeStyle { color, width: 0.9, gradient: gradient.map(|g| g.1.clone()) }),
                 });
             }
         }
@@ -303,7 +303,7 @@ fn draw_strokes(doc: &mut VectorDocument, runs: &[segment::LineRun], palette: &P
             primitive: Primitive::Path { segments },
             fill: None,
             fill_rule: FillRule::NonZero,
-            stroke: Some(StrokeStyle { color: palette.colors[run.label as usize], width: run.width * 0.85 }),
+            stroke: Some(StrokeStyle { color: palette.colors[run.label as usize], width: run.width * 0.85, gradient: None }),
         });
     }
 }
@@ -434,6 +434,7 @@ fn apply_region_edits(doc: &mut VectorDocument, config: &EngineConfig) {
                     }
                     if let Some(st) = &mut s.stroke {
                         st.color = c;
+                        st.gradient = None;
                     }
                 }
             }
@@ -1472,6 +1473,13 @@ mod tests {
         assert!((angle - 30.0).rem_euclid(180.0).min((30.0 - angle).rem_euclid(180.0)) < 2.0, "{angle}");
     }
 
+    /// Thirteen levels from pixel to pixel is no edge as long as it goes on evenly.
+    #[test]
+    fn a_steep_gradient_in_a_tiny_picture_is_one_gradient() {
+        let ramp = render_cutout(24, 24, |x, _| Some(blend(Rgba8::rgb(0, 0, 0), Rgba8::rgb(255, 0, 0), x / 24.0)));
+        assert_eq!(gradient::flatten(&ramp).expect("a gradient").fields.len(), 1);
+    }
+
     /// Two gradients that touch, and run into each other without an edge at one end, stay two.
     #[test]
     fn touching_gradients_are_told_apart() {
@@ -1483,7 +1491,7 @@ mod tests {
         });
         let config = EngineConfig::default();
         let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("two gradients").draw(&config);
-        assert_eq!((gradients(&doc).len(), doc.shapes.len()), (2, 2), "{:?}", fills(&doc));
+        assert_eq!((gradients(&doc).len(), doc.structural_stats().shape_count), (2, 2), "{:?}", fills(&doc));
         for (p, want) in [((160.0, 60.0), blend(blue, sky, 0.875)), ((160.0, 140.0), blend(blue, navy, 0.875))] {
             let at = Point::new(p.0, p.1);
             let near = |g: &&ir::Gradient| {
