@@ -333,12 +333,14 @@ pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, L
 fn segment_painted(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, LabelMap)> {
     let wanted = matches!(cfg.profile.as_str(), "auto" | "logo" | "poster") && cfg.max_colors.is_none();
     let Some(painted) = wanted.then(|| crate::gradient::flatten(img)).flatten() else {
-        return segment_opaque(img, cfg, 0, SLIDE);
+        return segment_opaque(img, cfg, 0, None);
     };
     // Noise makes plain areas look like gentle gradients. If plain inks explain the picture and
     // do not run into each other, it has none.
-    let plain = painted.restless.then(|| segment_opaque(img, cfg, 0, STILL)).flatten();
-    plain.or_else(|| read_painted(img, painted, cfg)).or_else(|| segment_opaque(img, cfg, 0, SLIDE))
+    // Only the places where the gradients would be count.
+    let there: Vec<bool> = img.rgba.chunks_exact(4).zip(painted.image.rgba.chunks_exact(4)).map(|p| p.0 != p.1).collect();
+    let plain = painted.restless.then(|| segment_opaque(img, cfg, 0, Some(&there))).flatten();
+    plain.or_else(|| read_painted(img, painted, cfg)).or_else(|| segment_opaque(img, cfg, 0, None))
 }
 
 fn read_painted(img: &RasterImage, painted: crate::gradient::Flattened, cfg: &EngineConfig) -> Option<(Palette, LabelMap)> {
@@ -346,7 +348,7 @@ fn read_painted(img: &RasterImage, painted: crate::gradient::Flattened, cfg: &En
     if std::env::var("VZ_DEBUG").is_ok() {
         painted.fields.iter().for_each(|f| eprintln!("gradient {:?} for {:?}", rgb8(f.0).to_hex_rgb(), f.1));
     }
-    let (mut palette, map) = segment_opaque(&painted.image, cfg, painted.fields.len(), SLIDE)?;
+    let (mut palette, map) = segment_opaque(&painted.image, cfg, painted.fields.len(), None)?;
     let scale = map.fine.as_ref().map_or(1, |f| f.scale) as f64;
     for &(c, ref g) in &painted.fields {
         let mut g = g.clone();
@@ -398,13 +400,14 @@ fn recolour(palette: &mut Palette, map: &LabelMap, img: &RasterImage, painted: &
 const SHOWS: f32 = 0.6;
 const SHARED: f32 = 0.33;
 
-/// Share of calm neighbours that belong to different inks without an edge in between: so many are
-/// just patches, and so few that no ink fades into another.
+/// Share of calm neighbours that belong to different inks without an edge in between. So many are
+/// just patches.
 const SLIDE: f64 = 0.008;
-const STILL: f64 = 0.002;
+/// What [`fading`] gives for gradients: 4 and more. Plain areas stay below 2.5.
+const FADES: f64 = 3.0;
 
 /// `painted`: number of gradients that were painted over, which leaves traces along their borders.
-fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: usize, still: f64) -> Option<(Palette, LabelMap)> {
+fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: usize, still: Option<&[bool]>) -> Option<(Palette, LabelMap)> {
     let (w, h) = (img.width as usize, img.height as usize);
     if w < 16 || h < 16 || !matches!(cfg.profile.as_str(), "auto" | "logo" | "poster") {
         return None;
@@ -630,6 +633,7 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: usize, still: 
         }
     }
     let slide = slides as f64 / seeds.max(1) as f64;
+    let moves = still.is_some_and(|part| fading(&core, &seed, part, w, h) > FADES);
 
     let raw_px: Vec<C3> = source.rgba.chunks_exact(4).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect();
     let (blur, colour_blur) = measure_blur(&raw_px, &seed, &col, w, h, compressed);
@@ -910,7 +914,7 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: usize, still: 
     // is still one.
     let ruffled = if compressed && col.len() <= if painted > 0 { 17 + painted } else { 8 } { 3.0 } else { 1.0 };
     let thin_limit = small * ruffled * if slide < 0.001 { 0.16 } else { 0.06 };
-    let flat = slide < still * ruffled.min(2.5) && left_share < 0.006 * small * ruffled && thin_share < thin_limit && col.len() <= 48;
+    let flat = !moves && slide < SLIDE * ruffled.min(2.5) && left_share < 0.006 * small * ruffled && thin_share < thin_limit && col.len() <= 48 + painted;
     if debug {
         eprintln!(
             "flat={flat} core={:.3} t_core={t_core:.1} inks={} slide={slide:.4} thin={thin_share:.4} left={left_share:.4}",
@@ -1001,7 +1005,7 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: usize, still: 
     let cell = (scale * scale) as f64;
     let shows = |cells: &[usize], own: u16, other: u16| {
         let (a, b) = (cw[own as usize], cw[other as usize]);
-        let share = |x: usize, y: usize| mix(raw[y.min(h - 1) * w + x.min(w - 1)], a, b).0;
+        let share = |x: usize, y: usize| if x < w && y < h { mix(raw[y * w + x], a, b).0 } else { 0.0 };
         // Between nearly equal inks a single pixel may just be noise; the whole spot has to agree.
         if d2(a, b) < 40.0 * 40.0 {
             let sum: f32 = cells.iter().map(|&c| share(c % fine_w / scale, c / fine_w / scale)).sum();
@@ -1013,7 +1017,9 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: usize, still: 
             share(x, y) > SHOWS || share(x, y).min(share(x + 1, y)).min(share(x, y + 1)).min(share(x + 1, y + 1)) > SHARED
         })
     };
-    fine.drop_crumbs(cell * (0.3 * cfg.filter_speckle as f64).max(0.8), if compressed { 12.0 * cell } else { 0.0 }, shows);
+    // The same speck is as many pixels more as the picture is larger.
+    let size = (w.max(h) as f64 / 800.0).clamp(1.0, 3.0).powi(2);
+    fine.drop_crumbs(cell * size * (0.3 * cfg.filter_speckle as f64).max(0.8), if compressed { 12.0 * cell * size } else { 0.0 }, shows);
 
     // Only inks that are still used.
     let mut used = vec![0usize; col.len()];
@@ -1087,6 +1093,17 @@ fn diluted_inks(
         .collect()
 }
 
+/// Length of the lines along which inks meet without an edge in some part of the picture, compared
+/// to the width of that part. Bands of a gradient have several across it, whatever its size.
+fn fading(core: &[bool], seed: &[u16], part: &[bool], w: usize, h: usize) -> f64 {
+    let (mut slides, mut seen) = (0usize, 0usize);
+    for i in (0..(h - 1) * w).filter(|&i| i % w + 1 < w && core[i] && part[i]) {
+        seen += 1;
+        slides += [i + 1, i + w].into_iter().filter(|&j| core[j] && seed[j] != seed[i]).count();
+    }
+    slides as f64 / (seen.max(1) as f64).sqrt()
+}
+
 /// Smeared colour counts little when strokes get their inks, so a thin coloured part can end up
 /// grey. Where the tint of the picture is clearly another one than that of the layout, the part
 /// gets an ink of its tint. Returns the inks that were added, if anything changed.
@@ -1115,6 +1132,7 @@ fn rescue_tints(labels: &mut [u16], px: &[C3], col: &[C3], w: usize, h: usize) -
     };
     let off: Vec<bool> = (0..px.len()).map(|i| gap(labels, &inks, i) > 60.0).collect();
     let mut known = vec![false; px.len()];
+    let mut listed = vec![false; px.len()];
     let mut changed = false;
     for s in 0..px.len() {
         if !off[s] || known[s] {
@@ -1154,9 +1172,13 @@ fn rescue_tints(labels: &mut [u16], px: &[C3], col: &[C3], w: usize, h: usize) -
             }
             inks.push(own);
         }
-        let mut around: Vec<usize> = part.iter().flat_map(|&i| window(i, 1)).collect();
-        around.sort_unstable();
-        around.dedup();
+        let mut around: Vec<usize> = Vec::new();
+        for j in part.iter().flat_map(|&i| window(i, 1)) {
+            if !std::mem::replace(&mut listed[j], true) {
+                around.push(j);
+            }
+        }
+        around.iter().for_each(|&i| listed[i] = false);
         let goal = tint(inks[k]);
         // Colour spills over the edge of vivid shapes. Then its source is right beside it.
         let source = |l: u16| {
@@ -1181,6 +1203,9 @@ fn rescue_tints(labels: &mut [u16], px: &[C3], col: &[C3], w: usize, h: usize) -
             changed = true;
         } else {
             around.iter().zip(old).for_each(|(&i, l)| labels[i] = l);
+            if !fits {
+                inks.pop();
+            }
         }
     }
     changed.then(|| inks.split_off(col.len()))

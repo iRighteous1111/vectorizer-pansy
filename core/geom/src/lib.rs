@@ -1508,6 +1508,26 @@ mod tests {
         assert_eq!(doc.structural_stats().shape_count, 5, "{:?}", fills(&doc));
     }
 
+    /// A small noisy panel with a gradient, lost in a large empty page, is still a gradient.
+    #[test]
+    fn a_small_gradient_on_a_large_page_is_kept() {
+        let panel = |x: f64, y: f64| (100.0..170.0).contains(&x) && (100.0..124.0).contains(&y);
+        let mut img = render_cutout(512, 256, |x, y| {
+            Some(if panel(x, y) { blend(Rgba8::rgb(30, 90, 190), Rgba8::rgb(90, 150, 250), (x - 100.0) / 70.0) } else { Rgba8::rgb(255, 255, 255) })
+        });
+        let mut state = 11u32;
+        for (i, p) in img.rgba.chunks_exact_mut(4).enumerate() {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            if panel((i % 512) as f64, (i / 512) as f64) {
+                let d = (state >> 24) as i32 % 9 - 4;
+                p[..3].iter_mut().for_each(|v| *v = (*v as i32 + d).clamp(0, 255) as u8);
+            }
+        }
+        let config = EngineConfig::default();
+        let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("one panel").draw(&config);
+        assert_eq!((gradients(&doc).len(), doc.structural_stats().shape_count), (1, 1), "{:?}", fills(&doc));
+    }
+
     /// Two gradients that touch, and run into each other without an edge at one end, stay two.
     #[test]
     fn touching_gradients_are_told_apart() {

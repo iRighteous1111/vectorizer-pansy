@@ -189,14 +189,26 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
     // Ripples only reach as far as the block of eight pixels that holds the edge. Faint lettering
     // elsewhere is really there.
     let loud = if rippled { near_edges(&px, w, h) } else { Vec::new() };
-    // Spots next to a gradient in nearly its colour are such ripples too.
+    // Spots in nearly the colour of the gradient around them are such ripples too, even if the
+    // colour happens to suit a gradient at the other end of the picture better.
     if rippled {
+        let ground: Vec<u32> = (0..total).map(|i| if id[i] != FREE && areas[id[i] as usize].pixels.len() >= large { owner[i] } else { FREE }).collect();
         for (a, area) in areas.iter().enumerate().filter(|a| a.1.pixels.len() < large) {
-            if field_of[a] != FREE || area.pixels.iter().filter(|&&i| loud[i as usize]).count() * 2 < area.pixels.len() {
+            if area.pixels.iter().filter(|&&i| loud[i as usize]).count() * 2 < area.pixels.len() {
                 continue;
             }
-            let best = (0..fields.len()).map(|f| (misfit(&fields[f], area, &px, w), f)).min_by(|x, y| x.0.total_cmp(&y.0));
-            if let Some((_, f)) = best.filter(|b| b.0 < SPOT) {
+            let mut votes = vec![0usize; fields.len()];
+            for &i in &area.pixels {
+                let (x, y) = (i as usize % w, i as usize / w);
+                for d in [2, 5] {
+                    let beside = [(x >= d).then(|| i as usize - d), (x + d < w).then(|| i as usize + d), (y >= d).then(|| i as usize - d * w), (y + d < h).then(|| i as usize + d * w)];
+                    beside.into_iter().flatten().filter(|&j| ground[j] != FREE).for_each(|j| votes[ground[j] as usize] += 1);
+                }
+            }
+            let off = |f: usize| misfit(&fields[f], area, &px, w);
+            let around = (0..fields.len()).max_by_key(|&f| (votes[f], std::cmp::Reverse(f))).filter(|&f| votes[f] > 0 && off(f) < SPOT);
+            let alike = || (0..fields.len()).map(|f| (off(f), f)).min_by(|x, y| x.0.total_cmp(&y.0)).filter(|b| field_of[a] == FREE && b.0 < SPOT).map(|b| b.1);
+            if let Some(f) = around.or_else(alike) {
                 field_of[a] = f as u32;
                 area.pixels.iter().for_each(|&i| owner[i as usize] = f as u32);
             }
