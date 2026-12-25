@@ -2,7 +2,7 @@ pub mod dxf;
 pub mod eps;
 pub mod pdf;
 
-pub use dxf::export_dxf;
+pub use dxf::{export_dxf, export_dxf_cut};
 pub use eps::export_eps;
 pub use pdf::export_pdf;
 
@@ -618,5 +618,70 @@ mod tests {
         assert!(export_eps(&doc).contains("/C0 [0.0000 0.0000 0.0000]"));
         export_pdf(&doc);
         export_dxf(&doc);
+    }
+
+    /// Total length of all lines in a DXF, and how many outlines are closed.
+    fn cut_length(dxf: &str) -> (f64, usize) {
+        let codes: Vec<&str> = dxf.lines().collect();
+        let (mut length, mut closed) = (0.0, 0);
+        let mut line: Vec<(f64, f64)> = Vec::new();
+        let mut shut = false;
+        for (k, pair) in codes.chunks_exact(2).enumerate() {
+            let value = |at: usize| codes[(k + at) * 2 + 1].parse::<f64>().unwrap();
+            match (pair[0], pair[1]) {
+                ("0", "POLYLINE") => (line, shut) = (Vec::new(), false),
+                ("70", "1") => shut = true,
+                ("0", "VERTEX") => line.push((value(2), value(3))),
+                ("0", "SEQEND") => {
+                    if shut {
+                        line.push(line[0]);
+                        closed += 1;
+                    }
+                    length += line.windows(2).map(|w| (w[0].0 - w[1].0).hypot(w[0].1 - w[1].1)).sum::<f64>();
+                }
+                ("0", "CIRCLE") => {
+                    length += 2.0 * std::f64::consts::PI * value(7);
+                    closed += 1;
+                }
+                _ => {}
+            }
+        }
+        (length, closed)
+    }
+
+    /// Two halves of a square, and a disc in a hole of its own size: every edge is cut once.
+    #[test]
+    fn shared_edges_are_cut_once() {
+        let black = Rgba8::rgb(0, 0, 0);
+        let half = |x: f64| Shape::solid(None, Primitive::Rect { x, y: 10.0, width: 40.0, height: 80.0, rx: 0.0, ry: 0.0 }, black);
+        let mut doc = VectorDocument::new(200.0, 100.0);
+        doc.shapes = vec![half(10.0), half(50.0)];
+        assert_eq!(cut_length(&export_dxf(&doc)), (480.0, 2));
+        let (length, closed) = cut_length(&export_dxf_cut(&doc));
+        assert!((length - 400.0).abs() < 1.0 && closed == 1, "{length} {closed}");
+
+        // The hole is drawn with curves that are not quite the circle.
+        let k = 0.5523 * 20.0;
+        let at = |x: f64, y: f64| Point::new(150.0 + x, 50.0 + y);
+        let curve = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| PathSegment::CubicTo { ctrl1: at(a.0, a.1), ctrl2: at(b.0, b.1), to: at(c.0, c.1) };
+        let hole = vec![
+            PathSegment::MoveTo { to: at(20.0, 0.0) },
+            curve((20.0, k), (k, 20.0), (0.0, 20.0)),
+            curve((-k, 20.0), (-20.0, k), (-20.0, 0.0)),
+            curve((-20.0, -k), (-k, -20.0), (0.0, -20.0)),
+            curve((k, -20.0), (20.0, -k), (20.0, 0.0)),
+            PathSegment::Close,
+        ];
+        doc.shapes = vec![
+            Shape::solid(None, Primitive::Path { segments: hole }, black),
+            Shape::solid(None, Primitive::Circle { cx: 150.0, cy: 50.0, r: 20.0 }, black),
+        ];
+        let (length, closed) = cut_length(&export_dxf_cut(&doc));
+        assert!((length - 40.0 * std::f64::consts::PI).abs() < 0.1 && closed == 1, "{length} {closed}");
+
+        // Lines that merely cross are both kept.
+        doc.shapes = vec![half(10.0), Shape::solid(None, Primitive::Rect { x: 0.0, y: 40.0, width: 90.0, height: 20.0, rx: 0.0, ry: 0.0 }, black)];
+        let (length, _) = cut_length(&export_dxf_cut(&doc));
+        assert!((length - 460.0).abs() < 3.0, "{length}");
     }
 }
