@@ -176,18 +176,12 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
         let (x, y) = (i % w, i / w);
         x >= 2 && y >= 2 && x + 2 < w && y + 2 < h && [i - 2, i + 2, i - 2 * w, i + 2 * w].into_iter().any(|j| owner[j] == FREE)
     };
-    let uneven = |i: usize| [1, w].into_iter().map(|d| (0..3).map(|c| (px[i - d][c] + px[i + d][c] - 2.0 * px[i][c]).powi(2)).sum::<f32>()).sum::<f32>() as f64 / 6.0;
-    let astray = |i: usize| {
-        let g = &fields[owner[i] as usize];
-        let c = g.rgb_at(g.position(spot(i as u32, w)));
-        (0..3).map(|k| (c[k] - px[i][k] as f64).powi(2)).sum::<f64>() / 3.0
-    };
-    let near = (0..total).filter(|&i| owner[i] != FREE && border(i));
-    let sums = near.fold((0.0, 0.0, 1.0), |m, i| (m.0 + uneven(i), m.1 + astray(i), m.2 + 1.0));
-    let (ripple, stray) = ((sums.0 / sums.2).sqrt(), (sums.1 / sums.2).sqrt());
-    let rippled = limit > 8.0 || ripple > 2.5 || ripple > 1.6 && stray > 2.5;
+    let uneven = |i: usize| [1, w].into_iter().map(|d| (0..3).map(|c| (px[i - d][c] + px[i + d][c] - 2.0 * px[i][c]).powi(2)).sum::<f32>()).sum::<f32>() / 6.0;
+    let (seen, bent) = (0..total).filter(|&i| owner[i] != FREE && border(i)).fold((0usize, 0usize), |m, i| (m.0 + 1, m.1 + (uneven(i) > 1.5) as usize));
+    // Lines drawn on a gradient bend it as well, but only here and there.
+    let rippled = limit > 8.0 || bent * 100 > 43 * seen;
     if std::env::var("VZ_DEBUG").is_ok() {
-        eprintln!("gradients={} limit={limit} ripple={ripple:.2} stray={stray:.2}", fields.len());
+        eprintln!("gradients={} limit={limit} rippled={rippled} ({bent} of {seen})", fields.len());
     }
     // Spots next to a gradient in nearly its colour are such ripples too.
     if rippled {
