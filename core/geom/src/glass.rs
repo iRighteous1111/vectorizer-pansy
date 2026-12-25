@@ -1,4 +1,4 @@
-//! See-through surfaces: tinted glass, soft shadows, pale fills made with opacity.
+//! See-through surfaces: tinted glass, soft shadows, fading or pale fills made with opacity.
 //!
 //! The engine draws opaque shapes and leaves empty areas empty. A surface that is half
 //! transparent on purpose is neither, so it is given the colour it has on white paper. Only the
@@ -41,7 +41,7 @@ pub fn settle(img: &RasterImage) -> Cow<'_, RasterImage> {
     Cow::Owned(RasterImage { width: img.width, height: img.height, rgba: rows.concat().concat() })
 }
 
-/// Whether some area is evenly half transparent, which no edge is.
+/// Whether some area is evenly half transparent or slowly fading, which no edge is.
 pub fn has_glass(img: &RasterImage) -> bool {
     let (w, h) = (img.width as usize, img.height as usize);
     let alpha = |x: usize, y: usize| img.rgba[(y * w + x) * 4 + 3];
@@ -49,7 +49,9 @@ pub fn has_glass(img: &RasterImage) -> bool {
     for y in 1..h.saturating_sub(1) {
         for x in 1..w.saturating_sub(1) {
             let a = alpha(x, y);
-            let steady = |b: u8| a.abs_diff(b) <= 3;
+            // A surface that fades out changes slowly; even a very soft edge is steeper.
+            let slope = if (40..215).contains(&a) { 10 } else { 3 };
+            let steady = |b: u8| a.abs_diff(b) <= slope;
             if (16..240).contains(&a) && steady(alpha(x - 1, y)) && steady(alpha(x + 1, y)) && steady(alpha(x, y - 1)) && steady(alpha(x, y + 1)) {
                 count += 1;
             }

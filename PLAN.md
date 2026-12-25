@@ -42,7 +42,7 @@ Bunları yalnızca A değiştirir; değişiklik ayrı commit olur ve başlığı
 - `POST /api/images` gövde: dosyanın kendisi → `{image_id, width, height}`; aynı dosya aynı kimliği alır, son 4 dosya saklanır
 - `POST /api/jobs/vectorize` `{image_id, config}` → `{job_id}`; kimlik bilinmiyorsa 404, sayfa görseli yeniden yükler
 - `GET /api/jobs/{id}` → `{status: running|done|error, stage, percent, result, error}`
-- `POST /api/export` `{image_id, config, format: svg|pdf|dxf}` → dosya
+- `POST /api/export` `{image_id, config, format: svg|pdf|eps|dxf|png}` → dosya
 - İkisi de `image_id` yerine `image_base64` kabul eder. Hatalar `{error}` ile 400, 404 ya da 413 döner
 - `result`: `width, height, svg, svg_bytes, runtime_ms, stats, contours[]`
 - `contours[]`: `{id, d, fitted, axes: [[x0,y0,x1,y1]], turn, group, corners: [{x, y, sharp, radius}]}`
@@ -66,7 +66,10 @@ Shapes, Symmetry, Repeats, Regions).
 Bitti: soluk konturların kopması ve yanlış renge dönmesi, siyah/beyaz kırıntılar, birbirine çok yakın iki
 düz rengin (çıkartma beyazı ile kırık beyaz zemin) birleşmesi, büyük alanların kendi rengini alması,
 gürültülü kenarlarda fazla düğüm, deneme anahtarları ve kullanılmayan yapı ağının silinmesi
-(yalnızca tanı çıktısı veren `VZ_DEBUG` kaldı).
+(yalnızca tanı çıktısı veren `VZ_DEBUG` kaldı); saydam logoların düz grafik yoluna girmesi; doğrusal ve dairesel
+gradyanlar (`gradient.rs`), küçük yazılarda ortak ölçüm; yarı saydam ve solan yüzeyler (`glass.rs`, beyaz kâğıttaki
+renkleriyle çizilir); küçük ve JPEG logolarda düz grafik yolu; siyaha çok yakın tonların tek mürekkep sayılması;
+JPEG'de birkaç piksellik dış çizgiler ve saf beyaz/siyah; iç içe halkalarda boşluklar.
 
 Kalan:
 1. Genel yolda (çizgi film, fotoğraf) harflerin iç köşeleri, ör. "k", hâlâ yuvarlanabiliyor.
@@ -75,18 +78,19 @@ Kalan:
 4. Eski çizici (`fit.rs`, `optimize.rs`) yalnızca piksel art ve tam paletli görsellerde kullanılıyor; bunlar da
    yeni çiziciye geçince silinecek.
 
-Son ölçüm (`bench`, önceki sürüm → şimdi): kapsama hatası gerçek 0.0037 → 0.0029, sentetik 0.0016 → 0.0011;
-şekil tanıma 0.584 → 0.618; ortalama düğüm gerçek 46 → 84, sentetik 17 → 20.
+5. Kısa kenarı 40 pikselin altındaki, çok renkli ve sıkıştırılmış logolar (ör. 200×42 JPEG) hâlâ kötü.
+6. Gradyanın hem dönük hem farklı eksenli (elips) türleri tanınmıyor, bantlara bölünüyor.
+
+Son ölçüm (`bench`, `vector_graph_ai`, 25.12.2026): kapsama hatası gerçek 0.0023 → 0.0016, sentetik 0.0011 → 0.0006.
 
 ### B: Uygulama işleri (bu sırayla)
 Bitti: arayüzün logo, saydam PNG, fotoğraf, piksel art, çok küçük ve çok büyük görselle sınanması; büyük
 sonuçlarda akıcılık; düğüm görünümü; görseli bir kez yükleyen, testli API; ileri al, sekme tuşları (1-8),
 Shift ile ve renge göre çoklu bölge seçimi; dolu portta boş porta geçme; DXF boyutu ve eğri hassasiyeti;
-her dalda ve PR'da çalışan CI (derlenen `.exe` 14 gün saklanır).
+her dalda ve PR'da çalışan CI (derlenen `.exe` 14 gün saklanır); EPS ve saydam PNG çıktısı; gradyanların SVG, PDF
+ve EPS'ye yazılması (DXF'te orta renk); README ve ekran görüntüsü; sunucunun yabancı sitelere kapatılması.
 
-1. EPS ve saydam PNG çıktısı.
-2. DXF: bitişik şekillerin ortak kenarı iki kez yazılıyor; kesim için tek çizgi seçeneği.
-3. README ve ekran görüntüleri yeni arayüze göre güncellensin.
+1. DXF: bitişik şekillerin ortak kenarı iki kez yazılıyor; kesim için tek çizgi seçeneği.
 
 Arayüz kuralları: tek renk, siyaha yakın zemin, köşeleri yuvarlatılmamış dikdörtgenler, İngilizce
 etiketler, gereksiz düğme yok. Fit/100%/200%/400% düğmeleri, motor seçimi ve palet seçimi geri gelmeyecek.

@@ -1503,6 +1503,24 @@ mod tests {
         assert!(g.iter().all(|x| *x == g[0]));
     }
 
+    /// A panel that fades out towards the top looks like a gradient to white, and becomes one.
+    #[test]
+    fn fading_surfaces_become_gradients() {
+        let config = EngineConfig::default();
+        let mut img = render_cutout(120, 120, |x, y| {
+            ((20.0..100.0).contains(&x) && (10.0..110.0).contains(&y)).then_some(Rgba8::rgb(90, 0, 200))
+        });
+        for (i, p) in img.rgba.chunks_exact_mut(4).enumerate() {
+            let t = ((i / 120) as f32 - 10.0) / 100.0;
+            p[3] = (p[3] as f32 * (0.1 + 0.8 * t).clamp(0.0, 1.0)).round() as u8;
+        }
+        let doc = VectorGraphEngine.vectorize(&img, &config).unwrap();
+        let g = gradients(&doc);
+        assert_eq!((g.len(), doc.structural_stats().shape_count), (1, 1), "{:?}", fills(&doc));
+        let middle = g[0].color_at(g[0].position(Point::new(60.0, 60.0)));
+        assert!(middle.r.abs_diff(172) < 6 && middle.g.abs_diff(127) < 6 && middle.b.abs_diff(227) < 6, "{middle:?}");
+    }
+
     /// Tinted glass gets the colour it has on white paper, not its full colour, and no rim.
     #[test]
     fn see_through_surfaces_keep_their_look() {
