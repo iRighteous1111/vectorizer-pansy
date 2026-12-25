@@ -70,7 +70,9 @@ gürültülü kenarlarda fazla düğüm, deneme anahtarları ve kullanılmayan y
 gradyanlar (`gradient.rs`), küçük yazılarda ortak ölçüm; yarı saydam ve solan yüzeyler (`glass.rs`, beyaz kâğıttaki
 renkleriyle çizilir); küçük ve JPEG logolarda düz grafik yolu; siyaha çok yakın tonların tek mürekkep sayılması;
 JPEG'de birkaç piksellik dış çizgiler ve saf beyaz/siyah; iç içe halkalarda boşluklar; eliptik ve dönük gradyanlar,
-kenarsız birleşen gradyanların ayrılması, çok hafif ve çok dik gradyanlar; kenar çözücü yaklaşık iki kat hızlandı.
+kenarsız birleşen gradyanların ayrılması, çok hafif ve çok dik gradyanlar; kenar çözücü yaklaşık iki kat hızlandı; JPEG gürültüsünün gradyan sanılmaması
+(`fading`), kenar dalgalarının ve lekelerin temizlenmesi, kaybolan ince renkli parçaların geri gelmesi (`rescue_tints`),
+şekiller arasında ışık sızmaması (dikiş her boyda 0,9 piksel), AI temizliğinin karoları yan yana işlemesi.
 
 Kalan:
 1. Genel yolda (çizgi film, fotoğraf) harflerin iç köşeleri, ör. "k", hâlâ yuvarlanabiliyor.
@@ -81,7 +83,7 @@ Kalan:
 
 5. Kısa kenarı 40 pikselin altındaki, çok renkli ve sıkıştırılmış logolar (ör. 200×42 JPEG) hâlâ kötü.
 6. Serbest ışık gölge (üst üste binen birçok yarı saydam gradyan, ağ gradyanı) hâlâ bantlara bölünüyor.
-7. Doku ve ton dolu büyük görsellerde (fotoğraf gibi, 4 megapikselden büyük) genel yol yavaş: 4 megapiksel için yaklaşık 30 sn.
+7. Doku ve ton dolu büyük görsellerde (fotoğraf gibi) genel yol yavaş: 4 megapiksel için yaklaşık 12 sn.
 
 Son ölçüm (`bench`, `vector_graph_ai`, 25.12.2026): kapsama hatası gerçek 0.0023 → 0.0016, sentetik 0.0011 → 0.0006.
 
