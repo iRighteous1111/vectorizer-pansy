@@ -300,7 +300,7 @@ fn start(task: &Task, t: &Tile, s: usize, ids: &[u16]) -> Vec<f32> {
 /// Every cell belongs to one ink in the end: this slowly rising push away from mixtures decides
 /// where coverage inside a pixel goes when the data alone cannot.
 fn decide(it: usize) -> f32 {
-    0.07 * ((it as f32 - 120.0) / 60.0).clamp(0.0, 1.0)
+    0.07 * ((it as f32 - 40.0) / 40.0).clamp(0.0, 1.0)
 }
 
 /// Outline price for a unit contrast at the given noise level.
@@ -364,7 +364,7 @@ fn solve_pair_body(task: &Task, t: &Tile, s: usize, ap: &(isize, Vec<f32>), iter
             }
         }
         dual_step(&ub, &mut px, &mut py, fw, fh, sigma, lim);
-        if probe && it > 200 && u.iter().zip(&old).all(|(a, b)| (a - b).abs() < 0.001) {
+        if probe && it > 90 && u.iter().zip(&old).all(|(a, b)| (a - b).abs() < 0.001) {
             break;
         }
     }
@@ -410,11 +410,43 @@ fn solve(task: &Task, t: &Tile, s: usize, ap: &(isize, Vec<f32>), iterations: us
     if k == 1 {
         return (vec![ids[0]; n], vec![ids[0]; n], vec![[255, 0]; n]);
     }
-
-    if k == 2 {
-        return solve_pair(task, t, s, ap, iterations, [ids[0], ids[1]]);
+    // Only the part around the edges needs solving. Beyond it the inks just go on.
+    let inner = busy(task, t);
+    let part = match ids[..] {
+        [a, b] => solve_pair(task, &inner, s, ap, iterations, [a, b]),
+        _ => solve_many(task, &inner, s, ap, iterations, &ids),
+    };
+    if (inner.w, inner.h) == (t.w, t.h) {
+        return part;
     }
-    solve_many(task, t, s, ap, iterations, &ids)
+    let mut out: TileOut = (Vec::with_capacity(n), Vec::with_capacity(n), vec![[255, 0]; n]);
+    for y in 0..fh {
+        out.0.extend((0..fw).map(|x| task.guess[(t.y0 + y / s) * task.width + t.x0 + x / s]));
+    }
+    out.1.clone_from(&out.0);
+    let iw = inner.w * s;
+    for y in 0..inner.h * s {
+        let at = (y + (inner.y0 - t.y0) * s) * fw + (inner.x0 - t.x0) * s;
+        out.0[at..at + iw].copy_from_slice(&part.0[y * iw..(y + 1) * iw]);
+        out.1[at..at + iw].copy_from_slice(&part.1[y * iw..(y + 1) * iw]);
+        out.2[at..at + iw].copy_from_slice(&part.2[y * iw..(y + 1) * iw]);
+    }
+    out
+}
+
+/// The part of a tile that has all its edges, with some room around them.
+fn busy(task: &Task, t: &Tile) -> Tile {
+    let (mut x0, mut y0, mut x1, mut y1) = (t.w, t.h, 0, 0);
+    let at = |x: usize, y: usize| task.guess[(t.y0 + y) * task.width + t.x0 + x];
+    for y in 0..t.h {
+        for x in 0..t.w {
+            if x + 1 < t.w && at(x, y) != at(x + 1, y) || y + 1 < t.h && at(x, y) != at(x, y + 1) {
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 2), y1.max(y + 2));
+            }
+        }
+    }
+    let (x0, y0) = (x0.saturating_sub(MARGIN), y0.saturating_sub(MARGIN));
+    Tile { x0: t.x0 + x0, y0: t.y0 + y0, w: (x1 + MARGIN).min(t.w) - x0, h: (y1 + MARGIN).min(t.h) - y0 }
 }
 
 #[inline(always)]
@@ -522,7 +554,7 @@ fn solve_many_body(task: &Task, t: &Tile, s: usize, ap: &(isize, Vec<f32>), iter
         for q in 0..k {
             dual_step(&ub[q * n..(q + 1) * n], &mut px[q * m..(q + 1) * m], &mut py[q * m..(q + 1) * m], fw, fh, sigma, price[q]);
         }
-        if probe && it > 200 && u.iter().zip(&old).all(|(a, b)| (a - b).abs() < 0.0015) {
+        if probe && it > 90 && u.iter().zip(&old).all(|(a, b)| (a - b).abs() < 0.0015) {
             break;
         }
     }
