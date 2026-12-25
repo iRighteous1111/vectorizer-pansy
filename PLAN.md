@@ -75,12 +75,14 @@ kenarsız birleşen gradyanların ayrılması, çok hafif ve çok dik gradyanlar
 şekiller arasında ışık sızmaması (dikiş her boyda 0,9 piksel), AI temizliğinin karoları yan yana işlemesi;
 ince çizgilerin piksel lekesi değil çizgi olarak ölçülmesi (`lines.rs`: merkez hattı, her noktada genişlik, tek mürekkep;
 çizgi resimden çıkarılır, üstüne sivri uçlu dolu şekil olarak çizilir); küçük alanların ancak resmin piksellerine
-uyuyorsa birleştirilmesi (`Evidence`); keskinleştirmenin koyu çizgi yanında bıraktığı parlak kırıntılar (`settle_remains`).
+uyuyorsa birleştirilmesi (`Evidence`); keskinleştirmenin koyu çizgi yanında bıraktığı parlak kırıntılar (`settle_remains`);
+düz grafik yolunun sonucunun orijinalle karşılaştırılması (`engines/judge.rs`): hatalıysa resim genel yoldan da
+çizilir, hata × düğüm yarıya iniyorsa o seçilir; tek başına duran kısa ince çizgiler (kirpik, tırtık).
 
 Kalan:
 1. Genel yolda (çizgi film, fotoğraf) harflerin iç köşeleri, ör. "k", hâlâ yuvarlanabiliyor.
-2. Çok ince ve sık çizgiler (gitar telleri, sap parçaları) ve 10 pikselden kısa ince çizgiler (kaş, kirpik) hâlâ alan
-   olarak okunuyor, parçalı çıkabiliyor. Koyu zemindeki açık ince çizgiler de `lines.rs`'ye girmiyor.
+2. Çok ince ve sık çizgiler (gitar telleri, sap parçaları) ile başka çizgilere değen kısa ince çizgiler (kaş) hâlâ
+   alan olarak okunuyor, parçalı çıkabiliyor. Koyu zemindeki açık ince çizgiler de `lines.rs`'ye girmiyor.
 3. Düşük çözünürlüklü ve bozuk JPEG'lerde kalan fazla düğüm (ör. `fluent_rocket_lowres_q35`: 480 düğüm).
 4. Eski çizici (`fit.rs`, `optimize.rs`) yalnızca piksel art ve tam paletli görsellerde kullanılıyor; bunlar da
    yeni çiziciye geçince silinecek.
@@ -88,6 +90,8 @@ Kalan:
 5. Kısa kenarı 40 pikselin altındaki, çok renkli ve sıkıştırılmış logolar (ör. 200×42 JPEG) hâlâ kötü.
 6. Serbest ışık gölge (üst üste binen birçok yarı saydam gradyan, ağ gradyanı) hâlâ bantlara bölünüyor.
 7. Doku ve ton dolu büyük görsellerde (fotoğraf gibi) genel yol yavaş: 4 megapiksel için yaklaşık 12 sn.
+8. Düz yolda sticker gölgeleri kırıntılı çıkabiliyor; genel yolda ise kalın siyah çizginin kenarında gri saçak
+   kalabiliyor ve gradyanlar bantlanıyor.
 
 Son ölçüm (`bench`, `vector_graph_ai`, 25.12.2026): kapsama hatası gerçek 0.0023 → 0.0016, sentetik 0.0011 → 0.0006.
 

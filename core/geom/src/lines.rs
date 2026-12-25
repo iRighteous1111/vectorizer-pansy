@@ -440,7 +440,7 @@ pub fn take_lines(img: &RasterImage, palette: &Palette) -> (Vec<Line>, RasterIma
     let (start, least) = if cartoon { (9.0, 3.5) } else { (18.0, 7.0) };
     let found = spots(&pic, (0.9 * s) as f32, least);
     let mut traced = trace(&found, w, h, s, start);
-    traced.retain(|t| t.0.len() as f64 >= 6.0 * s);
+    traced.retain(|t| t.0.len() as f64 >= 5.0 * s);
     let measured = parallel(traced.len(), |k| measure(&pic, &traced[k].0, s));
 
     let inks: Vec<Rgba> = palette.colors.iter().map(|&c| rgb(c)).collect();
@@ -609,6 +609,23 @@ fn inner(m: &[Measured], s: f64) -> Vec<&Measured> {
     m.iter().step_by((m.len() / 60).max(1)).collect()
 }
 
+/// A short stroke of a pen, such as an eyelash: on one ground, swelling once and running out thin.
+/// The stem of a letter is as wide at its ends as in the middle.
+fn stroke(widths: &[f64], depths: &[f64], long: f64, apart: f64, e: f32, usual: f64, s: f64) -> bool {
+    let n = widths.len();
+    if n < 8 || long < (5.0 * s).max(4.0 * usual) || apart > 24.0 || e > 14.0 {
+        return false;
+    }
+    let part = |v: &[f64], a: usize, b: usize| median(&mut v[a..b.max(a + 1)].to_vec());
+    // How much the depth goes up and down beyond rising once and falling once.
+    let five: Vec<f64> = (0..5).map(|k| part(depths, k * n / 5, (k + 1) * n / 5)).collect();
+    let most = five.iter().copied().fold(0.0, f64::max);
+    let climbs = five.windows(2).map(|d| (d[1] - d[0]).abs()).sum::<f64>() - (2.0 * most - five[0] - five[4]);
+    let middle = part(widths, n / 3, 2 * n / 3);
+    let ends = [part(widths, 0, n / 8), part(widths, n - n / 8, n)];
+    climbs < 0.12 * most && ends[0].min(ends[1]) < 0.6 * middle && ends[0].max(ends[1]) < 1.15 * middle
+}
+
 /// Splits a traced line where it gets so wide that it is an area, or stops being a line.
 fn cut(pic: &Picture, m: &[Measured], met: [bool; 2], palette: &Palette, solid: &[usize], blur: f64, s: f64, gate: f32, joined: f64) -> Vec<Piece> {
     let Some((ink, _)) = find_ink(&inner(m, s), palette, solid, blur) else { return Vec::new() };
@@ -745,8 +762,8 @@ fn cut(pic: &Picture, m: &[Measured], met: [bool; 2], palette: &Palette, solid: 
                 [0, 1].map(|q| (median_colour(&near.iter().map(|f| f[q].0).collect::<Vec<_>>()), fill[k][q].1))
             })
             .collect();
-        let mut all: Vec<f64> = half.iter().map(|h| h[0] + h[1]).collect();
-        let usual = median(&mut all);
+        let all: Vec<f64> = half[spare[0]..half.len() - spare[1]].iter().map(|h| h[0] + h[1]).collect();
+        let usual = median(&mut half.iter().map(|h| h[0] + h[1]).collect::<Vec<_>>());
         let mut deep: Vec<f64> =
             part.iter().map(|x| (luma(x.sides[0].ground).min(luma(x.sides[1].ground)) - luma(x.core)) as f64).collect();
         // Letters and grain are full of short, winding, spotty valleys.
@@ -756,11 +773,22 @@ fn cut(pic: &Picture, m: &[Measured], met: [bool; 2], palette: &Palette, solid: 
         let spotty = jumps.iter().sum::<f64>() / jumps.len().max(1) as f64;
         let bends: Vec<Point> = part.iter().step_by(2 * gauge).map(|x| x.p).collect();
         let turn = bends.windows(3).map(|p| contour::angle_between(sub(p[1], p[0]), sub(p[2], p[1]))).sum::<f64>() * s / long.max(1.0);
+        let part_depths = deep.clone();
         let depth = median(&mut deep);
         // On one and the same ground a line shares no edges with anything.
         let mut apart: Vec<f64> = part.iter().map(|x| gap(x.sides[0].ground, x.sides[1].ground) as f64).collect();
         let most = if median(&mut apart) < 24.0 { 1.2 * WIDE } else { THIN };
-        if usual > most * s || spotty > 0.21 * depth || turn > 0.13 || long.max(if long > 5.0 * s { joined } else { 0.0 }) < (9.0 * s).max(6.5 * usual) || median(&mut deep) < gate as f64 || e > 24.0 {
+        if usual > most * s || turn > 0.13 || depth < gate as f64 || e > 24.0 {
+            continue;
+        }
+        // A short one must lie by itself on open ground: not run into anything, nor be the gap
+        // inside a ring.
+        let open = |x: &&Measured| {
+            [1.0, -1.0].iter().zip(&x.sides).all(|(q, d)| gap(pic.at(add(x.p, mul(x.n, q * (d.shoulder + 2.5 * s)))), d.ground) < 24.0)
+        };
+        let alone = from == 0 && to == n - 1 && !met[0] && !met[1] && part.iter().filter(open).count() * 4 >= 3 * part.len();
+        let reaching = long.max(if long > 5.0 * s { joined } else { 0.0 }) >= (9.0 * s).max(6.5 * usual);
+        if !(reaching && spotty <= 0.21 * depth || alone && stroke(&all, &part_depths, long, median(&mut apart), e, usual, s)) {
             continue;
         }
         let end = |edge: bool, met: bool| if edge && !met { End::Point } else { End::Under };
@@ -1099,5 +1127,24 @@ impl Line {
         }
         turn(*other.last()?.last()?, start, self.ends[0], &mut segments);
         Some(FittedEdge { start, segments })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lash_is_a_stroke_and_a_stem_is_not() {
+        let along = |f: &dyn Fn(f64) -> f64| (0..=28).map(|k| f(k as f64 / 28.0)).collect::<Vec<f64>>();
+        let swell = |t: f64| (std::f64::consts::PI * t).sin().max(0.0);
+        let (lash, deep) = (along(&|t| 1.4 * swell(t)), along(&|t| 150.0 * swell(t)));
+        let test = |widths: &[f64], depths: &[f64], long: f64, apart: f64| stroke(widths, depths, long, apart, 5.0, 1.0, 1.0);
+        assert!(test(&lash, &deep, 7.0, 0.0));
+        // As wide at the ends as in the middle; dotted; round; between two grounds.
+        assert!(!test(&along(&|_| 1.4), &deep, 7.0, 0.0));
+        assert!(!test(&lash, &along(&|t| 100.0 + 50.0 * (12.6 * t).cos()), 7.0, 0.0));
+        assert!(!test(&lash, &deep, 3.0, 0.0));
+        assert!(!test(&lash, &deep, 7.0, 60.0));
     }
 }

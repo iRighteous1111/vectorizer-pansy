@@ -1,3 +1,4 @@
+mod judge;
 pub mod open_vectorizer_engine;
 pub mod vtracer_engine;
 
@@ -33,10 +34,22 @@ pub fn prepare_with_progress(
     progress: ProgressFn<'_>,
 ) -> Result<Prepared, EngineError> {
     progress("Analyzing image", 8);
-    // Flat artwork is measured exactly; cleanup networks would only smear it.
-    if let Some(p) = VectorGraphEngine.prepare_flat(image, config, Some(progress)) {
-        return Ok(p);
+    // Flat artwork is measured exactly; cleanup networks would only smear it. A drawing with shading
+    // or thin lines can pass for flat, so the result is held against the picture: when it is off,
+    // the picture is also read the general way and the closer of the two is kept.
+    let flat = VectorGraphEngine.prepare_flat(image, config, Some(progress));
+    let Some(flat) = flat else { return prepare_general(image, config, progress) };
+    let Some(first) = judge::judge(image, &flat, config).filter(|v| !v.trusted()) else { return Ok(flat) };
+    let general = prepare_general(image, config, progress)?;
+    let second = judge::judge(image, &general, config);
+    if std::env::var("VZ_DEBUG").is_ok() {
+        eprintln!("doubted: flat {first:?}, general {second:?}");
     }
+    Ok(if second.is_some_and(|v| v.beats(&first)) { general } else { flat })
+}
+
+/// Any other picture: cleaned up where it is damaged, then read by its areas and lines.
+fn prepare_general(image: &RasterImage, config: &EngineConfig, progress: ProgressFn<'_>) -> Result<Prepared, EngineError> {
     progress("Analyzing image quality", 12);
     let (cleaned, outcome) = preprocess_image(image, config);
     if outcome.ran_model {
