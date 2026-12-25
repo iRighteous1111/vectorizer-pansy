@@ -39,6 +39,7 @@ fn write_paint_attrs(
     fill: Option<&FillStyle>,
     fill_rule: FillRule,
     stroke: Option<&StrokeStyle>,
+    seam: bool,
     gradients: &[&Gradient],
 ) {
     match fill {
@@ -79,7 +80,8 @@ fn write_paint_attrs(
                 fmt_num(st.color.a as f64 / 255.0)
             );
         }
-        out.push_str(" stroke-linecap=\"round\" stroke-linejoin=\"round\"");
+        // A round end would stick out where a seam meets the outer edge.
+        out.push_str(if seam { " stroke-linejoin=\"round\"" } else { " stroke-linecap=\"round\" stroke-linejoin=\"round\"" });
     }
 }
 
@@ -158,6 +160,11 @@ pub(crate) fn gradients_of(doc: &VectorDocument) -> Vec<&Gradient> {
     all
 }
 
+/// Whether some outline is drawn with this gradient.
+pub(crate) fn strokes_with(doc: &VectorDocument, g: &Gradient) -> bool {
+    doc.shapes.iter().any(|s| s.stroke.as_ref().is_some_and(|st| st.gradient.as_ref() == Some(g)))
+}
+
 fn write_gradient(out: &mut String, k: usize, g: &Gradient) {
     let (tag, place) = match g.kind {
         GradientKind::Linear { from, to } => (
@@ -195,7 +202,7 @@ fn write_shape(out: &mut String, shape: &Shape, gradients: &[&Gradient]) {
         .unwrap_or_default();
 
     let mut paint = String::new();
-    write_paint_attrs(&mut paint, shape.fill.as_ref(), shape.fill_rule, shape.stroke.as_ref(), gradients);
+    write_paint_attrs(&mut paint, shape.fill.as_ref(), shape.fill_rule, shape.stroke.as_ref(), shape.is_seam_underlay(), gradients);
 
     match &shape.primitive {
         Primitive::Circle { cx, cy, r } => {
@@ -614,6 +621,16 @@ mod tests {
         assert!(export_svg(&doc).contains("cx=\"0\" cy=\"0\" r=\"40\" gradientTransform=\"translate(30 60) rotate(90) scale(1 0.2500)\""));
         let placed = "0.000000 1.000000 -0.250000 0.000000 30 60 cm\n/Sh0 sh";
         assert!(String::from_utf8_lossy(&export_pdf(&doc)).contains(placed) && export_eps(&doc).contains(placed));
+
+        // An outline can have a gradient as well; print formats take it from a pattern, which is
+        // placed on the page and so upside down.
+        let FillStyle::Gradient(rings) = doc.shapes[0].fill.clone().unwrap() else { unreachable!() };
+        doc.shapes[0].stroke = Some(StrokeStyle { color: red, width: 2.0, gradient: Some(rings) });
+        assert!(export_svg(&doc).contains("stroke=\"url(#gradient_0)\""));
+        let at = "[0.000000 -1.000000 -0.250000 -0.000000 30 40]";
+        let (pdf, eps) = (String::from_utf8_lossy(&export_pdf(&doc)).into_owned(), export_eps(&doc));
+        assert!(pdf.contains(&format!("/Matrix {at}")) && pdf.contains("/Pattern CS /P0 SCN"), "{pdf}");
+        assert!(eps.contains(&format!("{at} makepattern def")) && eps.contains("/Pattern CS /P0 SCN"));
 
         let empty = Gradient { kind: across, stops: Vec::new() };
         doc.shapes[0].fill = Some(FillStyle::Gradient(empty));

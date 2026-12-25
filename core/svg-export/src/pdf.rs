@@ -112,20 +112,26 @@ pub(crate) fn shading(g: &Gradient) -> String {
     format!("<< /ShadingType {kind} /ColorSpace /DeviceRGB /Coords [{coords}] /Function {function} /Extend [true true] >>")
 }
 
-/// The operator that moves, turns and squashes the circles of a radial shading into place.
-fn placing(g: &Gradient) -> String {
-    let GradientKind::Radial { center, ratio, angle, .. } = g.kind else { return String::new() };
+/// Matrix that moves, turns and squashes the circles of a radial shading into place.
+fn place(g: &Gradient) -> [f64; 6] {
+    let GradientKind::Radial { center, ratio, angle, .. } = g.kind else { return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] };
     let (sin, cos) = angle.to_radians().sin_cos();
-    format!("{cos:.6} {sin:.6} {:.6} {:.6} {} {} cm\n", -sin * ratio, cos * ratio, fmt(center.x), fmt(center.y))
+    [cos, sin, -sin * ratio, cos * ratio, center.x, center.y]
+}
+
+fn placing(g: &Gradient) -> String {
+    let [a, b, c, d, e, f] = place(g);
+    if matches!(g.kind, GradientKind::Linear { .. }) { String::new() } else { format!("{a:.6} {b:.6} {c:.6} {d:.6} {} {} cm\n", fmt(e), fmt(f)) }
+}
+
+/// The same for a pattern, which starts from the page and not from the flipped drawing on it.
+pub(crate) fn pattern_matrix(g: &Gradient, page_height: f64) -> String {
+    let [a, b, c, d, e, f] = place(g);
+    format!("[{a:.6} {:.6} {c:.6} {:.6} {} {}]", -b, -d, fmt(e), fmt(page_height - f))
 }
 
 fn write_pdf_shape(out: &mut String, shape: &Shape, gradients: &[&Gradient]) {
     let has_fill = shape.fill.is_some();
-    // PDF cannot stroke with a shading. The only strokes that ask for one hide seams, and a plain
-    // colour would show instead.
-    if shape.is_seam_underlay() && shape.stroke.as_ref().is_some_and(|st| st.gradient.is_some()) {
-        return;
-    }
     let has_stroke = shape.stroke.is_some();
     if !has_fill && !has_stroke {
         return;
@@ -136,8 +142,14 @@ fn write_pdf_shape(out: &mut String, shape: &Shape, gradients: &[&Gradient]) {
         push_rgb(out, "rg", c);
     }
     if let Some(st) = &shape.stroke {
-        push_rgb(out, "RG", st.color);
-        let _ = writeln!(out, "{} w 1 J 1 j", fmt(st.width));
+        // A stroke takes its gradient from a pattern.
+        match st.gradient.as_ref().and_then(|g| gradients.iter().position(|x| *x == g)) {
+            Some(k) => {
+                let _ = writeln!(out, "/Pattern CS /P{k} SCN");
+            }
+            None => push_rgb(out, "RG", st.color),
+        }
+        let _ = writeln!(out, "{} w {} J 1 j", fmt(st.width), !shape.is_seam_underlay() as u8);
     }
     let start = out.len();
     match &shape.primitive {
@@ -278,9 +290,12 @@ pub fn export_pdf(doc: &VectorDocument) -> Vec<u8> {
     offsets[2] = pdf.len();
     pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
 
-    let shadings: String =
-        crate::gradients_of(doc).iter().enumerate().map(|(k, g)| format!("/Sh{k} {} ", shading(g))).collect();
-    let resources = if shadings.is_empty() { String::new() } else { format!("/Shading << {shadings}>> ") };
+    let gradients = crate::gradients_of(doc);
+    let shadings: String = gradients.iter().enumerate().map(|(k, g)| format!("/Sh{k} {} ", shading(g))).collect();
+    let pattern = |(k, g): (usize, &&Gradient)| format!("/P{k} << /PatternType 2 /Shading {} /Matrix {} >> ", shading(g), pattern_matrix(g, h));
+    let patterns: String = gradients.iter().enumerate().filter(|g| crate::strokes_with(doc, g.1)).map(pattern).collect();
+    let resources = [("Shading", shadings), ("Pattern", patterns)].into_iter().filter(|r| !r.1.is_empty());
+    let resources: String = resources.map(|(name, all)| format!("/{name} << {all}>> ")).collect();
     offsets[3] = pdf.len();
     pdf.extend_from_slice(
         format!(

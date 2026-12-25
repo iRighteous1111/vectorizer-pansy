@@ -97,12 +97,17 @@ fn isolated_loop<'a>(vg: &'a VectorGraph, region: &Region) -> Option<&'a GraphEd
     (e.is_closed && !e.touches_border).then_some(e)
 }
 
-/// Turns regions and their fitted contours into output shapes, back to front.
+/// Width of the seam underlay in pixels of the picture.
+const SEAM: f64 = 0.9;
+
+/// Turns regions and their fitted contours into output shapes, back to front. `pixel` is the size
+/// of a pixel of the picture in the units of the graph.
 fn build_shapes(
     vg: &VectorGraph,
     fitted: &[FittedEdge],
     palette: &Palette,
     is_pixel_mode: bool,
+    pixel: f64,
     primitive: impl Fn(&Region) -> Option<Primitive> + Sync,
 ) -> Vec<Shape> {
     // Which regions border each edge: a region may extend underneath every neighbour painted
@@ -157,7 +162,7 @@ fn build_shapes(
                     primitive: Primitive::Path { segments: seam },
                     fill: None,
                     fill_rule: FillRule::NonZero,
-                    stroke: Some(StrokeStyle { color, width: 0.9, gradient: gradient.map(|g| g.1.clone()) }),
+                    stroke: Some(StrokeStyle { color, width: SEAM * pixel, gradient: gradient.map(|g| g.1.clone()) }),
                 });
             }
         }
@@ -391,7 +396,7 @@ fn solve_contours(
         doc.background = palette.background_idx.map(|b| palette.colors[b]);
     }
     let edges: Vec<FittedEdge> = fits.iter().map(|f| f.0.clone()).collect();
-    doc.shapes = build_shapes(vg, &edges, palette, false, |region| {
+    doc.shapes = build_shapes(vg, &edges, palette, false, reduce, |region| {
         let e = isolated_loop(vg, region)?;
         solved.get(slot[e.id])?.primitive.clone()
     });
@@ -648,7 +653,7 @@ impl VectorGraphEngine {
             let prim = fit_whole_primitive(&region.outer.points, local_tol, is_pixel_mode)?;
             Some(if is_pixel_mode { prim } else { refine_primitive(image, prim, fg_color, bg_ref) })
         };
-        doc.shapes = build_shapes(&vg, &fitted_edges, &palette, is_pixel_mode, refine);
+        doc.shapes = build_shapes(&vg, &fitted_edges, &palette, is_pixel_mode, 1.0, refine);
         doc.contours = describe_edges(&fitted_edges, &vg);
 
         Ok(Prepared::Drawn(doc))
@@ -1492,6 +1497,9 @@ mod tests {
         let config = EngineConfig::default();
         let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("two gradients").draw(&config);
         assert_eq!((gradients(&doc).len(), doc.structural_stats().shape_count), (2, 2), "{:?}", fills(&doc));
+        // The seam between them is backed by a stroke in the gradient of the lower one.
+        let seam = doc.shapes.iter().find(|s| s.is_seam_underlay()).and_then(|s| s.stroke.clone()).expect("a seam");
+        assert!((seam.width - 0.9).abs() < 1e-9 && seam.gradient.as_ref() == Some(gradients(&doc)[0]), "{seam:?}");
         for (p, want) in [((160.0, 60.0), blend(blue, sky, 0.875)), ((160.0, 140.0), blend(blue, navy, 0.875))] {
             let at = Point::new(p.0, p.1);
             let near = |g: &&ir::Gradient| {

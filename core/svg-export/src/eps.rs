@@ -1,4 +1,4 @@
-use crate::pdf::{page_content, shading};
+use crate::pdf::{page_content, pattern_matrix, shading};
 use ir::VectorDocument;
 
 /// The PDF drawing operators in PostScript. PDF keeps separate colours for filling and stroking,
@@ -12,7 +12,8 @@ const PROLOG: &str = "\
 /fc[0 0 0]def /sc[0 0 0]def
 /rg{3 array astore /fc exch def}bind def /RG{3 array astore /sc exch def}bind def
 /f{fc aload pop setrgbcolor fill}bind def /f*{fc aload pop setrgbcolor eofill}bind def
-/S{sc aload pop setrgbcolor stroke}bind def /n{newpath}bind def
+/CS{pop}bind def /SCN{load /sc exch def}bind def
+/S{sc type/dicttype eq{sc setpattern}{sc aload pop setrgbcolor}ifelse stroke}bind def /n{newpath}bind def
 /W{clip}bind def /W*{eoclip}bind def /sh{load shfill}bind def
 /B{gsave f grestore S}bind def /B*{gsave f* grestore S}bind def
 ";
@@ -21,7 +22,10 @@ const PROLOG: &str = "\
 pub fn export_eps(doc: &VectorDocument) -> String {
     let (w, h) = (doc.width.max(1.0), doc.height.max(1.0));
     let gradients = crate::gradients_of(doc);
-    let shadings: String = gradients.iter().enumerate().map(|(k, g)| format!("/Sh{k} {} def\n", shading(g))).collect();
+    let mut shadings: String = gradients.iter().enumerate().map(|(k, g)| format!("/Sh{k} {} def\n", shading(g))).collect();
+    for (k, g) in gradients.iter().enumerate().filter(|g| crate::strokes_with(doc, g.1)) {
+        shadings += &format!("/P{k} << /PatternType 2 /Shading Sh{k} >> {} makepattern def\n", pattern_matrix(g, h));
+    }
     // Shadings came with the third version of the language.
     let level = if gradients.is_empty() { 2 } else { 3 };
     format!(
@@ -30,7 +34,7 @@ pub fn export_eps(doc: &VectorDocument) -> String {
          %%Page: 1 1\n{}showpage\nend\n%%EOF\n",
         w.ceil(),
         h.ceil(),
-        40 + gradients.len(),
+        40 + 2 * gradients.len(),
         page_content(doc),
     )
 }
