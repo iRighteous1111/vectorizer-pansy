@@ -6,7 +6,7 @@
 
 | Crate | Version | License (SPDX) | Purpose |
 | --- | --- | --- | --- |
-| `resvg` (incl. `usvg`, `tiny-skia`) | `>= 0.45` | `MIT OR Apache-2.0` | SVG parsing and rasterization for the benchmark, synthetic data generation and PNG export |
+| `resvg` (incl. `usvg`, `tiny-skia`) | `>= 0.45` | `MIT OR Apache-2.0` | SVG parsing and rasterization for the benchmark, synthetic data generation, PNG export and checking a drawing against its picture |
 | `vtracer` | `1.0.x` | `MIT OR Apache-2.0` | Faz 1 baseline engine (stacked & cutout/mosaic) and photo fallback |
 | `png2svg-core` (`vardirhq/open-vectorizer`) | `0.1.0` (git `main`) | `MIT` | Faz 1 baseline engine with sub-pixel coverage and primitive output |
 | `tiny_http` | `0.12.x` | `MIT OR Apache-2.0` | Local Web UI HTTP server (`app`) |
