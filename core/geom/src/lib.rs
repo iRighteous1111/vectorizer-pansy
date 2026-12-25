@@ -1531,6 +1531,25 @@ mod tests {
         }
     }
 
+    /// A grey outline between a dark sign and white paper has just the colour a blurred edge
+    /// between them would have. Ripple in a compressed picture may not make it one.
+    #[test]
+    fn rippled_grey_outline_is_kept() {
+        let config = EngineConfig::default();
+        let mut img = render_cutout(160, 160, |x, y| {
+            let r = (x - 80.0).abs().max((y - 80.0).abs()).max(((x - 80.0).abs() + (y - 80.0).abs()) * 0.75);
+            Some(if r < 60.0 { Rgba8::rgb(60, 58, 72) } else if r < 64.5 { Rgba8::rgb(204, 204, 204) } else { Rgba8::rgb(255, 255, 255) })
+        });
+        for (i, p) in img.rgba.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i % 160, i / 160);
+            let ripple = if (190..220).contains(&p[0]) { [7, 0, -7, 0][(x + y) % 4] } else { [1, -1, 2, 0][(x * 3 + y) % 4] };
+            (0..3).for_each(|c| p[c] = (p[c] as i32 + ripple).clamp(0, 255) as u8);
+        }
+        let doc = VectorGraphEngine.prepare_flat(&img, &config, None).expect("flat artwork").draw(&config);
+        let grey = |c: &String| Rgba8::from_hex(c).is_some_and(|c| c.r.abs_diff(204) < 8 && c.b.abs_diff(204) < 8);
+        assert!(fills(&doc).iter().any(grey), "{:?}", fills(&doc));
+    }
+
     /// What is painted over a gradient must keep clear of everything else in the picture: thin
     /// strokes without a calm inside, and small spots in one of the gradient's own colours.
     #[test]

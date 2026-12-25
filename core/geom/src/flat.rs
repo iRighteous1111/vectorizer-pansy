@@ -548,6 +548,23 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, Lab
     let compressed = hist[1..=8].iter().sum::<usize>() * 20 > calm;
     if compressed {
         merge_echoes(&mut seed, &col, &labs, &core, w, h);
+        let known = col.len();
+        for (area, c) in rippled_areas(&px, &seed, &range, t_core, w, h) {
+            let near = |k: &usize| d2(work(col[*k], 1.0), work(c, 1.0)) < 40.0 * 40.0;
+            // Next to an ink that is known already, it is only that ink's ripple.
+            if (0..known).any(|k| near(&k)) {
+                continue;
+            }
+            let k = (known..col.len()).find(near).unwrap_or(col.len());
+            if k == col.len() {
+                if k >= 48 {
+                    break;
+                }
+                col.push(c);
+                labs.push(lab(c));
+            }
+            area.iter().for_each(|&i| seed[i] = k as u16);
+        }
     }
 
     // Gradients: calm neighbours that belong to different inks without an edge in between.
@@ -1434,6 +1451,40 @@ fn stroke_ink(comp: &[usize], seed: &[u16], px: &[C3], fill: u16, peak: C3, col:
         let true_step = (mid(c + 1) / width) as f32;
         (f[c] + true_step.clamp(-1.8 * dir[c].abs() - 4.0, 1.8 * dir[c].abs() + 4.0)).clamp(0.0, 255.0)
     }))
+}
+
+/// Outlines a few pixels wide have no calm inside in a compressed picture: the ripple of both
+/// edges meets there. Still, no blurred edge stays that even over a whole area.
+fn rippled_areas(px: &[C3], seed: &[u16], range: &[u8], t_core: f32, w: usize, h: usize) -> Vec<(Vec<usize>, C3)> {
+    let open = |i: usize| seed[i] == NONE && range[i] as f32 <= 2.5 * t_core;
+    let mut seen = vec![false; px.len()];
+    let mut areas = Vec::new();
+    for s in 0..px.len() {
+        if seen[s] || !open(s) {
+            continue;
+        }
+        seen[s] = true;
+        let mut area = vec![s];
+        let mut q = 0;
+        while q < area.len() {
+            let i = area[q];
+            q += 1;
+            let (x, y) = (i % w, i / w);
+            for j in [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)].into_iter().flatten() {
+                if !seen[j] && open(j) && (0..3).all(|c| (px[i][c] - px[j][c]).abs() <= 1.5 * t_core) {
+                    seen[j] = true;
+                    area.push(j);
+                }
+            }
+        }
+        if area.len() >= 40 {
+            let n = area.len() as f32;
+            let mean = std::array::from_fn(|c| area.iter().map(|&i| px[i][c]).sum::<f32>() / n);
+            areas.push((area, mean));
+        }
+    }
+    areas.sort_by_key(|a| (std::cmp::Reverse(a.0.len()), a.0[0]));
+    areas
 }
 
 /// Noise around pure white cannot go above 255, so the average of white paper comes out grey, and
