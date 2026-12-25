@@ -222,19 +222,7 @@ fn explain_at(p: C3, near: &Near, col: &[C3], vary: f32) -> (u16, f32, f32, u16)
 /// its own colours and from the blends its edges make. `None` when parts are see-through on
 /// purpose (glass, soft shadows): those are no mixture of an ink and nothing.
 fn matte_for(img: &RasterImage) -> Option<C3> {
-    let (w, h) = (img.width as usize, img.height as usize);
-    let alpha = |x: usize, y: usize| img.rgba[(y * w + x) * 4 + 3];
-    let mut veil = 0usize;
-    for y in 1..h - 1 {
-        for x in 1..w - 1 {
-            let a = alpha(x, y);
-            let steady = |b: u8| a.abs_diff(b) <= 3;
-            if (16..240).contains(&a) && steady(alpha(x - 1, y)) && steady(alpha(x + 1, y)) && steady(alpha(x, y - 1)) && steady(alpha(x, y + 1)) {
-                veil += 1;
-            }
-        }
-    }
-    if veil > (w * h / 2000).max(12) {
+    if crate::glass::has_glass(img) {
         return None;
     }
     let mut bins: crate::HashMap<u32, u32> = Default::default();

@@ -1,6 +1,7 @@
 pub mod contour;
 pub mod fit;
 pub mod flat;
+mod glass;
 pub mod gradient;
 pub mod graph;
 pub mod near;
@@ -466,6 +467,7 @@ impl VectorGraphEngine {
         config: &EngineConfig,
         progress: Option<ProgressFn<'_>>,
     ) -> Option<Prepared> {
+        let image = &*glass::settle(image);
         if image.exact_palette_size(64).is_some() {
             return None;
         }
@@ -482,6 +484,7 @@ impl VectorGraphEngine {
         config: &EngineConfig,
         progress: Option<ProgressFn<'_>>,
     ) -> Result<Prepared, EngineError> {
+        let image = &*glass::settle(image);
         let st = if config.profile == "pixel"
             || image.width == 0
             || image.height == 0
@@ -1498,6 +1501,34 @@ mod tests {
         let g = gradients(&doc);
         assert_eq!((g.len(), doc.structural_stats().shape_count), (14, 14), "{:?}", fills(&doc));
         assert!(g.iter().all(|x| *x == g[0]));
+    }
+
+    /// Tinted glass gets the colour it has on white paper, not its full colour, and no rim.
+    #[test]
+    fn see_through_surfaces_keep_their_look() {
+        let config = EngineConfig::default();
+        let mut img = render_cutout(140, 100, |x, y| {
+            let glass = (x - 45.0).hypot(y - 50.0) < 30.0;
+            let solid = (90.0..125.0).contains(&x) && (30.0..70.0).contains(&y);
+            if glass { Some(Rgba8::rgb(200, 0, 0)) } else { solid.then_some(Rgba8::rgb(0, 0, 160)) }
+        });
+        for (i, p) in img.rgba.chunks_exact_mut(4).enumerate() {
+            if i % 140 < 80 {
+                p[3] = (p[3] as f32 * 0.4).round() as u8;
+            }
+        }
+        let flat = VectorGraphEngine.prepare_flat(&img, &config, None).expect("flat artwork").draw(&config);
+        let any = VectorGraphEngine.prepare(&img, &config, None).unwrap().draw(&config);
+        for doc in [flat, any] {
+            assert!(doc.background.is_none());
+            let mut used = fills(&doc);
+            used.sort();
+            let near = |c: &str, want: [u8; 3]| {
+                let c = Rgba8::from_hex(c).unwrap();
+                c.r.abs_diff(want[0]).max(c.g.abs_diff(want[1])).max(c.b.abs_diff(want[2])) <= 4
+            };
+            assert!(used.len() == 2 && near(&used[0], [0, 0, 160]) && near(&used[1], [233, 153, 153]), "{used:?}");
+        }
     }
 
     /// What is painted over a gradient must keep clear of everything else in the picture: thin
