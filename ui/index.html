@@ -113,6 +113,7 @@
     <button data-save="pdf" disabled>PDF</button>
     <button data-save="eps" disabled>EPS</button>
     <button data-save="dxf" disabled>DXF</button>
+    <button data-save="dxf-cut" disabled title="For cutters and plotters: an edge shared by two shapes is written once">DXF cut</button>
     <button data-save="png" disabled>PNG</button>
   </div>
 </header>
@@ -392,8 +393,8 @@ function show(result, numbering) {
 }
 
 async function save(format) {
-  const target = name + "." + format;
-  $("#status").textContent = "Exporting " + format.toUpperCase();
+  const target = name + "." + format.split("-").reverse().join(".");
+  $("#status").textContent = "Exporting " + format.toUpperCase().replace("-", " ");
   try {
     const file = await (await ask("/api/export", { format })).blob();
     const a = document.createElement("a");

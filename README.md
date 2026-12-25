@@ -21,7 +21,7 @@ If Windows says *"Windows protected your PC"*, click **More info**, then **Run a
 | Small or compressed JPEGs of logos | Usable, but very small print can be lost |
 | Cartoons and line art | Continuous outlines, thin lines as strokes |
 | Photos | A posterised look with thousands of shapes |
-| Gradients | Linear and radial ones stay real gradients; free-form shading becomes steps of flat colour |
+| Gradients | Linear, round and elliptical ones stay real gradients, also where several meet; very free shading becomes steps of flat colour |
 
 A larger, cleaner original always gives a better result.
 
@@ -41,6 +41,7 @@ Keys: `1` to `8` switch tabs, `Ctrl+Z` undoes, `Ctrl+Y` redoes. Scroll to zoom, 
 ```bash
 vectorizer-app vectorize logo.png -o logo.svg
 vectorizer-app vectorize logo.png -o logo.dxf          # the format follows the file name
+vectorizer-app vectorize logo.png -o logo.dxf --format dxf-cut   # shared edges once, for cutters
 vectorizer-app batch ./images -o ./vectors --format eps
 vectorizer-app serve --port 8080 --no-open
 ```

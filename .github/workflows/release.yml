@@ -21,13 +21,13 @@ jobs:
 
       - name: Run workspace tests
         shell: pwsh
-        run: cargo test --workspace
+        run: cargo test --workspace --locked --release
 
       - name: Build standalone Windows executable
         shell: pwsh
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo build --release -p vectorizer-app
+        run: cargo build --release --locked -p vectorizer-app
 
       - name: Package Windows ZIP
         shell: pwsh
@@ -35,6 +35,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
           Copy-Item target/release/vectorizer-app.exe dist/stage/Vectorizer.exe
           Copy-Item LICENSE dist/stage/LICENSE.txt
+          Copy-Item LICENSES.md dist/stage/THIRD-PARTY-LICENSES.md
           Compress-Archive -Path dist/stage/* -DestinationPath dist/vectorizer-pansy-windows-x64.zip -Force
 
       - name: Publish GitHub Release
@@ -48,7 +49,7 @@ jobs:
             '## Windows Download',
             '1. Download **vectorizer-pansy-windows-x64.zip** below and extract it.',
             '2. Double-click **Vectorizer.exe** — your browser will open automatically.',
-            '3. Drop a PNG, JPG, or WEBP image (or press `Ctrl+V`) and export to SVG, PDF, or DXF.',
+            '3. Drop a PNG, JPG, or WEBP image (or press `Ctrl+V`) and save it as SVG, PDF, EPS, DXF or PNG.',
             '',
             '*No Rust or extra dependencies required — the Web UI and local AI models are bundled inside `Vectorizer.exe`.*'
           ) -join "`n"

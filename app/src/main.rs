@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use svg_export::{export_dxf, export_eps, export_pdf, export_svg, path_data};
+use svg_export::{export_dxf, export_dxf_cut, export_eps, export_pdf, export_svg, path_data};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 
 const INDEX_HTML: &str = include_str!("../../ui/index.html");
@@ -407,9 +407,10 @@ fn resolve_export_format(fmt_arg: &str, out_path: Option<&Path>) -> Result<&'sta
         "svg" => Ok("svg"),
         "pdf" => Ok("pdf"),
         "dxf" => Ok("dxf"),
+        "dxf-cut" => Ok("dxf-cut"),
         "eps" => Ok("eps"),
         "png" => Ok("png"),
-        other => bail!("unsupported export format '{other}' (expected svg, pdf, eps, dxf or png)"),
+        other => bail!("unsupported export format '{other}' (expected svg, pdf, eps, dxf, dxf-cut or png)"),
     }
 }
 
@@ -430,12 +431,55 @@ fn export_png(doc: &ir::VectorDocument) -> Result<Vec<u8>> {
     map.encode_png().context("cannot write the PNG")
 }
 
+/// Converts every picture in a folder. A broken one is reported and skipped; the number of those
+/// is returned.
+fn run_batch(input_dir: &Path, output_dir: &Path, fmt: &'static str, engine: &str, cfg: &EngineConfig) -> Result<usize> {
+    let eng = create_engine(engine)
+        .ok_or_else(|| anyhow!("unknown engine '{engine}' (available: {})", available_engines().join(", ")))?;
+    let is_picture = |p: &PathBuf| {
+        let ending = p.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+        matches!(ending.as_str(), "png" | "jpg" | "jpeg" | "webp")
+    };
+    let mut entries: Vec<PathBuf> = fs::read_dir(input_dir)
+        .with_context(|| format!("failed to read {}", input_dir.display()))?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(is_picture)
+        .collect();
+    entries.sort();
+    fs::create_dir_all(output_dir)?;
+    let stem = |p: &Path| p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let ending = if fmt == "dxf-cut" { "cut.dxf" } else { fmt };
+    let mut failed = 0;
+    for (k, src) in entries.iter().enumerate() {
+        // logo.png and logo.jpg must not end up in the same file.
+        let shared = entries.iter().filter(|p| stem(p).eq_ignore_ascii_case(&stem(src))).count() > 1;
+        let name = if shared { src.file_name().unwrap_or_default().to_string_lossy().into_owned() } else { stem(src) };
+        let dst = output_dir.join(format!("{name}.{ending}"));
+        let convert = || -> Result<()> {
+            let raster = decode_raster_bytes(&fs::read(src)?)?;
+            let doc = eng.vectorize(&raster, cfg).map_err(|e| anyhow!("vectorization failed: {e}"))?;
+            Ok(fs::write(&dst, encode_doc_format(&doc, fmt)?.1)?)
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(convert)).unwrap_or_else(|_| Err(anyhow!("internal error")));
+        match result {
+            Ok(()) => println!("Batch [{}/{}] {} -> {}", k + 1, entries.len(), src.display(), dst.display()),
+            Err(e) => {
+                failed += 1;
+                eprintln!("Batch [{}/{}] {} skipped: {e:#}", k + 1, entries.len(), src.display());
+            }
+        }
+    }
+    println!("Batch completed: {} file(s) written to {}", entries.len() - failed, output_dir.display());
+    Ok(failed)
+}
+
 fn encode_doc_format(doc: &ir::VectorDocument, fmt: &str) -> Result<(&'static str, Vec<u8>)> {
     Ok(match fmt {
         "png" => ("image/png", export_png(doc)?),
         "eps" => ("application/postscript", export_eps(doc).into_bytes()),
         "pdf" => ("application/pdf", export_pdf(doc)),
         "dxf" => ("application/dxf; charset=utf-8", export_dxf(doc).into_bytes()),
+        "dxf-cut" => ("application/dxf; charset=utf-8", export_dxf_cut(doc).into_bytes()),
         _ => ("image/svg+xml; charset=utf-8", export_svg(doc).into_bytes()),
     })
 }
@@ -823,46 +867,16 @@ fn main() -> Result<()> {
             ai,
             colors,
         }) => {
-            let fmt = resolve_export_format(&format, None)?;
-            let eng = create_engine(&engine).ok_or_else(|| {
-                anyhow!(
-                    "unknown engine '{engine}' (available: {})",
-                    available_engines().join(", ")
-                )
-            })?;
             let cfg = EngineConfig {
                 profile,
                 max_colors: colors,
                 ai_preprocess: ai,
                 ..EngineConfig::default()
             };
-            fs::create_dir_all(&output_dir)?;
-            let mut entries: Vec<PathBuf> = fs::read_dir(&input_dir)
-                .with_context(|| format!("failed to read {}", input_dir.display()))?
-                .filter_map(|e| e.ok().map(|x| x.path()))
-                .filter(|p| {
-                    p.extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp"))
-                        .unwrap_or(false)
-                })
-                .collect();
-            entries.sort();
-            let mut ok_count = 0usize;
-            for src_path in &entries {
-                let bytes = fs::read(src_path)?;
-                let raster = decode_raster_bytes(&bytes)?;
-                let doc = eng
-                    .vectorize(&raster, &cfg)
-                    .map_err(|e| anyhow!("vectorization failed on {}: {e}", src_path.display()))?;
-                let (_ct, out_bytes) = encode_doc_format(&doc, fmt)?;
-                let stem = src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
-                let dst_path = output_dir.join(format!("{stem}.{fmt}"));
-                fs::write(&dst_path, &out_bytes)?;
-                ok_count += 1;
-                println!("Batch [{ok_count}/{}] {} -> {}", entries.len(), src_path.display(), dst_path.display());
+            let failed = run_batch(&input_dir, &output_dir, resolve_export_format(&format, None)?, &engine, &cfg)?;
+            if failed > 0 {
+                bail!("{failed} file(s) could not be converted; see above");
             }
-            println!("Batch completed: {ok_count} file(s) written to {}", output_dir.display());
         }
         Some(Commands::Serve {
             host,
@@ -913,6 +927,24 @@ mod tests {
         });
         img.write_to(&mut out, image::ImageFormat::Png).unwrap();
         out.into_inner()
+    }
+
+    /// One broken file does not stop the others, and equal names do not overwrite each other.
+    #[test]
+    fn batch_goes_on_after_a_broken_file() {
+        let dir = std::env::temp_dir().join(format!("vectorizer-batch-{}", std::process::id()));
+        let (from, to) = (dir.join("in"), dir.join("out"));
+        fs::create_dir_all(&from).unwrap();
+        let good = png(16, 16, [200, 20, 20, 255]);
+        fs::write(from.join("a.png"), b"not a picture").unwrap();
+        for name in ["b.png", "logo.png", "logo.webp", "notes.txt"] {
+            fs::write(from.join(name), &good).unwrap();
+        }
+        let failed = run_batch(&from, &to, "dxf-cut", "vector_graph_ai", &EngineConfig::default()).unwrap();
+        let mut made: Vec<String> = fs::read_dir(&to).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        made.sort();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((failed, made), (1, vec!["b.cut.dxf".to_string(), "logo.png.cut.dxf".into(), "logo.webp.cut.dxf".into()]));
     }
 
     /// A phone photo: stored 40x20, with the note "turn right to view".
@@ -987,7 +1019,7 @@ mod tests {
         assert!(v["result"]["svg"].as_str().unwrap().starts_with("<svg"));
         assert_eq!(v["result"]["width"].as_u64(), Some(16));
 
-        for (format, start) in [("svg", "<svg"), ("pdf", "%PDF"), ("eps", "%!PS-Adobe-3.0 EPSF-3.0"), ("dxf", "0\nSECTION")] {
+        for (format, start) in [("svg", "<svg"), ("pdf", "%PDF"), ("eps", "%!PS-Adobe-3.0 EPSF-3.0"), ("dxf", "0\nSECTION"), ("dxf-cut", "0\nSECTION")] {
             let ask = format!("{{\"image_id\":\"{id}\",\"format\":\"{format}\"}}");
             let (status, file) = call(port, "POST", "/api/export", ask.as_bytes());
             assert_eq!(status, 200, "{format}");
