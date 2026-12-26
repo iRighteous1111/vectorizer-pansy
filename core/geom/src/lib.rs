@@ -12,6 +12,7 @@ pub mod primitives;
 pub mod refine;
 pub mod relations;
 pub mod segment;
+pub mod shadow;
 pub mod smooth;
 mod square;
 pub mod style;
@@ -233,6 +234,8 @@ pub enum Prepared {
     Outlines(Outlines),
     /// Pixel art and images without anti-aliasing keep their own fitter.
     Drawn(VectorDocument),
+    /// A drawing on clean paper, and the soft shadow under it.
+    OnShadow(Box<Prepared>, Vec<Shape>),
 }
 
 pub struct Outlines {
@@ -253,6 +256,15 @@ pub struct Outlines {
 }
 
 impl Prepared {
+    /// Whether the drawing is finished, so that other corner or shape choices need a new analysis.
+    pub fn is_drawn(&self) -> bool {
+        match self {
+            Prepared::Drawn(_) => true,
+            Prepared::Outlines(_) => false,
+            Prepared::OnShadow(p, _) => p.is_drawn(),
+        }
+    }
+
     /// Draws corners, curves and shapes, and applies the user's edits.
     pub fn draw(&self, config: &EngineConfig) -> VectorDocument {
         let mut doc = match self {
@@ -269,6 +281,13 @@ impl Prepared {
                 if config.strip_background {
                     doc.background = None;
                 }
+                doc
+            }
+            Prepared::OnShadow(drawing, shadow) => {
+                let mut doc = drawing.draw(config);
+                // A shadow's colours only make sense on the paper it falls on.
+                let under = shadow.iter().filter(|s| !(config.strip_background && s.is_shadow()));
+                doc.shapes.splice(0..0, under.cloned());
                 doc
             }
         };
@@ -347,6 +366,7 @@ fn solve_contours(
         radius: config.corner_radius.clamp(0.0, 6.0) as f64,
         overrides: Vec::new(),
         tol: 0.0,
+        ease: (size.0.max(size.1) / unit / 800.0).clamp(1.0, 2.5),
     };
     let reduce = o.reduce;
     // Corner edits of one outline. Edits without a contour id go to whatever lies there.
@@ -464,7 +484,9 @@ fn apply_region_edits(doc: &mut VectorDocument, config: &EngineConfig) {
     for e in &config.edits {
         let Edit::Region { id, color } = e else { continue };
         let seam = format!("{id}_seam");
-        let mine = |s: &Shape| s.id.as_deref() == Some(id) || s.id.as_deref() == Some(&seam);
+        // A shadow is removed as a whole, not layer by layer.
+        let whole = color.is_none() && id.starts_with("shadow_");
+        let mine = |s: &Shape| s.id.as_deref() == Some(id) || s.id.as_deref() == Some(&seam) || whole && s.is_shadow();
         match color.as_deref().and_then(Rgba8::from_hex) {
             Some(c) => {
                 if id == "background" {
@@ -490,6 +512,18 @@ fn apply_region_edits(doc: &mut VectorDocument, config: &EngineConfig) {
     }
 }
 
+/// Reads a picture without its soft shadow, if it has one, and puts the shadow back under it.
+pub fn on_clean_paper(
+    image: &RasterImage,
+    config: &EngineConfig,
+    read: impl FnOnce(&RasterImage) -> Result<Prepared, EngineError>,
+) -> Result<Prepared, EngineError> {
+    match if config.profile == "pixel" { None } else { shadow::lift(image) } {
+        Some((clean, shadow)) => Ok(Prepared::OnShadow(Box::new(read(&clean)?), shadow)),
+        None => read(image),
+    }
+}
+
 impl VectorGraphEngine {
     pub fn vectorize_with_progress(
         &self,
@@ -497,10 +531,11 @@ impl VectorGraphEngine {
         config: &EngineConfig,
         progress: Option<ProgressFn<'_>>,
     ) -> Result<VectorDocument, EngineError> {
-        if let Some(flat) = self.prepare_flat(image, config, progress) {
-            return Ok(flat.draw(config));
-        }
-        Ok(self.prepare(image, config, progress)?.draw(config))
+        on_clean_paper(image, config, |image| match self.prepare_flat(image, config, progress) {
+            Some(flat) => Ok(flat),
+            None => self.prepare(image, config, progress),
+        })
+        .map(|p| p.draw(config))
     }
 
     /// Flat artwork path only; `None` when the image needs the general pipeline.
@@ -563,6 +598,7 @@ impl VectorGraphEngine {
             match &mut res {
                 Prepared::Outlines(o) => o.reduce = 2.0,
                 Prepared::Drawn(doc) => doc.scale(0.5),
+                Prepared::OnShadow(..) => unreachable!("shadows are added to the finished analysis"),
             }
             return Ok(res);
         }
@@ -797,6 +833,7 @@ mod tests {
             radius: 1.0,
             overrides: Vec::new(),
             tol: 0.05,
+            ease: 1.0,
         };
         for line in &thin {
             let ink = palette.colors[line.label as usize];

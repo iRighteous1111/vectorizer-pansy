@@ -533,7 +533,7 @@ fn draw_image(image: &[u8], cfg: &EngineConfig, progress: ir::ProgressFn<'_>) ->
         .unwrap()
         .iter()
         // Pixel art is drawn during the analysis, so there the shape setting counts too.
-        .find(|e| e.0 == key && (e.1 == shapes || matches!(*e.2, Prepared::Outlines(_))))
+        .find(|e| e.0 == key && (e.1 == shapes || !e.2.is_drawn()))
         .map(|e| Arc::clone(&e.2));
     let prepared = match known {
         Some(p) => p,

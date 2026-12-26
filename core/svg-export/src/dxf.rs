@@ -165,7 +165,7 @@ const TAIL: &str = "0\nENDSEC\n0\nEOF\n";
 pub fn export_dxf(doc: &VectorDocument) -> String {
     let mut out = String::from(HEAD);
     // A cutter would follow a seam underlay as a second pass along the same edge.
-    for shape in doc.shapes.iter().filter(|s| !s.is_seam_underlay()) {
+    for shape in doc.shapes.iter().filter(|s| !s.is_seam_underlay() && !s.is_shadow()) {
         let color = exact_color(shape);
         if let Primitive::Circle { cx, cy, r } = shape.primitive {
             write_circle(&mut out, cx, cy, r, doc.height, &color);
@@ -215,7 +215,7 @@ pub fn export_dxf_cut(doc: &VectorDocument) -> String {
     let mut out = String::from(HEAD);
     let mut drawn = Drawn::default();
     // True circles first; the holes around them then follow from those.
-    let mut shapes: Vec<&Shape> = doc.shapes.iter().filter(|s| !s.is_seam_underlay()).collect();
+    let mut shapes: Vec<&Shape> = doc.shapes.iter().filter(|s| !s.is_seam_underlay() && !s.is_shadow()).collect();
     shapes.sort_by_key(|s| !matches!(s.primitive, Primitive::Circle { .. }));
     for shape in shapes {
         let color = basic_color(shape);

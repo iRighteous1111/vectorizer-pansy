@@ -500,10 +500,11 @@ mod tests {
             Shape::solid(Some(id.into()), Primitive::Polygon { points }, Rgba8::rgb(200, 30, 40))
         };
         let mut doc = VectorDocument::new(64.0, 64.0);
-        doc.shapes = vec![square("vg_0", 10.0), line("vg_0_seam", 30.0), square("vg_1", 30.0), line("line_0", 5.0)];
+        doc.shapes = vec![square("vg_0", 10.0), line("vg_0_seam", 30.0), square("vg_1", 30.0), line("line_0", 5.0), square("shadow_0", 2.0)];
 
         let dxf = export_dxf(&doc);
-        assert_eq!(dxf.matches("0\nPOLYLINE\n").count(), 3, "two squares and one drawn line");
+        assert_eq!(dxf.matches("0\nPOLYLINE\n").count(), 3, "two squares and one drawn line, no shadow");
+        assert!(export_dxf_cut(&doc).matches("0\nPOLYLINE\n").count() == 3 && export_svg(&doc).contains("shadow_0"));
         assert!(dxf.contains("10\n5.0\n"), "the drawn line must stay");
         assert!(export_svg(&doc).contains("vg_0_seam"), "the SVG still needs the underlay");
     }

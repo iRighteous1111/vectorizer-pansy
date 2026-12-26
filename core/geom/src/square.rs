@@ -282,7 +282,7 @@ mod tests {
     use crate::fit::FittedSegment;
 
     fn opts() -> FitOptions {
-        FitOptions { px: 1.0, unit: 1.0, sigma: 0.08, blur: 0.3, mode: CornerMode::Auto, sharpness: 0.5, radius: 1.0, overrides: Vec::new(), tol: 0.0 }
+        FitOptions { px: 1.0, unit: 1.0, sigma: 0.08, blur: 0.3, mode: CornerMode::Auto, sharpness: 0.5, radius: 1.0, overrides: Vec::new(), tol: 0.0, ease: 1.0 }
     }
 
     /// Samples along a line of corners, bent by ripple as compression leaves it.

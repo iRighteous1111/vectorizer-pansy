@@ -34,6 +34,10 @@ pub fn prepare_with_progress(
     progress: ProgressFn<'_>,
 ) -> Result<Prepared, EngineError> {
     progress("Analyzing image", 8);
+    geom::on_clean_paper(image, config, |image| prepare_drawing(image, config, progress))
+}
+
+fn prepare_drawing(image: &RasterImage, config: &EngineConfig, progress: ProgressFn<'_>) -> Result<Prepared, EngineError> {
     // Flat artwork is measured exactly; cleanup networks would only smear it. A drawing with shading
     // or thin lines can pass for flat, so the result is held against the picture: when it is off,
     // the picture is also read the general way and the closer of the two is kept.

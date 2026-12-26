@@ -670,7 +670,7 @@ mod tests {
     use crate::contour::CornerMode;
 
     fn opts() -> FitOptions {
-        FitOptions { px: 1.0, unit: 1.0, sigma: 0.08, blur: 0.45, mode: CornerMode::Auto, sharpness: 0.5, radius: 1.0, overrides: Vec::new(), tol: 0.0 }
+        FitOptions { px: 1.0, unit: 1.0, sigma: 0.08, blur: 0.45, mode: CornerMode::Auto, sharpness: 0.5, radius: 1.0, overrides: Vec::new(), tol: 0.0, ease: 1.0 }
     }
 
     fn all_on() -> Switches {

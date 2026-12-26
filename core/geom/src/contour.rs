@@ -41,6 +41,8 @@ pub struct FitOptions {
     pub overrides: Vec<(Point, bool)>,
     /// Distance from the samples that is not visible on this outline; set by the fitter.
     pub tol: f64,
+    /// How many times coarser large outlines may be drawn; more than 1 in large pictures.
+    pub ease: f64,
 }
 
 impl FitOptions {
@@ -962,6 +964,9 @@ fn rotate_loop(s: &[Point], at: usize) -> Vec<Point> {
     r
 }
 
+/// Outlines up to this many pixels across are drawn as in a small picture.
+const SMALL: f64 = 25.0;
+
 /// Coarseness levels tried in turn, as a share of a pixel. The first fit that stays on the
 /// traced outline wins, so large shapes get the fewest nodes and small print keeps its shape.
 const LEVELS: [f64; 5] = [1.0, 0.7, 0.5, 0.36, 0.26];
@@ -993,6 +998,11 @@ fn waviness(pts: &[Point], closed: bool, px: f64) -> f64 {
 }
 
 fn by_level(pts: &[Point], closed: bool, o: &FitOptions, f: impl Fn(&FitOptions) -> Option<(ContourFit, Vec<Point>)>) -> Option<ContourFit> {
+    // In a large picture a pixel means less to the eye, except in its small print.
+    let range = |v: fn(&Point) -> f64| pts.iter().map(v).fold((f64::MAX, f64::MIN), |r, v| (r.0.min(v), r.1.max(v)));
+    let ((x0, x1), (y0, y1)) = (range(|p| p.x), range(|p| p.y));
+    let ease = o.ease.min((x1 - x0).max(y1 - y0) / (SMALL * o.px)).max(1.0);
+    let o = &FitOptions { px: ease * o.px, unit: ease * o.unit, ..o.clone() };
     let mut v = Vec::new();
     contour_noise(pts, closed, 0.7 * o.px, &mut v);
     let mut own = 0.0;
