@@ -526,7 +526,7 @@ mod tests {
     #[test]
     fn only_the_shadow_goes_and_nothing_beside_it() {
         // So pale that it could pass for paper in the shade.
-        for pale in [[212, 236, 249], [246, 246, 246], [232, 236, 240]] {
+        for pale in [[212, 236, 249], [249, 249, 249], [232, 236, 240]] {
             let (clean, shapes) = lift(&beside(sticker(WHITE, WHITE, 0.3, 0.0), pale)).expect("a soft shadow");
             assert_eq!(clean.rgba[(106 * N + 106) * 4..][..3], pale);
             for s in &shapes {
