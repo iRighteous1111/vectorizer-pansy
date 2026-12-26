@@ -27,7 +27,7 @@ if __name__=='__main__':
     if len(sys.argv)>4: s=torch.load(sys.argv[4]); net.load_state_dict(s['net']); ema.load_state_dict(s['ema']); 
     V=os.environ.get('SAMPLES','samples'); dv=torch.utils.data.DataLoader(Samples(V+'/p_*.test.bin',seed=7,limit=1500),64,num_workers=2,persistent_workers=True)
     def load(): # new files are picked up at every round
-        tr=Samples(V+'/p_*.train.bin'); print('samples',len(tr),flush=True); return torch.utils.data.DataLoader(tr,bs,shuffle=True,num_workers=12,pin_memory=True,drop_last=True,prefetch_factor=4)
+        tr=Samples(V+'/p_*.train.bin'); print('samples',len(tr),flush=True); assert len(tr)>=bs,'fewer samples than one batch'; return torch.utils.data.DataLoader(tr,bs,shuffle=True,num_workers=12,pin_memory=True,drop_last=True,prefetch_factor=4)
     t0=time.time(); last=t0; A=[0,0]; k=0; end=False
     while not end:
         for X,C in load():

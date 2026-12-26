@@ -329,10 +329,14 @@ pub fn segment_flat(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, L
     Some((palette, map))
 }
 
+/// Whether the drawing may have gradients at all.
+pub(crate) fn may_shade(cfg: &EngineConfig) -> bool {
+    matches!(cfg.profile.as_str(), "auto" | "logo" | "poster") && cfg.max_colors.is_none()
+}
+
 /// Paints over the gradients, if there are any, and reads the rest as plain inks.
 fn segment_painted(img: &RasterImage, cfg: &EngineConfig) -> Option<(Palette, LabelMap)> {
-    let wanted = matches!(cfg.profile.as_str(), "auto" | "logo" | "poster") && cfg.max_colors.is_none();
-    let Some(painted) = wanted.then(|| crate::gradient::flatten(img)).flatten() else {
+    let Some(painted) = may_shade(cfg).then(|| crate::gradient::flatten(img)).flatten() else {
         return segment_opaque(img, cfg, 0, None);
     };
     // Noise makes plain areas look like gentle gradients. If plain inks explain the picture and
@@ -378,6 +382,11 @@ pub(crate) fn correct_spots(map: &mut LabelMap, palette: &Palette, img: &RasterI
         oklab_distance(lab(shown), lab(own))
     };
     crate::refine::recolour_islands(&mut map.labels, w, 400.0, |cells, own, around| {
+        // An empty area is no misread ink.
+        if own as usize >= palette.colors.len() {
+            return None;
+        }
+        let around: Vec<(u16, usize)> = around.iter().copied().filter(|a| (a.0 as usize) < palette.colors.len()).collect();
         let (real, at) = (real(cells), cells[cells.len() / 2]);
         if around.is_empty() || off(own, real, at) < 0.09 {
             return None;

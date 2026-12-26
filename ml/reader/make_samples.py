@@ -92,7 +92,7 @@ def drawings(path,limit):
             yield s,int(hashlib.md5(s.encode()).hexdigest()[:12],16); n+=1
             if limit and n>=limit: return
 if __name__=='__main__':
-    src,out,per=sys.argv[1],sys.argv[2],int(sys.argv[3]); limit=int(sys.argv[4]) if len(sys.argv)>4 else 0; t=time.time(); n=k=0
+    src,out,per=sys.argv[1],sys.argv[2],int(sys.argv[3]); limit=int(sys.argv[4]) if len(sys.argv)>4 else 0; os.makedirs(os.path.dirname(out) or '.',exist_ok=True); t=time.time(); n=k=0
     F={s:(open(f'{out}.{s}.bin','wb'),open(f'{out}.{s}.idx','wb')) for s in('train','test')}; at={s:0 for s in F}
     with Pool(int(os.environ.get('WORKERS','20')),maxtasksperchild=400) as p:
         for recs in p.imap_unordered(work,((s,h,per) for s,h in drawings(src,limit)),chunksize=4):

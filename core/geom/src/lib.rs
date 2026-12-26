@@ -652,7 +652,8 @@ impl VectorGraphEngine {
         report("Extracting palette & removing fringes", 60);
         // Only a restored picture is even enough to tell a gradient from uneven shading.
         let shaded = image;
-        let painted = if config.crisp { gradient::flatten_apart(image, 45.0) } else { None };
+        let opaque = image.rgba.iter().skip(3).step_by(4).all(|&a| a >= 250);
+        let painted = if config.crisp && opaque && flat::may_shade(config) { gradient::flatten_apart(image, 45.0) } else { None };
         let image = painted.as_ref().map_or(image, |p| &p.image);
         let palette = extract_palette(image, config);
         report("Segmenting regions & anti-halo pass", 70);

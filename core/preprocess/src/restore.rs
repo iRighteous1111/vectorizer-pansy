@@ -4,6 +4,7 @@
 //! that picture as exactly as one fresh from the drawing program.
 
 use crate::reader::{Reader, SCALE};
+use crate::PreprocessMode;
 use ir::{EngineConfig, RasterImage};
 
 /// Longest side of a picture the network looks at. Larger ones are halved first.
@@ -17,11 +18,14 @@ const LARGEST: u32 = 2 * LOOK;
 /// none, and for those that are to be taken pixel by pixel.
 pub fn restore(img: &RasterImage, cfg: &EngineConfig) -> Option<(RasterImage, usize)> {
     let long = img.width.max(img.height);
-    let wanted = matches!(cfg.profile.as_str(), "auto" | "logo" | "poster" | "photo") && !matches!(cfg.ai_preprocess.trim(), "off" | "none" | "false");
-    if !wanted || long > LARGEST || img.width.min(img.height) < 8 || img.exact_palette_size(64).is_some() {
+    let mode = PreprocessMode::from_config(cfg);
+    let wanted = matches!(cfg.profile.as_str(), "auto" | "logo" | "poster" | "photo") && mode != PreprocessMode::Off;
+    // Nothing to see, nothing to repair.
+    let empty = img.rgba.iter().skip(3).step_by(4).all(|&a| a == 0);
+    if !wanted || empty || long > LARGEST || img.width.min(img.height) < 8 || img.exact_palette_size(64).is_some() {
         return None;
     }
-    if cfg.ai_preprocess.trim() != "on" && is_untouched(img) {
+    if mode != PreprocessMode::On && is_untouched(img) {
         return None;
     }
     let halved = long > LOOK;
@@ -64,11 +68,20 @@ pub fn restore(img: &RasterImage, cfg: &EngineConfig) -> Option<(RasterImage, us
 }
 
 /// The colours of a cut-out picture, going on into its empty areas. Its own soft edge has hardly
-/// any colour to go by.
+/// any colour to go by; a surface that is see-through all over does.
 fn spill(img: &RasterImage) -> Vec<[u8; 3]> {
     let (w, h) = (img.width as usize, img.height as usize);
-    let mut color: Vec<[u8; 3]> = img.rgba.chunks_exact(4).map(|p| if p[3] >= 230 { [p[0], p[1], p[2]] } else { [128; 3] }).collect();
-    let mut known: Vec<bool> = img.rgba.chunks_exact(4).map(|p| p[3] >= 230).collect();
+    let alpha = |i: usize| img.rgba[i * 4 + 3];
+    let mut known: Vec<bool> = (0..w * h)
+        .map(|i| {
+            let beside = [(i % w > 0).then(|| i.wrapping_sub(1)), (i % w + 1 < w).then(|| i + 1), (i >= w).then(|| i.wrapping_sub(w)), (i + w < w * h).then(|| i + w)];
+            alpha(i) >= 230 || alpha(i) >= 16 && beside.into_iter().flatten().all(|j| alpha(j).abs_diff(alpha(i)) < 16)
+        })
+        .collect();
+    if !known.contains(&true) {
+        known = (0..w * h).map(|i| alpha(i) > 0).collect();
+    }
+    let mut color: Vec<[u8; 3]> = img.rgba.chunks_exact(4).zip(&known).map(|(p, &k)| if k { [p[0], p[1], p[2]] } else { [128; 3] }).collect();
     let mut todo: Vec<usize> = (0..w * h).filter(|&i| !known[i]).collect();
     for _ in 0..24 {
         let found: Vec<(usize, [u8; 3])> = todo
@@ -124,6 +137,10 @@ fn is_untouched(img: &RasterImage) -> bool {
             one(i % w + 1 < w, (i + 1).min(w * h - 1)).max(one(i + w < w * h, (i + w).min(w * h - 1)))
         })
         .collect();
+    // Without an edge there is nothing to sharpen.
+    if !steps.iter().any(|&s| s > 24) {
+        return true;
+    }
     // Steps to the nearest edge, along rows and columns, up to nine.
     let mut far: Vec<u8> = steps.iter().map(|&s| if s > 24 { 0 } else { 9 }).collect();
     for i in 0..w * h {
@@ -181,6 +198,31 @@ mod tests {
         assert!(restore(&bad, &cfg).is_some());
         assert!(restore(&bad, &EngineConfig { ai_preprocess: "off".into(), ..cfg.clone() }).is_none());
         assert!(restore(&bad, &EngineConfig { profile: "pixel".into(), ..cfg }).is_none());
+    }
+
+    #[test]
+    fn settings_are_read_as_everywhere_and_empty_pictures_are_left_alone() {
+        let bad = damaged(drawing(false, 2));
+        let with = |ai: &str| EngineConfig { ai_preprocess: ai.into(), ..EngineConfig::default() };
+        for off in ["OFF", "False", " none "] {
+            assert!(restore(&bad, &with(off)).is_none(), "{off}");
+        }
+        for on in ["ON", "force", "true"] {
+            assert!(restore(&drawing(false, 2), &with(on)).is_some(), "{on}");
+        }
+        let empty = RasterImage { width: 64, height: 64, rgba: vec![0; 64 * 64 * 4] };
+        assert!(restore(&empty, &with("on")).is_none());
+        let ramp = (0..96 * 64).flat_map(|i| [(i % 96 * 2) as u8, 80, 120, 255]).collect();
+        assert!(restore(&RasterImage { width: 96, height: 64, rgba: ramp }, &with("auto")).is_none(), "a plain ramp has no damage");
+    }
+
+    /// A surface that is see-through all over has no solid pixel to take its colour from.
+    #[test]
+    fn see_through_surfaces_keep_their_colour() {
+        let rgba = (0..48 * 48).flat_map(|i| if i % 48 < 40 { [240, 60, 16, 128] } else { [0; 4] }).collect();
+        let (out, k) = restore(&RasterImage { width: 48, height: 48, rgba }, &EngineConfig { ai_preprocess: "on".into(), ..EngineConfig::default() }).unwrap();
+        let p = &out.rgba[(24 * k * 48 * k + 20 * k) * 4..][..4];
+        assert!(p[0] > 220 && p[1].abs_diff(60) < 16 && p[2] < 40 && p[3].abs_diff(128) < 10, "{p:?}");
     }
 
     #[test]

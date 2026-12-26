@@ -11,7 +11,8 @@ of them get a white rim and a soft shadow like a sticker. No output of any other
 
 ```
 python -m venv env
-env/Scripts/pip install -r requirements.txt      # plus torch for your graphics card
+env\Scripts\activate                            # or: source env/bin/activate
+pip install -r requirements.txt      # plus torch for your graphics card
 python make_samples.py openclipart_12.jsonl.zst samples/p_12 7
 python train.py reader 170 32                    # name, minutes, batch
 python export.py reader.pt ../../models/reader_v1.bin

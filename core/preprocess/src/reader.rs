@@ -31,6 +31,11 @@ impl Pool {
     fn map(&mut self, w: usize, h: usize, c: usize) -> Map {
         let n = w * h * c;
         let fit = (0..self.0.len()).filter(|&k| self.0[k].capacity() >= n).min_by_key(|&k| self.0[k].capacity());
+        if fit.is_none() {
+            // Squares only grow from the first one on. What is too small now would never be used again.
+            let largest = (0..self.0.len()).max_by_key(|&k| self.0[k].capacity());
+            largest.into_iter().for_each(|k| drop(self.0.swap_remove(k)));
+        }
         let mut v = fit.map_or_else(|| Vec::with_capacity(n), |k| self.0.swap_remove(k));
         v.resize(n, 0.0);
         Map { w, h, c, v }

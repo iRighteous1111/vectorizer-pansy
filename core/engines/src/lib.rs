@@ -62,6 +62,9 @@ fn prepare_drawing(image: &RasterImage, config: &EngineConfig, progress: Progres
 
 /// Any other picture: cleaned up where it is damaged, then read by its areas and lines.
 fn prepare_general(image: &RasterImage, config: &EngineConfig, progress: ProgressFn<'_>) -> Result<Prepared, EngineError> {
+    if config.crisp {
+        return VectorGraphEngine.prepare(image, config, Some(progress));
+    }
     progress("Analyzing image quality", 12);
     let (cleaned, outcome) = preprocess_image(image, config);
     if outcome.ran_model {
