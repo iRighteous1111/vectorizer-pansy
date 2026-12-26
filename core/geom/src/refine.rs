@@ -663,13 +663,15 @@ impl Fine {
 /// cells that changed.
 pub fn recolour_islands(labels: &mut [u16], w: usize, limit: f64, pick: impl Fn(&[usize], u16, &[(u16, usize)]) -> Option<u16>) -> Vec<usize> {
     let h = labels.len() / w;
+    // Judged by the layout as it came, so that the order does not matter.
+    let before = labels.to_vec();
     let mut seen = vec![false; w * h];
     let mut changed = Vec::new();
     for s in 0..w * h {
         if seen[s] {
             continue;
         }
-        let l = labels[s];
+        let l = before[s];
         let mut comp = vec![s];
         seen[s] = true;
         let mut around: Vec<(u16, usize)> = Vec::new();
@@ -682,15 +684,15 @@ pub fn recolour_islands(labels: &mut [u16], w: usize, limit: f64, pick: impl Fn(
                 .into_iter()
                 .flatten()
             {
-                if labels[j] == l {
+                if before[j] == l {
                     if !seen[j] {
                         seen[j] = true;
                         comp.push(j);
                     }
-                } else if let Some(a) = around.iter_mut().find(|a| a.0 == labels[j]) {
+                } else if let Some(a) = around.iter_mut().find(|a| a.0 == before[j]) {
                     a.1 += 1;
                 } else {
-                    around.push((labels[j], 1));
+                    around.push((before[j], 1));
                 }
             }
         }
@@ -723,5 +725,20 @@ mod tests {
             f.labels.iter().filter(|&&l| l == 1).count()
         };
         assert_eq!((spots(true), spots(false)), (4, 0));
+    }
+
+    /// Three patches in a row that all ask for their right neighbour's ink: each gets the ink that
+    /// neighbour had, in whatever order they are looked at.
+    #[test]
+    fn islands_are_judged_by_the_layout_as_it_came() {
+        let row = [0u16, 0, 1, 1, 2, 2, 3, 3, 3];
+        let pick = |cells: &[usize], own: u16, around: &[(u16, usize)]| (cells.len() == 2 && around.iter().any(|a| a.0 == own + 1)).then_some(own + 1);
+        let mut there = row.to_vec();
+        recolour_islands(&mut there, 9, 3.0, pick);
+        let mut back: Vec<u16> = row.iter().rev().copied().collect();
+        recolour_islands(&mut back, 9, 3.0, pick);
+        back.reverse();
+        assert_eq!(there, [1, 1, 2, 2, 3, 3, 3, 3, 3]);
+        assert_eq!(there, back);
     }
 }

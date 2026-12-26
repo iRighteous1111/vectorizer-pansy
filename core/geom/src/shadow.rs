@@ -14,6 +14,8 @@ const DARKEST: f32 = 0.55;
 const STEEP: f32 = 0.12;
 /// Light taken by one layer. Steps of this size between two layers are hardly visible.
 const LAYER: f32 = 0.024;
+/// Largest picture, in pixels, that is searched for a shadow; the search needs memory.
+const MOST: usize = 30_000_000;
 /// Most layers a shadow is drawn with.
 const LAYERS: usize = 9;
 
@@ -181,7 +183,7 @@ fn level_lines(v: &[f32], w: usize, h: usize, level: f32) -> Vec<Vec<Point>> {
 /// The picture without its soft shadow, and the shadow as shapes to lay under the drawing.
 pub fn lift(img: &RasterImage) -> Option<(RasterImage, Vec<Shape>)> {
     let (w, h) = (img.width as usize, img.height as usize);
-    if w < 24 || h < 24 {
+    if w < 24 || h < 24 || w * h > MOST {
         return None;
     }
     // On paper a shadow takes light away; in a cut-out picture it is a thin veil of its own colour.
@@ -191,16 +193,19 @@ pub fn lift(img: &RasterImage) -> Option<(RasterImage, Vec<Shape>)> {
     let near = |a: C3, b: C3, by: f32| (0..3).all(|c| (a[c] - b[c]).abs() < by);
     // The same shadow is as many pixels wider as the picture is larger.
     let size = (w.max(h) as f32 / 600.0).max(1.0);
-    let px: Vec<C3> = img.rgba.chunks_exact(4).map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
+    let px = |i: usize| -> C3 { std::array::from_fn(|c| img.rgba[i * 4 + c] as f32) };
     let light = luma(bg);
-    let dim: Vec<f32> = (0..w * h).map(|i| if clear { img.rgba[i * 4 + 3] as f32 / 255.0 } else { 1.0 - luma(px[i]) / light }).collect();
+    let dim: Vec<f32> = (0..w * h).map(|i| if clear { img.rgba[i * 4 + 3] as f32 / 255.0 } else { 1.0 - luma(px(i)) / light }).collect();
+    if !dim.iter().any(|d| (0.03..DARKEST).contains(d)) {
+        return None;
+    }
     // Paper in shade keeps its hue. Nearly empty pixels have hardly any colour.
     let shade: Vec<bool> = (0..w * h)
         .map(|i| {
             if clear {
-                return dim[i] < 0.06 || dim[i] < DARKEST && near(px[i], veil, 40.0);
+                return dim[i] < 0.06 || dim[i] < DARKEST && near(px(i), veil, 40.0);
             }
-            let hue = (0..3).map(|c| (px[i][c] - bg[c] * (1.0 - dim[i])).abs()).fold(0.0, f32::max);
+            let hue = (0..3).map(|c| (px(i)[c] - bg[c] * (1.0 - dim[i])).abs()).fold(0.0, f32::max);
             (-0.03..DARKEST).contains(&dim[i]) && hue < 20.0
         })
         .collect();
@@ -278,7 +283,7 @@ pub fn lift(img: &RasterImage) -> Option<(RasterImage, Vec<Shape>)> {
         return None;
     }
     // Compression spoils the hue of single spots in the shade.
-    let spot = |i: usize| (-0.03..DARKEST).contains(&dim[i]) && (clear || (0..3).all(|c| (px[i][c] - bg[c] * (1.0 - dim[i])).abs() < 45.0));
+    let spot = |i: usize| (-0.03..DARKEST).contains(&dim[i]) && (clear || (0..3).all(|c| (px(i)[c] - bg[c] * (1.0 - dim[i])).abs() < 45.0));
     let mut part: Vec<u16> = open.iter().map(|&o| u16::from(o)).collect();
     crate::refine::recolour_islands(&mut part, w, 80.0 * (size * size) as f64, |cells, own, _| (own == 0 && cells.iter().all(|&i| spot(i))).then_some(1));
     let open: Vec<bool> = part.iter().map(|&p| p == 1).collect();
@@ -289,6 +294,21 @@ pub fn lift(img: &RasterImage) -> Option<(RasterImage, Vec<Shape>)> {
     let known: Vec<bool> = gap.iter().map(|&g| g >= 2).collect();
     let mut depth: Vec<f32> = dim.iter().map(|d| d.max(0.0)).collect();
     fill_gaps(&mut depth, &known, w, h);
+    // It reaches out from the drawing. Pale things that lie by themselves are no part of it.
+    let mut faint = depth.clone();
+    soften(&mut faint, w, h, 2);
+    let mut cast: Vec<bool> = gap.iter().map(|&g| g < 3).collect();
+    let mut todo: Vec<usize> = (0..w * h).filter(|&i| gap[i] == 2).collect();
+    while let Some(i) = todo.pop() {
+        let (x, y) = (i % w, i / w);
+        for j in [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)].into_iter().flatten() {
+            if !cast[j] && faint[j] > 0.006 {
+                cast[j] = true;
+                todo.push(j);
+            }
+        }
+    }
+    (0..w * h).filter(|&i| !cast[i]).for_each(|i| depth[i] = 0.0);
     let raw = depth.clone();
     soften(&mut depth, w, h, (3.0 * size * size).min(16.0) as usize);
 
@@ -299,7 +319,7 @@ pub fn lift(img: &RasterImage) -> Option<(RasterImage, Vec<Shape>)> {
     for i in (0..w * h).filter(|&i| gap[i] < 2 && inside[i] <= 2) {
         let (x, y) = (i % w, i / w);
         let around = (y.saturating_sub(3)..=(y + 3).min(h - 1)).flat_map(|yy| (x.saturating_sub(3)..=(x + 3).min(w - 1)).map(move |xx| yy * w + xx));
-        let nearest = |deep: u8| around.clone().filter(|&j| inside[j] >= deep).min_by_key(|&j| (j % w).abs_diff(x).pow(2) + (j / w).abs_diff(y).pow(2)).map(|j| px[j]);
+        let nearest = |deep: u8| around.clone().filter(|&j| inside[j] >= deep).min_by_key(|&j| (j % w).abs_diff(x).pow(2) + (j / w).abs_diff(y).pow(2)).map(px);
         // Purer one pixel further in, if that is still the same colour.
         let own = match (nearest(2), nearest(3)) {
             (Some(a), Some(b)) if near(a, b, 40.0) => Some(b),
@@ -319,25 +339,31 @@ pub fn lift(img: &RasterImage) -> Option<(RasterImage, Vec<Shape>)> {
         let (mut num, mut den) = (0.0, 0.0);
         for c in 0..3 {
             let below = bg[c] * (1.0 - raw[i]);
-            num += (px[i][c] - below) * (own[c] - below);
+            num += (px(i)[c] - below) * (own[c] - below);
             den += (own[c] - below).powi(2);
         }
         cover[i] = if den > 1.0 { (num / den).clamp(0.0, 1.0) } else { 1.0 };
         edge.push((i, own, den.sqrt()));
+    }
+    // Something casts it: where the shadow ends another colour begins. A glow or a grey blot that
+    // fades into the paper has no such edge.
+    let sharp = edge.iter().filter(|e| if clear { cover[e.0] > 0.6 || dim[e.0] > 0.6 } else { e.2 > 14.0 }).count();
+    if !clear && sharp * 2 < edge.len() {
+        return None;
     }
     // Where rim and paper are much alike, noise shifts the edge from pixel to pixel.
     let mut calm = cover.clone();
     soften(&mut calm, w, h, 1);
     let mut rgba = img.rgba.clone();
     let mut put = |i: usize, c: C3| rgba[i * 4..i * 4 + 3].copy_from_slice(&c.map(|v| v.round().clamp(0.0, 255.0) as u8));
-    (0..w * h).filter(|&i| gap[i] >= 2).for_each(|i| put(i, bg));
+    (0..w * h).filter(|&i| gap[i] >= 2 && cast[i]).for_each(|i| put(i, bg));
     for (i, own, contrast) in edge {
         if clear {
             // The veil still shows in the colour of what lies half on it.
-            put(i, if dim[i] > 0.9 { px[i] } else { own });
+            put(i, if dim[i] > 0.9 { px(i) } else { own });
             continue;
         }
-        let lit: C3 = std::array::from_fn(|c| px[i][c] + (1.0 - cover[i]) * raw[i] * bg[c]);
+        let lit: C3 = std::array::from_fn(|c| px(i)[c] + (1.0 - cover[i]) * raw[i] * bg[c]);
         let known: C3 = std::array::from_fn(|c| cover[i] * own[c] + (1.0 - cover[i]) * bg[c]);
         // Unless a third colour lies here, the pixel is just the two, however deep the shadow.
         let plain = near(lit, known, 30.0) || toned[i];
@@ -348,7 +374,7 @@ pub fn lift(img: &RasterImage) -> Option<(RasterImage, Vec<Shape>)> {
     }
 
     if clear {
-        (0..w * h).filter(|&i| gap[i] >= 2 || inside[i] <= 2).for_each(|i| rgba[i * 4 + 3] = if gap[i] >= 2 { 0 } else { (cover[i] * 255.0).round() as u8 });
+        (0..w * h).filter(|&i| gap[i] >= 2 && cast[i] || gap[i] < 2 && inside[i] <= 2).for_each(|i| rgba[i * 4 + 3] = if gap[i] >= 2 { 0 } else { (cover[i] * 255.0).round() as u8 });
     }
 
     let deepest = (0..w * h).filter(|&i| known[i]).map(|i| depth[i]).fold(0.0, f32::max);
@@ -374,24 +400,29 @@ pub fn lift(img: &RasterImage) -> Option<(RasterImage, Vec<Shape>)> {
         let fill = Some(FillStyle::Solid(color));
         (!segments.is_empty()).then(|| Shape { id: Some(id), primitive: Primitive::Path { segments }, fill, fill_rule: FillRule::EvenOdd, stroke: None })
     };
-    let on_paper = |light: f32| {
-        let c = bg.map(|v| (v * light).round() as u8);
-        Rgba8::rgb(c[0], c[1], c[2])
-    };
     let layer = |k: usize| {
         let light = |k: usize| 1.0 - k as f32 * step;
         // See-through layers add up where they lie on each other.
         let own = ((1.0 - light(k + 1) / light(k)) * 255.0).round().max(1.0) as u8;
-        let color = if clear { Rgba8::new(veil[0] as u8, veil[1] as u8, veil[2] as u8, own) } else { on_paper(light(k + 1)) };
+        let color = Rgba8::new(veil[0] as u8, veil[1] as u8, veil[2] as u8, own);
         shape(format!("shadow_{k}"), outline(&depth, (k as f32 + 0.5) * step, &o), color)
     };
     let mut shapes: Vec<Shape> = crate::relations::parallel(layers, layer).into_iter().flatten().collect();
     // A rim of the paper's own colour shows only by the shadow around it.
-    let rim: Vec<usize> = (0..w * h).filter(|&i| (2..4).contains(&inside[i])).collect();
-    let same = rim.iter().filter(|&&i| (0..3).all(|c| (px[i][c] - bg[c]).abs() < 8.0)).count();
-    if !clear && same * 7 > rim.len() {
-        let o = FitOptions { px: 1.0, unit: 1.0, sigma: 0.2, blur: 0.4, ..o };
-        shapes.extend(shape("rim".into(), outline(&cover, 0.5, &o), on_paper(1.0)));
+    if !clear {
+        let mut part: Vec<u16> = solid.iter().map(|&s| u16::from(s)).collect();
+        crate::refine::recolour_islands(&mut part, w, f64::INFINITY, |cells, own, _| {
+            let rim = || cells.iter().filter(|&&i| (2..4).contains(&inside[i]));
+            let same = rim().filter(|&&i| near(px(i), bg, 8.0)).count();
+            (own == 1 && same * 7 <= rim().count()).then_some(0)
+        });
+        if part.contains(&1) {
+            // The pixels along its edge belong to it, those of other parts do not.
+            let mine = steps_from(&part.iter().map(|&p| p == 1).collect::<Vec<_>>(), w, h, 3);
+            (0..w * h).filter(|&i| mine[i] > 1 || solid[i] && part[i] == 0).for_each(|i| cover[i] = 0.0);
+            let o = FitOptions { px: 1.0, unit: 1.0, sigma: 0.2, blur: 0.4, ..o };
+            shapes.extend(shape("rim".into(), outline(&cover, 0.5, &o), Rgba8::rgb(bg[0] as u8, bg[1] as u8, bg[2] as u8)));
+        }
     }
     Some((RasterImage { width: img.width, height: img.height, rgba }, shapes))
 }
@@ -432,12 +463,12 @@ mod tests {
             let off = clean.rgba.iter().zip(&want.rgba).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / (3 * N * N) as f64;
             assert!(off < 1.2, "{paper:?} {ripple}: {off}");
             assert!((4..=LAYERS).contains(&shapes.len()) && shapes.iter().all(Shape::is_shadow), "{}", shapes.len());
-            // A smooth loop each, darker and darker; under the disc there may be a gap.
-            let light: Vec<u8> = shapes.iter().map(|s| s.fill.as_ref().unwrap().color().r).collect();
-            assert!(light.windows(2).all(|w| w[1] < w[0]), "{light:?}");
+            // A few smooth loops each; under the disc there may be gaps.
+            let through: f64 = shapes.iter().map(|s| 1.0 - s.fill.as_ref().unwrap().color().a as f64 / 255.0).product();
+            assert!((0.7..0.84).contains(&through), "{through}");
             for s in &shapes {
                 let Primitive::Path { segments } = &s.primitive else { panic!() };
-                assert!(segments.iter().filter(|p| matches!(p, PathSegment::Close)).count() <= 2);
+                assert!(segments.iter().filter(|p| matches!(p, PathSegment::Close)).count() <= 3);
                 assert!(segments.len() < 24, "{}", segments.len());
             }
         }
@@ -484,6 +515,49 @@ mod tests {
         assert!(shapes.iter().all(Shape::is_shadow));
     }
 
+    /// A small square of another colour in the lower corner, away from the shadow.
+    fn beside(mut img: RasterImage, colour: [u8; 3]) -> RasterImage {
+        for i in (0..N * N).filter(|i| (100..112).contains(&(i % N)) && (100..112).contains(&(i / N))) {
+            img.rgba[i * 4..i * 4 + 3].copy_from_slice(&colour);
+        }
+        img
+    }
+
+    #[test]
+    fn only_the_shadow_goes_and_nothing_beside_it() {
+        // So pale that it could pass for paper in the shade.
+        for pale in [[212, 236, 249], [246, 246, 246], [232, 236, 240]] {
+            let (clean, shapes) = lift(&beside(sticker(WHITE, WHITE, 0.3, 0.0), pale)).expect("a soft shadow");
+            assert_eq!(clean.rgba[(106 * N + 106) * 4..][..3], pale);
+            for s in &shapes {
+                let Primitive::Path { segments } = &s.primitive else { panic!() };
+                let far = segments.iter().any(|p| matches!(p, PathSegment::MoveTo { to } if to.x > 98.0 && to.y > 98.0));
+                assert!(!far, "{:?} {pale:?}", s.id);
+            }
+        }
+        // Another part of the drawing is not the rim's.
+        let (_, shapes) = lift(&beside(sticker(WHITE, WHITE, 0.3, 0.0), [10, 35, 70])).expect("a soft shadow");
+        let Primitive::Path { segments } = &shapes.last().unwrap().primitive else { panic!() };
+        assert_eq!(segments.iter().filter(|p| matches!(p, PathSegment::Close)).count(), 1);
+    }
+
+    #[test]
+    fn another_background_keeps_the_shadow() {
+        use ir::{Edit, EngineConfig, VectorDocument};
+        let draw = |edits: Vec<Edit>| -> VectorDocument {
+            crate::VectorGraphEngine.vectorize_with_progress(&sticker(GREY, WHITE, 0.3, 0.0), &EngineConfig { edits, ..Default::default() }, None).unwrap()
+        };
+        let veil = |doc: &VectorDocument| doc.shapes.iter().filter(|s| s.is_shadow()).map(|s| s.fill.as_ref().unwrap().color()).collect::<Vec<_>>();
+        let plain = veil(&draw(Vec::new()));
+        assert!(plain.iter().all(|c| c.a < 20 && c.to_hex_rgb() == "#000000"), "{plain:?}");
+        let red = |id: &str| Edit::Region { id: id.into(), color: Some("#ff0000".into()) };
+        let doc = draw(vec![red("background")]);
+        assert!(doc.background.unwrap().to_hex_rgb() == "#ff0000" && veil(&doc) == plain);
+        // A tinted shadow is as faint as before.
+        let tinted = veil(&draw(vec![red("shadow_0")]));
+        assert!(tinted.iter().zip(&plain).all(|(t, p)| t.a == p.a && t.to_hex_rgb() == "#ff0000"));
+    }
+
     #[test]
     fn pictures_without_a_soft_shadow_are_left_alone() {
         assert!(lift(&sticker(GREY, WHITE, 0.0, 0.0)).is_none());
@@ -511,6 +585,6 @@ mod tests {
         assert!(layers > 3 && others >= 2);
         let gone = Edit::Region { id: "shadow_1".into(), color: None };
         assert_eq!(count(&EngineConfig { edits: vec![gone], ..EngineConfig::default() }), (0, others));
-        assert_eq!(count(&EngineConfig { strip_background: true, ..EngineConfig::default() }).0, 0);
+        assert_eq!(count(&EngineConfig { strip_background: true, ..EngineConfig::default() }).0, layers);
     }
 }

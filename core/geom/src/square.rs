@@ -3,7 +3,7 @@
 //! A side that is a few pixels long says little about its own direction, and compression bends
 //! it. All sides of such a drawing together leave no doubt: every side is level or plumb, sides
 //! in line share one position, and shared corners sit where the sides cross.
-use crate::contour::{dist_to_polyline, from_polygon, resample, ContourFit, FitOptions};
+use crate::contour::{from_polygon, Measure, resample, ContourFit, FitOptions};
 use crate::{HashMap, HashSet};
 use ir::Point;
 
@@ -11,6 +11,9 @@ use ir::Point;
 const STEP: f64 = 0.4;
 /// Samples this close to a corner (in pixels) are rounded by blur and say nothing of the side.
 const NEAR_CORNER: f64 = 1.2;
+
+/// How far from its right angle an outline may stay, in pixels, before the corner is a round one.
+const ROUND: f64 = 1.2;
 
 /// One level or plumb side.
 #[derive(Clone, Copy, Debug)]
@@ -166,8 +169,9 @@ fn explains(pieces: &[&Piece], drawn: &[Vec<Point>], o: &FitOptions, least: usiz
         if p.closed {
             ring.push(poly[0]);
         }
+        let to_ring = Measure::new(&ring);
         for &q in &p.s {
-            let d = dist_to_polyline(q, &ring).0;
+            let d = to_ring.dist(q);
             if d > 1.3 * o.px {
                 return false;
             }
@@ -175,12 +179,21 @@ fn explains(pieces: &[&Piece], drawn: &[Vec<Point>], o: &FitOptions, least: usiz
             far += usize::from(d > 0.45 * o.px);
         }
         let inner = if p.closed { &poly[..] } else { &poly[1..poly.len().max(2) - 1] };
-        cut.extend(inner.iter().map(|c| p.s.iter().map(|q| (q.x - c.x).hypot(q.y - c.y)).fold(f64::INFINITY, f64::min)));
+        let mut line = p.s.clone();
+        if p.closed {
+            line.push(p.s[0]);
+        }
+        let to_line = Measure::new(&line);
+        cut.extend(inner.iter().map(|&c| to_line.dist(c)));
     }
     // So many right angles are no coincidence; a single letter has to be read more carefully.
     let many = cut.len() >= 24;
     let share = if many || pieces.len() > 1 { 0.06 } else { 0.04 };
     if cut.len() < least || far as f64 > share * all as f64 {
+        return false;
+    }
+    // One corner of the drawing may be round while all others are sharp.
+    if cut.iter().any(|&c| c > ROUND * o.px) {
         return false;
     }
     let m = cut.len() / 2;
@@ -266,7 +279,16 @@ pub fn network(outlines: &[Option<&[Point]>], fixed: &[Point], o: &[FitOptions])
                 corners(piece, Some((place(p[0]), place(p[p.len() - 1]))))
             })
             .collect();
-        if drawn.iter().all(|d| d.len() > 1) && explains(&pieces.iter().collect::<Vec<_>>(), &drawn, o1, 4) {
+        // Two outlines that leave a shared corner side by side would leave nothing between them.
+        let mut ways: HashMap<(i64, i64), Vec<(f64, f64)>> = HashMap::default();
+        for d in drawn.iter().filter(|d| d.len() > 1) {
+            for (a, b) in [(d[0], d[1]), (d[d.len() - 1], d[d.len() - 2])] {
+                let l = (b.x - a.x).hypot(b.y - a.y);
+                ways.entry(key(a)).or_default().push(((b.x - a.x) / l, (b.y - a.y) / l));
+            }
+        }
+        let split = ways.values().all(|v| v.iter().enumerate().all(|(i, a)| v[..i].iter().all(|b| a.0 * b.0 + a.1 * b.1 < 0.9)));
+        if split && drawn.iter().all(|d| d.len() > 1) && explains(&pieces.iter().collect::<Vec<_>>(), &drawn, o1, 4) {
             for (&k, d) in ids.iter().zip(&drawn) {
                 out[k] = Some(from_polygon(d, false, &o[k]));
             }
@@ -360,6 +382,16 @@ mod tests {
         // One long side bulges by a pixel.
         let bent: Vec<Point> = ring(&big, 0.0).into_iter().map(|p| if p.y < 0.1 { Point::new(p.x, -(p.x / 54.0 * std::f64::consts::PI).sin()) } else { p }).collect();
         assert!(outline(&bent, &opts()).is_none());
+    }
+
+    #[test]
+    fn one_round_corner_among_sharp_ones_stays_round() {
+        let big: Vec<(f64, f64)> = STAIRS.iter().map(|p| (3.0 * p.0, 3.0 * p.1)).collect();
+        let mut one = vec![(0.0, 4.0)];
+        one.extend((1..=6).map(|q| (4.0 - 4.0 * (q as f64 * 0.2618).cos(), 4.0 - 4.0 * (q as f64 * 0.2618).sin())));
+        one.extend(&big[1..8]);
+        one.push(one[0]);
+        assert!(outline(&ring(&one, 0.0), &opts()).is_none());
     }
 
     #[test]

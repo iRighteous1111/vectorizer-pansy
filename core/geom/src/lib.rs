@@ -285,10 +285,8 @@ impl Prepared {
             }
             Prepared::OnShadow(drawing, shadow) => {
                 let mut doc = drawing.draw(config);
-                // A shadow's colours only make sense on the paper it falls on.
-                let solid = |s: &Shape| s.fill.as_ref().is_some_and(|f| f.color().a == 255);
-                let under = shadow.iter().filter(|s| !(config.strip_background && s.is_shadow() && solid(s)));
-                doc.shapes.splice(0..0, under.cloned());
+                // Its layers are thin veils, so they suit any background.
+                doc.shapes.splice(0..0, shadow.iter().cloned());
                 doc
             }
         };
@@ -485,8 +483,8 @@ fn apply_region_edits(doc: &mut VectorDocument, config: &EngineConfig) {
     for e in &config.edits {
         let Edit::Region { id, color } = e else { continue };
         let seam = format!("{id}_seam");
-        // A shadow is removed as a whole, not layer by layer.
-        let whole = color.is_none() && id.starts_with("shadow_");
+        // A shadow is removed or tinted as a whole, not layer by layer.
+        let whole = id.starts_with("shadow_");
         let mine = |s: &Shape| s.id.as_deref() == Some(id) || s.id.as_deref() == Some(&seam) || whole && s.is_shadow();
         match color.as_deref().and_then(Rgba8::from_hex) {
             Some(c) => {
@@ -495,7 +493,9 @@ fn apply_region_edits(doc: &mut VectorDocument, config: &EngineConfig) {
                 }
                 for s in doc.shapes.iter_mut().filter(|s| mine(s)) {
                     if s.fill.is_some() {
-                        s.fill = Some(FillStyle::Solid(c));
+                        // A shadow stays as faint as it is.
+                        let a = s.fill.as_ref().map_or(255, |f| f.color().a);
+                        s.fill = Some(FillStyle::Solid(Rgba8 { a, ..c }));
                     }
                     if let Some(st) = &mut s.stroke {
                         st.color = c;
@@ -519,7 +519,8 @@ pub fn on_clean_paper(
     config: &EngineConfig,
     read: impl FnOnce(&RasterImage) -> Result<Prepared, EngineError>,
 ) -> Result<Prepared, EngineError> {
-    match if config.profile == "pixel" { None } else { shadow::lift(image) } {
+    let plain = matches!(config.profile.as_str(), "pixel" | "photo" | "bw");
+    match if plain { None } else { shadow::lift(image) } {
         Some((clean, shadow)) => Ok(Prepared::OnShadow(Box::new(read(&clean)?), shadow)),
         None => read(image),
     }

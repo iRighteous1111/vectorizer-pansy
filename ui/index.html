@@ -978,7 +978,8 @@ $("#copy").onclick = async () => {
 $("#regionSame").onclick = () => {
   const colours = new Set([...picked].map(regionElement).filter(Boolean).map(regionColour));
   for (const el of sheet.firstElementChild.children) {
-    if (el.id && !el.id.endsWith("_seam") && colours.has(regionColour(el))) picked.add(el.id);
+    // Shadow layers are thin veils: their black is not the black of the drawing.
+    if (el.id && !/_seam$|^shadow_/.test(el.id) && colours.has(regionColour(el))) picked.add(el.id);
   }
   syncPanel();
   paint(false);
