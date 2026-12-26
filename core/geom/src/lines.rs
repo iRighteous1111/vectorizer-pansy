@@ -584,6 +584,25 @@ pub fn take_all_lines(img: &RasterImage, palette: &Palette) -> (Vec<Line>, Raste
     (lines, clean, painted)
 }
 
+/// Lines measured in a picture with something painted over may have an ink that is only a mixture
+/// with the paint. Those get the colour they have in the real picture.
+pub fn true_inks(lines: &mut [Line], real: &RasterImage) {
+    let (w, h) = (real.width as usize, real.height as usize);
+    for line in lines {
+        let at = |p: Point| (p.y.max(0.0) as usize).min(h - 1) * w + (p.x.max(0.0) as usize).min(w - 1);
+        let seen: Vec<Rgba> = line.path.iter().map(|q| rgb(crate::palette::pixel_rgba(real, at(q.0) % w, at(q.0) / w))).collect();
+        if seen.is_empty() {
+            continue;
+        }
+        let c = median_colour(&seen);
+        let true_ink = Rgba8::rgb(c[0].round() as u8, c[1].round() as u8, c[2].round() as u8);
+        let off = crate::palette::perceptual_dist(ir::color::srgb_to_oklab(true_ink), ir::color::srgb_to_oklab(line.ink));
+        if off > 0.12 {
+            line.ink = true_ink;
+        }
+    }
+}
+
 /// Several shades of one ink may be in use: a line takes the one of the areas it touches, or else
 /// the most common one.
 pub fn match_inks(lines: &mut [Line], labels: &[u16], width: usize, palette: &mut Palette) {

@@ -53,6 +53,12 @@ impl Area {
 /// Paints over the gradients of an opaque picture. `None` when there are none, or when parts of
 /// it change in a way that is no simple gradient, like a photo.
 pub fn flatten(img: &RasterImage) -> Option<Flattened> {
+    flatten_apart(img, 150.0)
+}
+
+/// The same with stand-ins that are only `apart` from the other colours. The closer they are to
+/// the gradient's own colour, the less do mixtures with them show.
+pub fn flatten_apart(img: &RasterImage, apart: f32) -> Option<Flattened> {
     let (w, h) = (img.width as usize, img.height as usize);
     let total = w * h;
     if w < 16 || h < 16 {
@@ -247,7 +253,7 @@ pub fn flatten(img: &RasterImage) -> Option<Flattened> {
     }
     let mut stand_ins: Vec<C3> = Vec::new();
     for g in &fields {
-        let c = stand_in(g.color_at(0.5), &plain, &drawn);
+        let c = stand_in(g.color_at(0.5), &plain, &drawn, apart);
         plain.push(c);
         stand_ins.push(c);
     }
@@ -933,7 +939,7 @@ fn blend(kind: GradientKind, pts: &[(Point, C3)], least: f64) -> Option<Gradient
 
 /// The gradient's own middle colour when no plain area looks like it. Otherwise the colour
 /// nearest to it that stands clear of everything drawn.
-fn stand_in(own: Rgba8, plain: &[C3], drawn: &[C3]) -> C3 {
+fn stand_in(own: Rgba8, plain: &[C3], drawn: &[C3], apart: f32) -> C3 {
     let own = [own.r as f32, own.g as f32, own.b as f32];
     let off = |a: C3, b: C3| d2(work(a, 1.0), work(b, 1.0)).sqrt();
     let room = |c: C3, taken: &[C3]| taken.iter().map(|&t| off(t, c)).fold(400.0, f32::min);
@@ -942,6 +948,6 @@ fn stand_in(own: Rgba8, plain: &[C3], drawn: &[C3]) -> C3 {
     }
     let steps = [10.0f32, 69.0, 128.0, 186.0, 245.0];
     let grid = (0..125).map(|k| [steps[k / 25], steps[k / 5 % 5], steps[k % 5]]);
-    let scored = grid.map(|c| (room(c, plain).min(room(c, drawn)).min(150.0), -off(c, own), c));
+    let scored = grid.map(|c| (room(c, plain).min(room(c, drawn)).min(apart), -off(c, own), c));
     scored.max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))).unwrap().2
 }

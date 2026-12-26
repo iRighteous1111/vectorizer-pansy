@@ -34,6 +34,14 @@ pub fn prepare_with_progress(
     progress: ProgressFn<'_>,
 ) -> Result<Prepared, EngineError> {
     progress("Analyzing image", 8);
+    // A picture nobody has compressed is measured more exactly than any network can read it, if it
+    // is flat artwork; the drawing tells.
+    if let Some((clean, k)) = preprocess::restore::restore(image, config) {
+        progress("Cleaning the picture", 12);
+        let config = &EngineConfig { crisp: true, ..config.clone() };
+        let read = geom::on_clean_paper(&clean, config, |image| prepare_drawing(image, config, progress))?;
+        return Ok(read.reduced(k as f64));
+    }
     geom::on_clean_paper(image, config, |image| prepare_drawing(image, config, progress))
 }
 

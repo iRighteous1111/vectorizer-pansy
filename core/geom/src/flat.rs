@@ -354,6 +354,42 @@ fn read_painted(img: &RasterImage, painted: crate::gradient::Flattened, cfg: &En
     }
     let (mut palette, map) = segment_opaque(&painted.image, cfg, painted.fields.len(), None)?;
     let scale = map.fine.as_ref().map_or(1, |f| f.scale) as f64;
+    give_back(&mut palette, &map, img, &painted, scale, cfg);
+    Some((palette, map))
+}
+
+/// Small spots where a stand-in was mixed with something else look like neither. They get the ink
+/// that comes closest to what is really there; next to a gradient, the gradient.
+pub(crate) fn correct_spots(map: &mut LabelMap, palette: &Palette, img: &RasterImage, painted: &crate::gradient::Flattened) {
+    let w = map.width;
+    if map.labels.len() * 4 != img.rgba.len() {
+        return;
+    }
+    let field = |ink: u16| {
+        let l = palette.oklab.get(ink as usize)?;
+        painted.fields.iter().find(|f| oklab_distance(srgb_to_oklab(rgb8(f.0)), *l) < 0.03)
+    };
+    let real = |cells: &[usize]| -> C3 { std::array::from_fn(|c| cells.iter().map(|&i| img.rgba[i * 4 + c] as f32).sum::<f32>() / cells.len() as f32) };
+    let off = |ink: u16, own: C3, at: usize| {
+        let shown = match field(ink) {
+            Some((_, g)) => g.rgb_at(g.position(Point::new((at % w) as f64, (at / w) as f64))).map(|v| v as f32),
+            None => palette.colors.get(ink as usize).map_or([f32::MAX; 3], |c| [c.r as f32, c.g as f32, c.b as f32]),
+        };
+        oklab_distance(lab(shown), lab(own))
+    };
+    crate::refine::recolour_islands(&mut map.labels, w, 400.0, |cells, own, around| {
+        let (real, at) = (real(cells), cells[cells.len() / 2]);
+        if around.is_empty() || off(own, real, at) < 0.09 {
+            return None;
+        }
+        let near = around.iter().map(|a| a.0).min_by(|&a, &b| off(a, real, at).total_cmp(&off(b, real, at)))?;
+        let any = (0..palette.colors.len() as u16).filter(|&k| field(k).is_none()).min_by(|&a, &b| off(a, real, at).total_cmp(&off(b, real, at)));
+        Some(any.filter(|&k| off(k, real, at) + 0.04 < off(near, real, at)).unwrap_or(near))
+    });
+}
+
+/// Puts the gradients in the place of their stand-in inks. `scale`: cells of the map per pixel.
+pub(crate) fn give_back(palette: &mut Palette, map: &LabelMap, img: &RasterImage, painted: &crate::gradient::Flattened, scale: f64, cfg: &EngineConfig) {
     for &(c, ref g) in &painted.fields {
         let mut g = g.clone();
         let l = srgb_to_oklab(rgb8(c));
@@ -363,12 +399,11 @@ fn read_painted(img: &RasterImage, painted: crate::gradient::Flattened, cfg: &En
             palette.gradients.push((k, g));
         }
     }
-    recolour(&mut palette, &map, img, &painted.image);
+    recolour(palette, map, img, &painted.image);
     // The page can only be filled with one colour; a gradient behind everything is a shape.
     if !cfg.strip_background && palette.gradients.iter().any(|g| Some(g.0) == palette.background_idx) {
         palette.background_idx = None;
     }
-    Some((palette, map))
 }
 
 /// Inks found only where gradients were painted over are mixtures with a stand-in. Their shapes
@@ -516,9 +551,14 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: usize, still: 
         return None;
     }
     let radius = (0.012 + 0.0011 * t_core).clamp(0.02, 0.042);
+    // The white rim of a sticker on nearly white paper: two inks that both cover a good part of a
+    // picture without noise are two on purpose.
+    let (broad, fine) = if cfg.crisp { ((total / 100) as u32, 0.011) } else { (u32::MAX, radius) };
     let mut centers: Vec<Oklab> = Vec::new();
-    for b in &bins {
-        if centers.iter().all(|&c| oklab_distance(c, b.2) >= radius) {
+    // In a crisp picture even thin lines and corners are calm, each a little different.
+    let least = if cfg.crisp { (total / 80_000).max(6) } else { 1 } as u32;
+    for b in bins.iter().filter(|b| b.1 >= least) {
+        if centers.iter().all(|&c| oklab_distance(c, b.2) >= if b.1 >= broad { fine } else { radius }) {
             centers.push(b.2);
             if centers.len() > 160 {
                 return None;
@@ -545,9 +585,9 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: usize, still: 
     let mut order: Vec<usize> = (0..cols.len()).collect();
     order.sort_by(|&a, &b| counts[b].cmp(&counts[a]));
     let mut keep: Vec<usize> = Vec::new();
-    let min_support = (total / 60_000).max(9) as u32;
+    let min_support = if cfg.crisp { (total / 12_000).max(30) } else { (total / 60_000).max(9) } as u32;
     for &k in &order {
-        if counts[k] < min_support || keep.iter().any(|&q| oklab_distance(centers[q], centers[k]) < radius) {
+        if counts[k] < min_support || keep.iter().any(|&q| oklab_distance(centers[q], centers[k]) < if counts[k] >= broad { fine } else { radius }) {
             continue;
         }
         keep.push(k);
@@ -1029,7 +1069,7 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: usize, still: 
         let m = grain.len() / 2;
         *grain.select_nth_unstable_by(m, f32::total_cmp).1
     };
-    let scale = crate::refine::scale_for(w, h);
+    let scale = if cfg.crisp { 2 } else { crate::refine::scale_for(w, h) };
     if debug {
         eprintln!("noise={noise:.2} scale={scale}");
     }

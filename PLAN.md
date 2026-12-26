@@ -86,18 +86,24 @@ dikey, aynı hizadakiler tek konumda; şekil bir bütün olarak uymuyorsa eski y
 parlak dolgunun yanında siyah sanılması (`misread`: karar parlaklığa göre);
 yumuşak gölgeler (`shadow.rs`): çizimden önce resimden ayrılır, sonra altına en çok 9 saydam katman (`shadow_N`) olarak konur;
 kâğıt rengindeki kenar ayrı şekil olur (`rim`); saydam PNG'lerin gölgesi de saydam kalır; DXF'te gölge yok; büyük resimlerde büyük
-şekiller daha geniş toleransla çizilir (`FitOptions::ease`): aynı doğrulukta 2-12 kat az düğüm.
+şekiller daha geniş toleransla çizilir (`FitOptions::ease`): aynı doğrulukta 2-12 kat az düğüm;
+**bozuk resimlerin önce onarılması** (`preprocess/restore.rs`, `reader.rs`, model `models/reader_v1.bin`, eğitimi `ml/reader`):
+sıkıştırılmış, bulanık ya da küçültülmüş resim kendi eğittiğimiz ağdan keskin ve çoğunlukla iki kat büyük çıkar, sonra
+bilinen motor onu temiz bir resim gibi ölçer (`EngineConfig::crisp`, `Prepared::reduced`). Hiç bozulmamış resimler ağdan
+geçmez (`is_untouched`), 2200 pikselden büyükler de. Çizgi film yolunda da gerçek gradyanlar (`gradient::flatten_apart`).
+Denenip bırakılanlar: bölgeleri doğrudan ağın sınır çıktısından okuyan ayrı bir motor (büyük çıkartmada eşit, küçük
+logoda kötü) ve birbirinin devamı olan kenarları tek eğri çizmek (ölçülebilir kazancı yok).
 
 Kalan:
 1. Genel yolda (çizgi film, fotoğraf) harflerin iç köşeleri, ör. "k", hâlâ yuvarlanabiliyor.
 2. Çok ince ve sık çizgiler (gitar telleri, sap parçaları) ile iki ucu da başka çizgiye değen kısa ince çizgiler hâlâ
    alan olarak okunuyor, parçalı çıkabiliyor. Çok soluk ayraç çizgileri
    (zeminden ~15 ton farklı) hiç bulunmuyor: iz aşamasında çıkmıyorlar, nedeni henüz ölçülmedi.
-3. Düşük çözünürlüklü ve bozuk JPEG'lerde kalan fazla düğüm (ör. `fluent_rocket_lowres_q35`: 480 düğüm).
+3. 200 piksel genişliğindeki bozuk logolarda ince harfler hâlâ hatalı çıkabiliyor (ör. eclipse, diners club).
 4. Eski çizici (`fit.rs`, `optimize.rs`) yalnızca piksel art ve tam paletli görsellerde kullanılıyor; bunlar da
    yeni çiziciye geçince silinecek.
 
-5. Kısa kenarı 40 pikselin altındaki, çok renkli ve sıkıştırılmış logolar (ör. 200×42 JPEG) hâlâ kötü.
+5. Onarım, orta boy bir resimde birkaç saniye sürüyor; işlemcide çalışıyor, ekran kartı kullanılmıyor.
 6. Serbest ışık gölge (üst üste binen birçok yarı saydam gradyan, ağ gradyanı) hâlâ bantlara bölünüyor.
 7. Doku ve ton dolu büyük görsellerde (fotoğraf gibi) genel yol yavaş: 4 megapiksel için yaklaşık 12 sn.
 8. Beyaz zemindeki beyaz kenarlı küçük (300 piksel) çıkartmalarda kenar hâlâ pürüzlü; genel yolda kalın siyah çizginin

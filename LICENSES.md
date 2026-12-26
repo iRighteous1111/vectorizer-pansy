@@ -39,5 +39,8 @@
 | --- | --- | --- | --- |
 | `VectorCleanNet` (`models/vector_clean_v1.onnx`, `models/vector_clean_v1.vcw`) | `MIT OR Apache-2.0` | Faz 3 | Self-trained compact flat-graphic restoration model trained exclusively on procedural synthetic pairs |
 | `StructureHintNet` (`models/structure_hint_v1.onnx`, `models/structure_hint_v1.vcw`) | `MIT OR Apache-2.0` | Faz 4 | Self-trained corner & straight-vs-curve structural hint predictor trained on isolated procedural shapes |
+| Reading network (`models/reader_v1.bin`) | `MIT OR Apache-2.0` | 1.3 | Self-trained by `ml/reader`, only on drawings of the public domain |
+| Openclipart drawings ([`nyuuzyou/openclipart`](https://huggingface.co/datasets/nyuuzyou/openclipart)) | `CC0-1.0` | 1.3 | Training data of the reading network; not in the repository |
+| `zstandard`, `resvg-py` | `BSD-3-Clause` / `MIT` | 1.3 | Offline sample generation in `ml/reader`, not linked into the program |
 | `PyTorch`, `numpy`, `pillow`, `opencv-python-headless`, `onnx`, `onnxruntime` | `BSD-3-Clause` / `MIT` / `Apache-2.0` / `HPND` | Faz 3 | Offline training & ONNX export toolchain (`ml/.venv/`, not linked into Rust binary) |
 | `realesr-animevideov3` (Real-ESRGAN) | `BSD-3-Clause` | Faz 3 | Optional external animation upscaler reference (no GPL) |

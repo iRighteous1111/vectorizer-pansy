@@ -197,8 +197,10 @@ fn explains(pieces: &[&Piece], drawn: &[Vec<Point>], o: &FitOptions, least: usiz
         return false;
     }
     let m = cut.len() / 2;
-    // The gap between a right angle and the arc of radius r inside it is 0.414 r.
-    *cut.select_nth_unstable_by(m, f64::total_cmp).1 < 0.414 * o.sharp_radius() * if many { 1.4 } else { 1.0 }
+    // The gap between a right angle and the arc of radius r inside it is 0.414 r. An enlarged
+    // picture has corners only as sharp as the small one could tell.
+    let sharp = o.sharp_radius().max(0.95 * o.px);
+    *cut.select_nth_unstable_by(m, f64::total_cmp).1 < 0.414 * sharp * if many { 1.4 } else { 1.0 }
 }
 
 /// One closed outline with at least six right angles, or `None` if it is anything else.
