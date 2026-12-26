@@ -540,6 +540,9 @@ pub struct EngineConfig {
     /// Radius multiplier for rounded corners.
     pub corner_radius: f32,
     pub edits: Vec<Edit>,
+    /// The picture was cleaned and enlarged, so its edges are in place already. Set by the program.
+    #[serde(skip)]
+    pub crisp: bool,
 }
 
 impl Default for EngineConfig {
@@ -561,6 +564,7 @@ impl Default for EngineConfig {
             corner_sharpness: 0.5,
             corner_radius: 1.0,
             edits: Vec::new(),
+            crisp: false,
         }
     }
 }

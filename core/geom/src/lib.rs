@@ -220,6 +220,7 @@ fn prepare_flat(image: &RasterImage, config: &EngineConfig, report: &dyn Fn(&str
         unit: labels.fine.as_ref().map_or(1, |f| f.scale) as f64,
         blur: labels.blur,
         reduce: labels.fine.as_ref().map_or(1, |f| f.scale) as f64,
+        zoom: 1.0,
         lines: Vec::new(),
         thin: Vec::new(),
         style: style::settings(),
@@ -247,6 +248,8 @@ pub struct Outlines {
     blur: f64,
     /// Graph units per output unit.
     reduce: f64,
+    /// How many times larger the picture was made before it was read.
+    zoom: f64,
     /// Hairlines drawn as strokes on top.
     lines: Vec<segment::LineRun>,
     /// Thin lines of varying width, drawn on top.
@@ -262,6 +265,22 @@ impl Prepared {
             Prepared::Drawn(_) => true,
             Prepared::Outlines(_) => false,
             Prepared::OnShadow(p, _) => p.is_drawn(),
+        }
+    }
+
+    /// The same drawing in the measures of a picture `k` times smaller than the one that was read.
+    pub fn reduced(self, k: f64) -> Prepared {
+        match self {
+            Prepared::Outlines(o) => Prepared::Outlines(Outlines { reduce: o.reduce * k, zoom: k, ..o }),
+            Prepared::Drawn(mut doc) => {
+                doc.scale(1.0 / k);
+                Prepared::Drawn(doc)
+            }
+            Prepared::OnShadow(p, shapes) => {
+                let mut doc = VectorDocument { shapes, ..VectorDocument::new(1.0, 1.0) };
+                doc.scale(1.0 / k);
+                Prepared::OnShadow(Box::new(p.reduced(k)), doc.shapes)
+            }
         }
     }
 
@@ -352,7 +371,7 @@ fn solve_contours(
     let blur = 0.12 + 0.25 * o.blur;
     let sigma = relations::image_noise(vg.edges.iter().map(|e| (&e.points[..], e.is_closed)), unit);
     let opts = contour::FitOptions {
-        px: unit,
+        px: unit * o.zoom,
         unit,
         sigma,
         blur: blur * unit,
@@ -365,7 +384,8 @@ fn solve_contours(
         radius: config.corner_radius.clamp(0.0, 6.0) as f64,
         overrides: Vec::new(),
         tol: 0.0,
-        ease: (size.0.max(size.1) / unit / 800.0).clamp(1.0, 2.5),
+        // In a very small picture every fraction of a pixel counts.
+        ease: (size.0.max(size.1) / unit / 800.0).clamp(1.0, 2.5) / (1.0 + (o.zoom - 1.0) * ((500.0 - size.0.max(size.1) / o.reduce) / 300.0).clamp(0.0, 1.0)),
     };
     let reduce = o.reduce;
     // Corner edits of one outline. Edits without a contour id go to whatever lies there.
@@ -630,6 +650,11 @@ impl VectorGraphEngine {
         };
         let image: &RasterImage = denoised.as_ref().unwrap_or(image);
         report("Extracting palette & removing fringes", 60);
+        // Only a restored picture is even enough to tell a gradient from uneven shading.
+        let shaded = image;
+        let opaque = image.rgba.iter().skip(3).step_by(4).all(|&a| a >= 250);
+        let painted = if config.crisp && opaque && flat::may_shade(config) { gradient::flatten_apart(image, 45.0) } else { None };
+        let image = painted.as_ref().map_or(image, |p| &p.image);
         let palette = extract_palette(image, config);
         report("Segmenting regions & anti-halo pass", 70);
         let mut palette = palette;
@@ -664,7 +689,14 @@ impl VectorGraphEngine {
             }
             segment::refine_stroke_colours(image, &label_map, &mut palette);
         }
+        if painted.is_some() {
+            lines::true_inks(&mut thin, shaded);
+        }
         lines::match_inks(&mut thin, &label_map.labels, label_map.width as usize, &mut palette);
+        if let Some(p) = &painted {
+            flat::correct_spots(&mut label_map, &palette, shaded, p);
+            flat::give_back(&mut palette, &label_map, shaded, p, 1.0, config);
+        }
         report("Building shared-edge Vector Graph", 78);
         let vg = build_vector_graph(image, &label_map, &palette, config);
 
@@ -674,6 +706,7 @@ impl VectorGraphEngine {
                 unit: style::scale() as f64,
                 blur: 0.7,
                 reduce: 1.0,
+                zoom: 1.0,
                 lines: label_map.line_runs,
                 thin,
                 style: style::settings(),

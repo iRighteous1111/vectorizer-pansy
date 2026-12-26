@@ -20,7 +20,7 @@ If Windows says *"Windows protected your PC"*, click **More info**, then **Run a
 | Stickers, also WhatsApp ones | Clean rim, and the soft shadow stays a soft shadow under it |
 | Pixel figures and block letters | Straight sides, even from small JPEGs |
 | Transparent PNGs | Same quality; empty areas and see-through shadows stay as they are |
-| Small or compressed JPEGs of logos | Usable, but very small print can be lost |
+| Small, blurred or compressed pictures from chats and the web | Repaired first by a small network of our own (it runs offline on the processor), then drawn; very small print can still be lost |
 | Cartoons and line art | Continuous outlines, thin lines as strokes |
 | Photos | A posterised look with thousands of shapes |
 | Gradients | Linear, round and elliptical ones stay real gradients, also where several meet; very free shading becomes steps of flat colour |

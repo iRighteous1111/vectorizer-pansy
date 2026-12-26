@@ -34,6 +34,14 @@ pub fn prepare_with_progress(
     progress: ProgressFn<'_>,
 ) -> Result<Prepared, EngineError> {
     progress("Analyzing image", 8);
+    // A picture nobody has compressed is measured more exactly than any network can read it, if it
+    // is flat artwork; the drawing tells.
+    if let Some((clean, k)) = preprocess::restore::restore(image, config) {
+        progress("Cleaning the picture", 12);
+        let config = &EngineConfig { crisp: true, ..config.clone() };
+        let read = geom::on_clean_paper(&clean, config, |image| prepare_drawing(image, config, progress))?;
+        return Ok(read.reduced(k as f64));
+    }
     geom::on_clean_paper(image, config, |image| prepare_drawing(image, config, progress))
 }
 
@@ -54,6 +62,9 @@ fn prepare_drawing(image: &RasterImage, config: &EngineConfig, progress: Progres
 
 /// Any other picture: cleaned up where it is damaged, then read by its areas and lines.
 fn prepare_general(image: &RasterImage, config: &EngineConfig, progress: ProgressFn<'_>) -> Result<Prepared, EngineError> {
+    if config.crisp {
+        return VectorGraphEngine.prepare(image, config, Some(progress));
+    }
     progress("Analyzing image quality", 12);
     let (cleaned, outcome) = preprocess_image(image, config);
     if outcome.ran_model {

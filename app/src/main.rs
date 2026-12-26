@@ -1126,6 +1126,29 @@ mod tests {
         assert!((3..=9).contains(&doc.structural_stats().shape_count), "{}", doc.structural_stats().shape_count);
     }
 
+    /// Repairing a picture must neither close its holes nor bring gradients where none are wanted.
+    #[test]
+    fn repaired_pictures_keep_holes_and_colour_limits() {
+        let ramp = |hole: bool| {
+            let rgba = (0..96 * 64).flat_map(|i| {
+                let (x, y) = (i % 96, i / 96);
+                let inside = hole && (43..53).contains(&x) && (27..37).contains(&y);
+                [(x * 2 + 20) as u8, 80, (200 - x) as u8, if inside { 0 } else { 255 }]
+            });
+            ir::RasterImage { width: 96, height: 64, rgba: rgba.collect() }
+        };
+        for profile in ["auto", "photo"] {
+            let config = EngineConfig { profile: profile.into(), ai_preprocess: "on".into(), ..EngineConfig::default() };
+            let doc = create_engine("vector_graph_ai").unwrap().vectorize(&ramp(true), &config).unwrap();
+            let drawn = image::load_from_memory(&export_png(&doc).unwrap()).unwrap().to_rgba8();
+            assert_eq!(drawn.get_pixel(drawn.width() / 2, drawn.height() / 2).0[3], 0, "{profile}: the hole");
+            assert_eq!(drawn.get_pixel(drawn.width() / 5, drawn.height() / 2).0[3], 255, "{profile}: beside it");
+        }
+        let few = EngineConfig { max_colors: Some(2), ai_preprocess: "on".into(), ..EngineConfig::default() };
+        let doc = create_engine("vector_graph_ai").unwrap().vectorize(&ramp(false), &few).unwrap();
+        assert!(doc.shapes.iter().all(|s| !matches!(s.fill, Some(ir::FillStyle::Gradient(_)))));
+    }
+
     /// Square cells of a few pixels in a compressed picture: every side is level or plumb.
     #[test]
     fn pixel_figures_get_straight_sides() {
