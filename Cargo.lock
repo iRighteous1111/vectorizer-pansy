@@ -58,7 +58,7 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "bench"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -196,7 +196,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "engines"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "geom",
  "ir",
@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "geom"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "ir",
 ]
@@ -379,7 +379,7 @@ dependencies = [
 
 [[package]]
 name = "ir"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -563,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "preprocess"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "ir",
  "serde",
@@ -786,7 +786,7 @@ dependencies = [
 
 [[package]]
 name = "svg-export"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "ir",
 ]
@@ -1028,7 +1028,7 @@ dependencies = [
 
 [[package]]
 name = "vectorizer-app"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "base64",

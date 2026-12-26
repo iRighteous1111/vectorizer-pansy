@@ -80,7 +80,13 @@ düz grafik yolunun sonucunun orijinalle karşılaştırılması (`engines/judge
 çizilir, hata × düğüm yarıya iniyorsa o seçilir; açık zemindeki kısa ince çizgiler (kirpik, tırtık, kaş ucu);
 küçük alanların da kenarından uzakta gösterdiği kendi rengini alması (`refine_region_colours`); koyu zemindeki uzun, eşit kalınlıktaki açık çizgiler
 (`take_all_lines`: aynı ölçüm resmin negatifinde);
-keskin köşeli çerçevelerin köşesini koruması (alan olarak okunuyor).
+keskin köşeli çerçevelerin köşesini koruması (alan olarak okunuyor);
+dik açılı şekillerin (piksel figürler, blok harfler) bütün kenarlarının birlikte okunması (`square.rs`): hepsi tam yatay ya da
+dikey, aynı hizadakiler tek konumda; şekil bir bütün olarak uymuyorsa eski yol kullanılır; JPEG'de koyu rengin
+parlak dolgunun yanında siyah sanılması (`misread`: karar parlaklığa göre);
+yumuşak gölgeler (`shadow.rs`): çizimden önce resimden ayrılır, sonra altına en çok 9 saydam katman (`shadow_N`) olarak konur;
+kâğıt rengindeki kenar ayrı şekil olur (`rim`); saydam PNG'lerin gölgesi de saydam kalır; DXF'te gölge yok; büyük resimlerde büyük
+şekiller daha geniş toleransla çizilir (`FitOptions::ease`): aynı doğrulukta 2-12 kat az düğüm.
 
 Kalan:
 1. Genel yolda (çizgi film, fotoğraf) harflerin iç köşeleri, ör. "k", hâlâ yuvarlanabiliyor.
@@ -94,9 +100,11 @@ Kalan:
 5. Kısa kenarı 40 pikselin altındaki, çok renkli ve sıkıştırılmış logolar (ör. 200×42 JPEG) hâlâ kötü.
 6. Serbest ışık gölge (üst üste binen birçok yarı saydam gradyan, ağ gradyanı) hâlâ bantlara bölünüyor.
 7. Doku ve ton dolu büyük görsellerde (fotoğraf gibi) genel yol yavaş: 4 megapiksel için yaklaşık 12 sn.
-8. Düz yolda sticker gölgeleri kırıntılı çıkabiliyor; genel yolda ise kalın siyah çizginin kenarında gri saçak
-   kalabiliyor ve gradyanlar bantlanıyor.
+8. Beyaz zemindeki beyaz kenarlı küçük (300 piksel) çıkartmalarda kenar hâlâ pürüzlü; genel yolda kalın siyah çizginin
+   kenarında gri saçak kalabiliyor ve gradyanlar bantlanıyor.
 9. Genel yolda koyu zemindeki küçük açık yazılar (ekran görüntüsü, ~10 piksel) bozuluyor: "total", "sharp".
+10. Küçük JPEG'de yuvarlak hatlar hâlâ hafif dalgalı olabiliyor. `square.rs` yalnızca dik açılara bakıyor; aynı fikir
+    paralel kenarlara, eşit kalınlıklara ve ortak merkezli yaylara genişletilebilir.
 
 Son ölçüm (`bench`, `vector_graph_ai`, 25.12.2026): kapsama hatası gerçek 0.0023 → 0.0016, sentetik 0.0011 → 0.0006.
 

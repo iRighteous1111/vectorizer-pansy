@@ -448,9 +448,11 @@ fn solve_one(sh: &Shape, o: &FitOptions, sw: &Switches, tol_prim: f64) -> Solved
     let o = &opts;
 
     let loop_pts = &s[..s.len() - 1];
-    let traced = fit_closed(loop_pts, o);
+    let square = crate::square::outline(loop_pts, o);
+    let right_angled = square.is_some();
+    let traced = square.or_else(|| fit_closed(loop_pts, o));
     let mut primitive = None;
-    if sw.primitives && matches!(o.mode, crate::contour::CornerMode::Auto) && o.overrides.is_empty() {
+    if sw.primitives && !right_angled && matches!(o.mode, crate::contour::CornerMode::Auto) && o.overrides.is_empty() {
         // Four axis-parallel strokes meeting in sharp corners are a rectangle.
         if let Some(f) = &traced {
             primitive = as_rect(f);
@@ -473,7 +475,7 @@ fn solve_one(sh: &Shape, o: &FitOptions, sw: &Switches, tol_prim: f64) -> Solved
     }
 
     let mut fit = traced;
-    if primitive.is_none() {
+    if primitive.is_none() && !right_angled {
         // Halves meet in a fixed way on the axis, so an edited corner there needs the whole outline.
         let free = |(ax, m): &&(Point, Motion)| {
             let r = m.apply(c);
@@ -668,7 +670,7 @@ mod tests {
     use crate::contour::CornerMode;
 
     fn opts() -> FitOptions {
-        FitOptions { px: 1.0, unit: 1.0, sigma: 0.08, blur: 0.45, mode: CornerMode::Auto, sharpness: 0.5, radius: 1.0, overrides: Vec::new(), tol: 0.0 }
+        FitOptions { px: 1.0, unit: 1.0, sigma: 0.08, blur: 0.45, mode: CornerMode::Auto, sharpness: 0.5, radius: 1.0, overrides: Vec::new(), tol: 0.0, ease: 1.0 }
     }
 
     fn all_on() -> Switches {

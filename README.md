@@ -17,7 +17,9 @@ If Windows says *"Windows protected your PC"*, click **More info**, then **Run a
 | Image | Result |
 | --- | --- |
 | Logos, icons, lettering, flat illustrations | Exact shapes with few nodes, real circles and rectangles |
-| Transparent PNGs | Same quality; empty areas stay empty |
+| Stickers, also WhatsApp ones | Clean rim, and the soft shadow stays a soft shadow under it |
+| Pixel figures and block letters | Straight sides, even from small JPEGs |
+| Transparent PNGs | Same quality; empty areas and see-through shadows stay as they are |
 | Small or compressed JPEGs of logos | Usable, but very small print can be lost |
 | Cartoons and line art | Continuous outlines, thin lines as strokes |
 | Photos | A posterised look with thousands of shapes |

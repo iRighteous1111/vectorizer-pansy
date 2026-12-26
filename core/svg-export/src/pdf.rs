@@ -140,6 +140,9 @@ fn write_pdf_shape(out: &mut String, shape: &Shape, gradients: &[&Gradient]) {
     out.push_str("q\n");
     if let Some(FillStyle::Solid(c)) = shape.fill {
         push_rgb(out, "rg", c);
+        if c.a < 255 {
+            let _ = writeln!(out, "/A{} gs", c.a);
+        }
     }
     if let Some(st) = &shape.stroke {
         // A stroke takes its gradient from a pattern.
@@ -294,7 +297,11 @@ pub fn export_pdf(doc: &VectorDocument) -> Vec<u8> {
     let shadings: String = gradients.iter().enumerate().map(|(k, g)| format!("/Sh{k} {} ", shading(g))).collect();
     let pattern = |(k, g): (usize, &&Gradient)| format!("/P{k} << /PatternType 2 /Shading {} /Matrix {} >> ", shading(g), pattern_matrix(g, h));
     let patterns: String = gradients.iter().enumerate().filter(|g| crate::strokes_with(doc, g.1)).map(pattern).collect();
-    let resources = [("Shading", shadings), ("Pattern", patterns)].into_iter().filter(|r| !r.1.is_empty());
+    let mut veils: Vec<u8> = doc.shapes.iter().filter_map(|s| s.fill.as_ref()).map(|f| f.color().a).filter(|&a| a < 255).collect();
+    veils.sort_unstable();
+    veils.dedup();
+    let veils: String = veils.iter().map(|&a| format!("/A{a} << /ca {:.4} >> ", a as f64 / 255.0)).collect();
+    let resources = [("Shading", shadings), ("Pattern", patterns), ("ExtGState", veils)].into_iter().filter(|r| !r.1.is_empty());
     let resources: String = resources.map(|(name, all)| format!("/{name} << {all}>> ")).collect();
     offsets[3] = pdf.len();
     pdf.extend_from_slice(

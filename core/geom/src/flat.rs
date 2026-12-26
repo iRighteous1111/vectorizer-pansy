@@ -400,6 +400,29 @@ fn recolour(palette: &mut Palette, map: &LabelMap, img: &RasterImage, painted: &
     }
 }
 
+/// The ink a small island really has, if compression made it look like another one. Colour is kept
+/// at half the resolution: beside a bright fill, dark blue turns brown, and that looks like black
+/// mixed with the fill. Brightness is kept, and tells them apart. `seen` is the brightness of the
+/// island's pixels, `around` the inks it touches with the length of the border, `bright` the
+/// brightness of every ink.
+fn misread(mut seen: Vec<f32>, own: u16, around: &[(u16, usize)], bright: &[f32]) -> Option<u16> {
+    seen.sort_by(f32::total_cmp);
+    let a = bright[own as usize];
+    let border: usize = around.iter().map(|n| n.1).sum();
+    let mut near: Vec<(usize, u16, f32)> = around.iter().filter(|n| n.1 * 6 > border).map(|n| (n.1, n.0, bright[n.0 as usize])).collect();
+    near.sort_by_key(|n| std::cmp::Reverse(n.0));
+    // The pixels closest to the island's own ink, but for a few stray ones.
+    let stray = seen.len() * 3 / 20;
+    near.iter()
+        .find(|&&(_, _, b)| {
+            // Only an ink between the island's and that of the fill looks like a mixture of both.
+            let between = near.iter().any(|f| (a - b) * (f.2 - b) < 0.0);
+            let best = if a < b { seen.get(stray) } else { seen.len().checked_sub(stray + 1).map(|k| &seen[k]) };
+            between && (a - b).abs() > 25.0 && best.is_some_and(|y| (y - b) / (a - b) < 0.35)
+        })
+        .map(|n| n.1)
+}
+
 /// Share of its own ink that the clearest pixel of a small spot must have.
 const SHOWS: f32 = 0.6;
 const SHARED: f32 = 0.33;
@@ -982,6 +1005,16 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: usize, still: 
         }
     }
 
+    // The same speck is as many pixels more as the picture is larger.
+    let size = (w.max(h) as f64 / 800.0).clamp(1.0, 3.0).powi(2);
+    let luma = |c: C3| 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+    let bright: Vec<f32> = col.iter().map(|&c| luma(c)).collect();
+    if compressed {
+        crate::refine::recolour_islands(&mut labels, w, 60.0 * size, |pixels, own, around| {
+            misread(pixels.iter().map(|&i| luma(raw_px[i])).collect(), own, around, &bright)
+        });
+    }
+
     // 6. Exact layout on a finer grid.
     let raw: Vec<C3> = raw_px.iter().map(|&c| work(c)).collect();
     // Grain, judged away from clipped black and white where it cannot show.
@@ -1023,8 +1056,12 @@ fn segment_opaque(img: &RasterImage, cfg: &EngineConfig, painted: usize, still: 
             share(x, y) > SHOWS || share(x, y).min(share(x + 1, y)).min(share(x, y + 1)).min(share(x + 1, y + 1)) > SHARED
         })
     };
-    // The same speck is as many pixels more as the picture is larger.
-    let size = (w.max(h) as f64 / 800.0).clamp(1.0, 3.0).powi(2);
+    if compressed {
+        fine.recolour(60.0 * cell * size, |cells, own, around| {
+            let at = cells.iter().map(|&c| (c % fine_w / scale, c / fine_w / scale)).filter(|p| p.0 < w && p.1 < h);
+            misread(at.map(|(x, y)| luma(raw_px[y * w + x])).collect(), own, around, &bright)
+        });
+    }
     fine.drop_crumbs(cell * size * (0.3 * cfg.filter_speckle as f64).max(0.8), if compressed { 12.0 * cell * size } else { 0.0 }, shows);
 
     // Only inks that are still used.
@@ -1820,6 +1857,21 @@ pub fn precise_points(steps: &[((usize, usize), (usize, usize))], closed: bool, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Black, dark blue and yellow. A patch beside yellow that is nowhere darker than the blue is
+    /// blue; one with truly black pixels is black, and so is one that touches no yellow.
+    #[test]
+    fn brightness_tells_which_dark_ink_a_patch_has() {
+        let bright = [1.0, 43.0, 186.0];
+        let brown: Vec<f32> = (0..40).map(|k| 38.0 + (k % 11) as f32 * 3.0).collect();
+        let black: Vec<f32> = (0..40).map(|k| if k % 3 == 0 { 4.0 } else { 45.0 }).collect();
+        let both = [(1, 14), (2, 12)];
+        assert_eq!(misread(brown.clone(), 0, &both, &bright), Some(1));
+        assert_eq!(misread(black, 0, &both, &bright), None);
+        assert_eq!(misread(brown.clone(), 0, &[(1, 26)], &bright), None);
+        assert_eq!(misread(brown, 0, &[(2, 26)], &bright), None);
+        assert_eq!(misread(Vec::new(), 0, &both, &bright), None);
+    }
 
     /// A thin orange part that was taken for grey gets its orange back. Orange that spills over
     /// the edge of an orange shape stays what it was.

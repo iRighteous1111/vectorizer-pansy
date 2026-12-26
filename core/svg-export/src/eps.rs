@@ -1,5 +1,5 @@
 use crate::pdf::{page_content, pattern_matrix, shading};
-use ir::VectorDocument;
+use ir::{FillStyle, Rgba8, VectorDocument};
 
 /// The PDF drawing operators in PostScript. PDF keeps separate colours for filling and stroking,
 /// PostScript has one, so both are remembered until something is painted.
@@ -18,8 +18,34 @@ const PROLOG: &str = "\
 /B{gsave f grestore S}bind def /B*{gsave f* grestore S}bind def
 ";
 
+/// PostScript knows no see-through fills. The layers of a shadow lie on each other and on white
+/// paper, so each gets the colour it has there.
+fn opaque(doc: &VectorDocument) -> VectorDocument {
+    let mut doc = doc.clone();
+    let paper = doc.background.unwrap_or(Rgba8::rgb(255, 255, 255));
+    let ground = [paper.r as f64, paper.g as f64, paper.b as f64];
+    let mut below = ground;
+    for s in doc.shapes.iter_mut() {
+        let shadow = s.is_shadow();
+        let Some(FillStyle::Solid(c)) = &mut s.fill else { continue };
+        if c.a == 255 {
+            continue;
+        }
+        let a = c.a as f64 / 255.0;
+        let on = if shadow { below } else { ground };
+        let mixed = [(c.r, 0), (c.g, 1), (c.b, 2)].map(|(v, k)| v as f64 * a + on[k] * (1.0 - a));
+        if shadow {
+            below = mixed;
+        }
+        let [r, g, b] = mixed.map(|v| v.round() as u8);
+        *c = Rgba8::rgb(r, g, b);
+    }
+    doc
+}
+
 /// Export a `VectorDocument` as Encapsulated PostScript, for cutters and older layout programs.
 pub fn export_eps(doc: &VectorDocument) -> String {
+    let doc = &opaque(doc);
     let (w, h) = (doc.width.max(1.0), doc.height.max(1.0));
     let gradients = crate::gradients_of(doc);
     let mut shadings: String = gradients.iter().enumerate().map(|(k, g)| format!("/Sh{k} {} def\n", shading(g))).collect();

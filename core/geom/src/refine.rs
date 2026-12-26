@@ -635,46 +635,16 @@ impl Fine {
     /// So are islands up to `doubtful` cells that `real` does not vouch for; it gets the cells of
     /// the island, its ink and the ink around.
     pub fn drop_crumbs(&mut self, min: f64, doubtful: f64, real: impl Fn(&[usize], u16, u16) -> bool) {
-        let (w, h) = (self.width, self.height);
-        let mut seen = vec![false; w * h];
-        for s in 0..w * h {
-            if seen[s] {
-                continue;
-            }
-            let l = self.labels[s];
-            let mut comp = vec![s];
-            seen[s] = true;
-            let mut around: Vec<(u16, usize)> = Vec::new();
-            let mut q = 0;
-            while q < comp.len() {
-                let i = comp[q];
-                q += 1;
-                let (x, y) = (i % w, i / w);
-                for j in [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)]
-                    .into_iter()
-                    .flatten()
-                {
-                    if self.labels[j] == l {
-                        if !seen[j] {
-                            seen[j] = true;
-                            comp.push(j);
-                        }
-                    } else if let Some(a) = around.iter_mut().find(|a| a.0 == self.labels[j]) {
-                        a.1 += 1;
-                    } else {
-                        around.push((self.labels[j], 1));
-                    }
-                }
-            }
-            if (comp.len() as f64) < min.max(doubtful) {
-                if let Some(&(b, _)) = around.iter().max_by_key(|a| a.1).filter(|b| (comp.len() as f64) < min || !real(&comp, l, b.0)) {
-                    for i in comp {
-                        self.labels[i] = b;
-                        self.share[i] = [255, 0];
-                    }
-                }
-            }
-        }
+        self.recolour(min.max(doubtful), |cells, own, around| {
+            let b = around.iter().max_by_key(|a| a.1)?.0;
+            ((cells.len() as f64) < min || !real(cells, own, b)).then_some(b)
+        });
+    }
+
+    /// [`recolour_islands`] for the exact layout.
+    pub fn recolour(&mut self, limit: f64, pick: impl Fn(&[usize], u16, &[(u16, usize)]) -> Option<u16>) {
+        let changed = recolour_islands(&mut self.labels, self.width, limit, pick);
+        changed.into_iter().for_each(|i| self.share[i] = [255, 0]);
     }
 
     /// Edge position between two neighbouring cells with inks `a` and `b`, as an offset from
@@ -686,6 +656,54 @@ impl Fine {
         }
         p / (p - q) - 0.5
     }
+}
+
+/// Asks `pick` for the ink of every island below `limit` cells. It gets the cells, their ink and
+/// the inks around with the length of the shared border; `None` keeps the island. Returns the
+/// cells that changed.
+pub fn recolour_islands(labels: &mut [u16], w: usize, limit: f64, pick: impl Fn(&[usize], u16, &[(u16, usize)]) -> Option<u16>) -> Vec<usize> {
+    let h = labels.len() / w;
+    // Judged by the layout as it came, so that the order does not matter.
+    let before = labels.to_vec();
+    let mut seen = vec![false; w * h];
+    let mut changed = Vec::new();
+    for s in 0..w * h {
+        if seen[s] {
+            continue;
+        }
+        let l = before[s];
+        let mut comp = vec![s];
+        seen[s] = true;
+        let mut around: Vec<(u16, usize)> = Vec::new();
+        let mut q = 0;
+        while q < comp.len() {
+            let i = comp[q];
+            q += 1;
+            let (x, y) = (i % w, i / w);
+            for j in [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)]
+                .into_iter()
+                .flatten()
+            {
+                if before[j] == l {
+                    if !seen[j] {
+                        seen[j] = true;
+                        comp.push(j);
+                    }
+                } else if let Some(a) = around.iter_mut().find(|a| a.0 == before[j]) {
+                    a.1 += 1;
+                } else {
+                    around.push((before[j], 1));
+                }
+            }
+        }
+        if (comp.len() as f64) < limit {
+            if let Some(b) = pick(&comp, l, &around) {
+                comp.iter().for_each(|&i| labels[i] = b);
+                changed.extend(comp);
+            }
+        }
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -707,5 +725,20 @@ mod tests {
             f.labels.iter().filter(|&&l| l == 1).count()
         };
         assert_eq!((spots(true), spots(false)), (4, 0));
+    }
+
+    /// Three patches in a row that all ask for their right neighbour's ink: each gets the ink that
+    /// neighbour had, in whatever order they are looked at.
+    #[test]
+    fn islands_are_judged_by_the_layout_as_it_came() {
+        let row = [0u16, 0, 1, 1, 2, 2, 3, 3, 3];
+        let pick = |cells: &[usize], own: u16, around: &[(u16, usize)]| (cells.len() == 2 && around.iter().any(|a| a.0 == own + 1)).then_some(own + 1);
+        let mut there = row.to_vec();
+        recolour_islands(&mut there, 9, 3.0, pick);
+        let mut back: Vec<u16> = row.iter().rev().copied().collect();
+        recolour_islands(&mut back, 9, 3.0, pick);
+        back.reverse();
+        assert_eq!(there, [1, 1, 2, 2, 3, 3, 3, 3, 3]);
+        assert_eq!(there, back);
     }
 }

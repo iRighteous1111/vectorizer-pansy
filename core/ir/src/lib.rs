@@ -315,6 +315,12 @@ impl Shape {
     pub fn is_seam_underlay(&self) -> bool {
         self.fill.is_none() && self.id.as_deref().is_some_and(|id| id.starts_with("vg_") && id.ends_with("_seam"))
     }
+
+    /// Layers of the soft shadow under a drawing (`shadow_N`). They have no edge of their own, so
+    /// cutters and plotters leave them out.
+    pub fn is_shadow(&self) -> bool {
+        self.id.as_deref().is_some_and(|id| id.starts_with("shadow_"))
+    }
 }
 
 impl VectorDocument {

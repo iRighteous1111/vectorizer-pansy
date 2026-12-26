@@ -41,6 +41,8 @@ pub struct FitOptions {
     pub overrides: Vec<(Point, bool)>,
     /// Distance from the samples that is not visible on this outline; set by the fitter.
     pub tol: f64,
+    /// How many times coarser large outlines may be drawn; more than 1 in large pictures.
+    pub ease: f64,
 }
 
 impl FitOptions {
@@ -912,6 +914,26 @@ fn finish(mut edge: FittedEdge, marks: Vec<(usize, CornerMark, f64, f64)>, close
     ContourFit { edge, corners }
 }
 
+/// A fit made of straight sides only; corners are rounded where the options ask for it.
+pub fn from_polygon(p: &[Point], closed: bool, o: &FitOptions) -> ContourFit {
+    let n = p.len();
+    let mut to: Vec<Point> = p[1..].to_vec();
+    if closed {
+        to.push(p[0]);
+    }
+    let last = if closed { to.len() } else { to.len() - 1 };
+    let marks = (0..last)
+        .map(|k| {
+            let (a, b, c) = (p[k], to[k], p[(k + 2) % n]);
+            let sharp = override_at(o, b, 2.0 * o.px).unwrap_or(!matches!(o.mode, CornerMode::Round));
+            let radius = if sharp { 0.0 } else { 2.4 * o.px * o.radius };
+            (k, CornerMark { p: b, sharp, radius }, radius, angle_between(sub(b, a), sub(c, b)))
+        })
+        .collect();
+    let edge = FittedEdge { start: p[0], segments: to.into_iter().map(|to| FittedSegment::Line { to }).collect() };
+    finish(edge, marks, closed)
+}
+
 fn step_for(pts: &[Point], closed: bool, unit: f64) -> f64 {
     let mut total: f64 = pts.windows(2).map(|w| dist(w[0], w[1])).sum();
     if closed {
@@ -941,6 +963,9 @@ fn rotate_loop(s: &[Point], at: usize) -> Vec<Point> {
     r.push(r[0]);
     r
 }
+
+/// Outlines up to this many pixels across are drawn as in a small picture.
+const SMALL: f64 = 25.0;
 
 /// Coarseness levels tried in turn, as a share of a pixel. The first fit that stays on the
 /// traced outline wins, so large shapes get the fewest nodes and small print keeps its shape.
@@ -973,6 +998,12 @@ fn waviness(pts: &[Point], closed: bool, px: f64) -> f64 {
 }
 
 fn by_level(pts: &[Point], closed: bool, o: &FitOptions, f: impl Fn(&FitOptions) -> Option<(ContourFit, Vec<Point>)>) -> Option<ContourFit> {
+    // In a large picture a pixel means less to the eye, except in its small print.
+    let range = |v: fn(&Point) -> f64| pts.iter().map(v).fold((f64::MAX, f64::MIN), |r, v| (r.0.min(v), r.1.max(v)));
+    let ((x0, x1), (y0, y1)) = (range(|p| p.x), range(|p| p.y));
+    // Corners the user has chosen are looked for as closely as ever.
+    let most = if o.overrides.is_empty() { o.ease } else { 1.0 };
+    let ease = most.min((x1 - x0).max(y1 - y0) / (SMALL * o.px)).max(1.0);
     let mut v = Vec::new();
     contour_noise(pts, closed, 0.7 * o.px, &mut v);
     let mut own = 0.0;
@@ -984,7 +1015,7 @@ fn by_level(pts: &[Point], closed: bool, o: &FitOptions, f: impl Fn(&FitOptions)
     let base = FitOptions { sigma: o.sigma.max(own.min(0.25 * o.px)).max(wave.min(0.3 * o.px)), ..o.clone() };
     // A third of a pixel is nothing on a large shape but a lot on a hairline: the tolerance
     // follows the stroke width (area over half the outline length).
-    let mut lim = 0.2 * o.px + 2.2 * base.sigma + 0.1 * o.blur;
+    let mut lim = 0.2 * ease * o.px + 2.2 * base.sigma + 0.1 * o.blur;
     if closed {
         let (mut area, mut len) = (0.0, 0.0);
         for k in 0..pts.len() {
@@ -997,7 +1028,7 @@ fn by_level(pts: &[Point], closed: bool, o: &FitOptions, f: impl Fn(&FitOptions)
     let base = FitOptions { tol: lim, ..base };
     let mut best: Option<(f64, ContourFit)> = None;
     for l in LEVELS {
-        let at = FitOptions { unit: l * o.px, ..base.clone() };
+        let at = FitOptions { unit: l * ease * o.px, ..base.clone() };
         let Some((fit, s)) = f(&at) else { continue };
         let off = excess(&fit, &s, closed, &base, lim);
         if off <= 1.0 {
@@ -1148,13 +1179,13 @@ fn foot(p: Point, a: Point, b: Point) -> Point {
 }
 
 /// Distance of many points to one polyline.
-struct Measure<'a>(&'a [Point], SegmentGrid);
+pub struct Measure<'a>(&'a [Point], SegmentGrid);
 
 impl<'a> Measure<'a> {
-    fn new(poly: &'a [Point]) -> Self {
+    pub fn new(poly: &'a [Point]) -> Self {
         Measure(poly, SegmentGrid::new(poly))
     }
-    fn dist(&self, p: Point) -> f64 {
+    pub fn dist(&self, p: Point) -> f64 {
         let at = |k: usize| foot(p, self.0[k], self.0[k + 1]);
         let k = self.1.nearest(p, self.0.len() - 1, |k| {
             let q = sub(p, at(k));
@@ -1174,4 +1205,30 @@ pub fn dist_to_polyline(p: Point, poly: &[Point]) -> (f64, Point) {
         }
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A large outline with a notch four pixels wide. Rounding one of its corners leaves the other
+    /// sharp and has the same radius, however coarsely the picture is drawn.
+    #[test]
+    fn corner_edits_are_as_exact_in_large_pictures() {
+        let p = [(0.0, 0.0), (60.0, 0.0), (60.0, 20.0), (64.0, 20.0), (64.0, 0.0), (130.0, 0.0), (130.0, 90.0), (0.0, 90.0), (0.0, 0.0)];
+        let mut pts = Vec::new();
+        for w in p.windows(2) {
+            let n = ((w[1].0 - w[0].0) as f64).hypot(w[1].1 - w[0].1) as usize * 2;
+            pts.extend((0..n).map(|k| k as f64 / n as f64).map(|t| Point::new(w[0].0 + (w[1].0 - w[0].0) * t, w[0].1 + (w[1].1 - w[0].1) * t)));
+        }
+        for ease in [1.0, 2.5] {
+            let o = FitOptions {
+                px: 1.0, unit: 1.0, sigma: 0.08, blur: 0.2, mode: CornerMode::Auto, sharpness: 0.5, radius: 1.0,
+                overrides: vec![(Point::new(60.0, 0.0), false)], tol: 0.0, ease,
+            };
+            let fit = fit_closed(&pts, &o).unwrap();
+            let round: Vec<f64> = fit.corners.iter().filter(|c| !c.sharp).map(|c| c.radius).collect();
+            assert_eq!(round, [2.4], "{ease}");
+        }
+    }
 }
