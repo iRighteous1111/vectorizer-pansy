@@ -286,7 +286,8 @@ impl Prepared {
             Prepared::OnShadow(drawing, shadow) => {
                 let mut doc = drawing.draw(config);
                 // A shadow's colours only make sense on the paper it falls on.
-                let under = shadow.iter().filter(|s| !(config.strip_background && s.is_shadow()));
+                let solid = |s: &Shape| s.fill.as_ref().is_some_and(|f| f.color().a == 255);
+                let under = shadow.iter().filter(|s| !(config.strip_background && s.is_shadow() && solid(s)));
                 doc.shapes.splice(0..0, under.cloned());
                 doc
             }

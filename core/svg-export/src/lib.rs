@@ -509,6 +509,22 @@ mod tests {
         assert!(export_svg(&doc).contains("vg_0_seam"), "the SVG still needs the underlay");
     }
 
+    #[test]
+    fn see_through_layers_in_every_format() {
+        let layer = |id: &str, x: f64| {
+            let points = vec![Point::new(x, x), Point::new(60.0, x), Point::new(60.0, 60.0)];
+            Shape::solid(Some(id.into()), Primitive::Polygon { points }, Rgba8::new(0, 0, 0, 51))
+        };
+        let mut doc = VectorDocument::new(64.0, 64.0);
+        doc.shapes = vec![layer("shadow_0", 5.0), layer("shadow_1", 10.0)];
+        assert_eq!(export_svg(&doc).matches("fill-opacity=\"0.2\"").count(), 2);
+        let pdf = String::from_utf8_lossy(&export_pdf(&doc)).into_owned();
+        assert!(pdf.contains("/ExtGState << /A51 << /ca 0.2000 >>") && pdf.matches("/A51 gs").count() == 2);
+        // PostScript has no such fills: the colours on white paper, one layer on the other.
+        let eps = export_eps(&doc);
+        assert!(!eps.contains(" gs") && eps.contains("0.8000 0.8000 0.8000 rg") && eps.contains("0.6392 0.6392 0.6392 rg"), "{eps}");
+    }
+
     /// Points of the only polyline in a DXF, with Y down again.
     fn dxf_points(doc: &VectorDocument) -> Vec<Point> {
         let dxf = export_dxf(doc);
