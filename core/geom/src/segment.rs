@@ -61,8 +61,13 @@ pub fn segment_image(img: &RasterImage, palette: &Palette, cfg: &EngineConfig) -
         let lab = srgb_to_oklab(c);
         let mut best_k = 0u16;
         let mut best_d = f32::MAX;
+        let use_assign_dist = !palette.exact && cfg.profile != "pixel";
         for (ci, &clab) in palette.oklab.iter().enumerate() {
-            let d = oklab_distance(lab, clab);
+            let d = if use_assign_dist {
+                crate::palette::assign_oklab_distance(lab, clab)
+            } else {
+                oklab_distance(lab, clab)
+            };
             if d < best_d {
                 best_d = d;
                 best_k = ci as u16;
@@ -73,13 +78,29 @@ pub fn segment_image(img: &RasterImage, palette: &Palette, cfg: &EngineConfig) -
     let rows = crate::relations::parallel(h, |y| (0..w).map(|x| nearest(x, y)).collect::<Vec<_>>());
     let (flat_rgb, mut labels): (Vec<Rgba8>, Vec<u16>) = rows.into_iter().flatten().unzip();
 
-    // Anti-halo pass: resolve transition pixels along the sRGB line segment between 5x5 neighbor labels.
+    // Anti-halo pass: resolve transition pixels along the blend (including 4:2:0 chroma smear)
+    // between core neighbor labels within 7x7 so stray 3rd palette colors never cut notches into edges.
     if cfg.profile != "pixel" && palette.colors.len() > 2 {
         for _pass in 0..3 {
+            let mut is_core = vec![false; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = y * w + x;
+                    let l = labels[idx];
+                    if l == TRANSPARENT_LABEL || srgb_dist_sq(flat_rgb[idx], palette.colors[l as usize]) > 22 * 22 * 3 {
+                        continue;
+                    }
+                    let ok = (x == 0 || labels[idx - 1] == l)
+                        && (x + 1 >= w || labels[idx + 1] == l)
+                        && (y == 0 || labels[idx - w] == l)
+                        && (y + 1 >= h || labels[idx + w] == l);
+                    is_core[idx] = ok;
+                }
+            }
             let snapped = |x: usize, y: usize| {
                 let idx = y * w + x;
                 let cur = labels[idx];
-                if cur == TRANSPARENT_LABEL {
+                if cur == TRANSPARENT_LABEL || is_core[idx] {
                     return cur;
                 }
                 let px = flat_rgb[idx];
@@ -88,31 +109,63 @@ pub fn segment_image(img: &RasterImage, palette: &Palette, cfg: &EngineConfig) -
                     return cur;
                 }
 
-                // Collect unique opaque labels in 5x5 neighborhood
-                let mut nbrs: [u16; 25] = [0; 25];
+                // Collect unique opaque core labels in 7x7 neighborhood first.
+                let mut nbrs: [u16; 49] = [0; 49];
                 let mut ncnt = 0usize;
-                for dy in -2isize..=2 {
+                let mut cur_has_core = false;
+                for dy in -3isize..=3 {
                     let ny = y as isize + dy;
                     if ny < 0 || ny >= h as isize {
                         continue;
                     }
-                    for dx in -2isize..=2 {
+                    for dx in -3isize..=3 {
                         let nx = x as isize + dx;
                         if nx < 0 || nx >= w as isize {
                             continue;
                         }
-                        let nl = labels[ny as usize * w + nx as usize];
-                        if nl != TRANSPARENT_LABEL && !nbrs[..ncnt].contains(&nl) {
-                            nbrs[ncnt] = nl;
-                            ncnt += 1;
+                        let ni = ny as usize * w + nx as usize;
+                        if is_core[ni] {
+                            let nl = labels[ni];
+                            if nl == cur {
+                                cur_has_core = true;
+                            }
+                            if nl != TRANSPARENT_LABEL && !nbrs[..ncnt].contains(&nl) {
+                                nbrs[ncnt] = nl;
+                                ncnt += 1;
+                            }
                         }
                     }
                 }
                 if ncnt < 2 {
-                    return cur;
+                    ncnt = 0;
+                    for dy in -2isize..=2 {
+                        let ny = y as isize + dy;
+                        if ny < 0 || ny >= h as isize {
+                            continue;
+                        }
+                        for dx in -2isize..=2 {
+                            let nx = x as isize + dx;
+                            if nx < 0 || nx >= w as isize {
+                                continue;
+                            }
+                            let nl = labels[ny as usize * w + nx as usize];
+                            if nl != TRANSPARENT_LABEL && !nbrs[..ncnt].contains(&nl) {
+                                nbrs[ncnt] = nl;
+                                ncnt += 1;
+                            }
+                        }
+                    }
+                    if ncnt < 2 {
+                        return cur;
+                    }
+                    cur_has_core = true;
                 }
 
-                let mut best_pair_err = cur_dist_sq;
+                let mut best_err = if cur_has_core {
+                    (cur_dist_sq as f32 / 3.0).sqrt().min(22.0)
+                } else {
+                    26.0
+                };
                 let mut best_snap = cur;
 
                 for i in 0..ncnt {
@@ -121,11 +174,16 @@ pub fn segment_image(img: &RasterImage, palette: &Palette, cfg: &EngineConfig) -
                         let b = nbrs[j];
                         let ca = palette.colors[a as usize];
                         let cb = palette.colors[b as usize];
-                        let t = solve_srgb_coverage(px, ca, cb);
-                        let blended = srgb_linear_blend(ca, cb, t);
-                        let err = srgb_dist_sq(px, blended);
-                        if err + 48 < best_pair_err && err <= 22 * 22 * 3 {
-                            best_pair_err = err;
+                        let Some((t, err)) = crate::palette::edge_transition_blend(px, ca, cb) else {
+                            continue;
+                        };
+                        let improves = if cur_has_core {
+                            err * err * 3.0 + 48.0 < cur_dist_sq as f32 && err <= best_err
+                        } else {
+                            err <= best_err
+                        };
+                        if improves {
+                            best_err = err;
                             // Thin features (strings, outlines, dots) are the minority ink
                             // in their neighbourhood; give them the benefit of the doubt on
                             // partially covered pixels so they stay connected.
@@ -343,16 +401,20 @@ pub fn segment_image(img: &RasterImage, palette: &Palette, cfg: &EngineConfig) -
                     let ca = palette.colors[top1.0];
                     let cb = palette.colors[top2.0];
                     let ct = palette.colors[target as usize];
-                    let t = solve_srgb_coverage(ct, ca, cb);
-                    if (0.04..=0.96).contains(&t) {
-                        let blended = srgb_linear_blend(ca, cb, t);
-                        if srgb_dist_sq(ct, blended) <= 24 * 24 * 3 {
-                            let la = top1.0 as u16;
-                            let lb = top2.0 as u16;
-                            for &pos in &comp {
-                                let lt = solve_srgb_coverage(flat_rgb[pos], ca, cb);
-                                labels[pos] = if lt >= 0.5 { la } else { lb };
-                            }
+                    let is_fringe = crate::palette::edge_transition_blend(ct, ca, cb)
+                        .is_some_and(|(_, e)| e <= 26.0)
+                        || {
+                            let t = solve_srgb_coverage(ct, ca, cb);
+                            (0.04..=0.96).contains(&t)
+                                && srgb_dist_sq(ct, srgb_linear_blend(ca, cb, t)) <= 24 * 24 * 3
+                        };
+                    if is_fringe {
+                        let la = top1.0 as u16;
+                        let lb = top2.0 as u16;
+                        for &pos in &comp {
+                            let lt = crate::palette::edge_transition_blend(flat_rgb[pos], ca, cb)
+                                .map_or_else(|| solve_srgb_coverage(flat_rgb[pos], ca, cb), |(t, _)| t);
+                            labels[pos] = if lt >= 0.5 { la } else { lb };
                         }
                     }
                 }
@@ -754,35 +816,52 @@ fn merge_minor_regions(
                 }
                 bl.sort_by(|a, b| b.1.cmp(&a.1));
                 let total: u32 = bl.iter().map(|e| e.1).sum();
-                // A fringe separates two different inks (border split between them); a line
-                // drawn on one background (guitar string, crease) has nearly all its border on
-                // that background and must stay.
-                if bl.len() >= 2 && (bl[0].1 + bl[1].1) * 10 >= total * 7 && bl[1].1 * 4 >= total {
-                    let ca = palette.colors[bl[0].0 as usize];
-                    let cb = palette.colors[bl[1].0 as usize];
-                    let ct = palette.colors[lab as usize];
-                    let lin_t = solve_srgb_coverage(ct, ca, cb);
-                    let t = gamma_blend_t(ct, ca, cb).or_else(|| {
-                        ((0.06..=0.94).contains(&lin_t)
-                            && srgb_dist_sq(ct, srgb_linear_blend(ca, cb, lin_t)) <= 28 * 28 * 3)
-                            .then_some(lin_t)
-                    });
-                    // Wide bands are only halos when they sit near one side of the transition;
-                    // a band halfway between (a coloured outline) is a stroke of its own.
-                    let near_side = merge_dist(palette, lab, bl[0].0).min(merge_dist(palette, lab, bl[1].0));
-                    // Wide bands must hug both sides (a halo runs along the edge between them);
-                    // a shading patch leaning on one outline is artwork.
-                    let hugs_both = bl[1].1 * 3 >= total;
-                    let ok = t.is_some() && (thin || (near_side < 0.12 && hugs_both));
-                    if ok && {
-                        let (a, b) = (bl[0].0, bl[1].0);
+                // A fringe separates different inks (check pairs among top 3 border labels so
+                // 3-way border ribbons also dissolve); a line drawn on one background stays.
+                let mut matched_pair: Option<(u16, u16)> = None;
+                let top_n = bl.len().min(3);
+                'ribbon_pair: for i in 0..top_n {
+                    for j in (i + 1)..top_n {
+                        if bl[j].1 * 20 < total * 3 || (bl[i].1 + bl[j].1) * 20 < total * 11 {
+                            continue;
+                        }
+                        let ca = palette.colors[bl[i].0 as usize];
+                        let cb = palette.colors[bl[j].0 as usize];
+                        let ct = palette.colors[lab as usize];
+                        let lin_t = solve_srgb_coverage(ct, ca, cb);
+                        let t = gamma_blend_t(ct, ca, cb)
+                            .or_else(|| crate::palette::edge_transition_blend(ct, ca, cb).filter(|&(_, e)| e <= 26.0).map(|(t, _)| t))
+                            .or_else(|| {
+                                ((0.06..=0.94).contains(&lin_t)
+                                    && srgb_dist_sq(ct, srgb_linear_blend(ca, cb, lin_t)) <= 28 * 28 * 3)
+                                    .then_some(lin_t)
+                            });
+                        let near_side = merge_dist(palette, lab, bl[i].0).min(merge_dist(palette, lab, bl[j].0));
+                        let hugs_both = bl[j].1 * 3 >= total;
+                        if t.is_some() && (thin || (near_side < 0.12 && hugs_both)) {
+                            matched_pair = Some((bl[i].0, bl[j].0));
+                            break 'ribbon_pair;
+                        }
+                    }
+                }
+                if let Some((a, b)) = matched_pair {
+                    if {
                         let side = |j: usize| {
-                            if gamma_project(flat_rgb[j], palette.colors[a as usize], palette.colors[b as usize]) >= 0.5 { a } else { b }
+                            let share = crate::palette::edge_transition_blend(
+                                flat_rgb[j],
+                                palette.colors[a as usize],
+                                palette.colors[b as usize],
+                            )
+                            .map_or_else(
+                                || gamma_project(flat_rgb[j], palette.colors[a as usize], palette.colors[b as usize]),
+                                |(t, _)| t,
+                            );
+                            if share >= 0.5 { a } else { b }
                         };
                         let (now, then) = ev.compare(labels, &pixels[first[c]..first[c + 1]], |j| comp[j] == c as u32, side);
                         then <= now + SPARE * total as f32
                     } {
-                        dissolve.push((c as u32, bl[0].0, bl[1].0));
+                        dissolve.push((c as u32, a, b));
                         changed = true;
                         continue;
                     }
@@ -895,7 +974,7 @@ fn merge_minor_regions(
                     }
                 }
             }
-            if thin && area_eq <= 1500 && chroma > 0.06 && !crumb && area <= small_max {
+            if thin && area_eq <= 1800 && chroma > 0.06 && !crumb && area <= small_max {
                 let mut bl: Vec<(u16, u32)> = Vec::new();
                 for &(nb, len) in &nbrs[c] {
                     let l = comp_label[nb as usize];
@@ -905,34 +984,74 @@ fn merge_minor_regions(
                     }
                 }
                 bl.sort_by(|a, b| b.1.cmp(&a.1));
-                let bg = bl[0].0;
-                let cbg = palette.colors[bg as usize];
+                let edge_total: u32 = bl.iter().map(|e| e.1).sum();
                 let ct = palette.colors[lab as usize];
                 let mut ink: Option<(u16, f32)> = None;
-                for (pi, &cp) in palette.colors.iter().enumerate() {
-                    let pi = pi as u16;
-                    if pi == bg || pi == lab {
+                for &(bg, bg_len) in bl.iter().take(3) {
+                    if bg_len * 6 < edge_total {
                         continue;
                     }
-                    let op = palette.oklab[pi as usize];
-                    let cp_chroma = (op.a * op.a + op.b * op.b).sqrt();
-                    if cp_chroma < chroma + 0.03 {
-                        continue; // recovering an ink must make the stroke more vivid
-                    }
-                    let ot = palette.oklab[lab as usize];
-                    if (ot.a * op.a + ot.b * op.b) / (chroma * cp_chroma) < 0.95 {
-                        continue; // ...of the same hue
-                    }
-                    if let Some(t) = gamma_blend_t_tol(ct, cp, cbg, 45.0) {
-                        if t >= 0.4 && merge_dist(palette, pi, bg) > merge_dist(palette, lab, bg) + 0.1 {
-                            if ink.map_or(true, |(_, bt)| t > bt) {
-                                ink = Some((pi, t));
+                    let cbg = palette.colors[bg as usize];
+                    for (pi, &cp) in palette.colors.iter().enumerate() {
+                        let pi = pi as u16;
+                        if pi == bg || pi == lab {
+                            continue;
+                        }
+                        let op = palette.oklab[pi as usize];
+                        let cp_chroma = (op.a * op.a + op.b * op.b).sqrt();
+                        if cp_chroma < chroma + 0.025 {
+                            continue; // recovering an ink must make the stroke more vivid
+                        }
+                        let ot = palette.oklab[lab as usize];
+                        if (ot.a * op.a + ot.b * op.b) / (chroma * cp_chroma) < 0.94 {
+                            continue; // ...of the same hue
+                        }
+                        let t_opt = crate::palette::edge_transition_blend(ct, cp, cbg)
+                            .filter(|&(_, e)| e <= 45.0)
+                            .map(|(t, _)| t)
+                            .or_else(|| gamma_blend_t_tol(ct, cp, cbg, 45.0));
+                        if let Some(t) = t_opt {
+                            if t >= 0.35 && merge_dist(palette, pi, bg) > merge_dist(palette, lab, bg) + 0.08 {
+                                if ink.map_or(true, |(_, bt)| t > bt) {
+                                    ink = Some((pi, t));
+                                }
                             }
                         }
                     }
                 }
-                if let Some((pi, _)) = ink.filter(|b| better(&mut ev, c, b.0, 0.0)) {
+                if let Some((pi, _)) = ink.filter(|b| {
+                    let touches_pi = nbrs[c].iter().any(|&(nb, _)| comp_label[nb as usize] == b.0);
+                    touches_pi || better(&mut ev, c, b.0, SPARE * 0.6)
+                }) {
                     target[c] = Some(pi);
+                    changed = true;
+                    continue;
+                }
+            }
+            if area_eq > 480 {
+                continue;
+            }
+            // Low-contrast grain/brush mottling with no real drawn edge along its border.
+            if d <= 0.105 && min_d <= 0.25 {
+                let mut step_sum = 0.0f32;
+                let mut step_cnt = 0u32;
+                for &p_idx in &pixels[first[c]..first[c + 1]] {
+                    let pi = p_idx as usize;
+                    let c_px = rgb_f(flat_rgb[pi]);
+                    for j in around(pi, w, h) {
+                        if labels[j] == nl {
+                            let n_px = rgb_f(flat_rgb[j]);
+                            step_sum += (0..3).map(|k| (c_px[k] - n_px[k]).powi(2)).sum::<f32>().sqrt();
+                            step_cnt += 1;
+                        }
+                    }
+                }
+                let border_step = if step_cnt > 0 { step_sum / step_cnt as f32 } else { 999.0 };
+                if border_step < 24.0
+                    && ((area_eq <= 90 && d <= 0.085 && border_step < 18.0)
+                        || better(&mut ev, c, nl, SPARE * 2.2))
+                {
+                    target[c] = Some(nl);
                     changed = true;
                     continue;
                 }
@@ -951,6 +1070,39 @@ fn merge_minor_regions(
             };
             if thin {
                 tol += 0.04;
+            }
+            // Tiny coreless beads along complementary chromatic borders (e.g. Red <-> Blue)
+            // caused by subtractive/channel-phase darkening between the two inks.
+            if area_eq < 24 && interior[c] == 0 && nbrs[c].len() >= 2 {
+                let mut bl: Vec<(u16, u32)> = Vec::new();
+                for &(nb, len) in &nbrs[c] {
+                    let l = comp_label[nb as usize];
+                    match bl.iter_mut().find(|e| e.0 == l) {
+                        Some(e) => e.1 += len,
+                        None => bl.push((l, len)),
+                    }
+                }
+                bl.sort_by(|a, b| b.1.cmp(&a.1));
+                let edge_sum: u32 = bl.iter().map(|e| e.1).sum();
+                if bl.len() >= 2 && (bl[0].1 + bl[1].1) * 10 >= edge_sum * 7 {
+                    let (la, lb) = (bl[0].0, bl[1].0);
+                    let (oa, ob) = (palette.oklab[la as usize], palette.oklab[lb as usize]);
+                    let (ca, cb) = (palette.colors[la as usize], palette.colors[lb as usize]);
+                    let ct = palette.colors[lab as usize];
+                    let ch_a = (oa.a * oa.a + oa.b * oa.b).sqrt();
+                    let ch_b = (ob.a * ob.a + ob.b * ob.b).sqrt();
+                    let in_box = (ct.r as i32) >= ca.r.min(cb.r) as i32 - 18
+                        && (ct.r as i32) <= ca.r.max(cb.r) as i32 + 18
+                        && (ct.g as i32) >= ca.g.min(cb.g) as i32 - 18
+                        && (ct.g as i32) <= ca.g.max(cb.g) as i32 + 18
+                        && (ct.b as i32) >= ca.b.min(cb.b) as i32 - 18
+                        && (ct.b as i32) <= ca.b.max(cb.b) as i32 + 18;
+                    if ch_a > 0.07 && ch_b > 0.07 && (oa.a * ob.a + oa.b * ob.b) < 0.0 && in_box {
+                        dissolve.push((c as u32, la, lb));
+                        changed = true;
+                        continue;
+                    }
+                }
             }
             // Small, coreless crumbs (ringing / grain beside strong edges): only a genuinely
             // bright-on-dark or dark-on-bright dot survives.
@@ -987,7 +1139,8 @@ fn merge_minor_regions(
                 } else if let Some(&(a, b)) = dis_map.get(&c) {
                     let ca = palette.colors[a as usize];
                     let cb = palette.colors[b as usize];
-                    let t = gamma_project(flat_rgb[i], ca, cb);
+                    let t = crate::palette::edge_transition_blend(flat_rgb[i], ca, cb)
+                        .map_or_else(|| gamma_project(flat_rgb[i], ca, cb), |(t, _)| t);
                     labels[i] = if t >= 0.5 { a } else { b };
                 }
             }
@@ -1073,16 +1226,23 @@ pub fn subpixel_crossing(
         composite_on_white(raw2)
     };
 
-    let t1 = solve_srgb_coverage(p1, c2, c1) as f64;
-    let t2 = solve_srgb_coverage(p2, c1, c2) as f64;
+    let t1 = solve_srgb_coverage(p1, c2, c1);
+    let t2 = solve_srgb_coverage(p2, c1, c2);
 
-    let b1 = srgb_linear_blend(c2, c1, t1 as f32);
-    let b2 = srgb_linear_blend(c1, c2, t2 as f32);
-    if srgb_dist_sq(p1, b1) > 45 * 45 * 3 || srgb_dist_sq(p2, b2) > 45 * 45 * 3 {
-        return 0.0;
+    let b1 = srgb_linear_blend(c2, c1, t1);
+    let b2 = srgb_linear_blend(c1, c2, t2);
+    if srgb_dist_sq(p1, b1) <= 45 * 45 * 3 && srgb_dist_sq(p2, b2) <= 45 * 45 * 3 {
+        return (t2 as f64 - t1 as f64).clamp(-0.48, 0.48);
     }
-
-    (t2 - t1).clamp(-0.48, 0.48)
+    if let (Some((f1, e1)), Some((f2, e2))) = (
+        crate::palette::edge_transition_blend(p1, c2, c1),
+        crate::palette::edge_transition_blend(p2, c1, c2),
+    ) {
+        if e1 <= 34.0 && e2 <= 34.0 {
+            return (f2 as f64 - f1 as f64).clamp(-0.48, 0.48);
+        }
+    }
+    0.0
 }
 
 /// Computes the Marching-Squares 0.5-isoline crossing point `(point, is_crisp_binary)` for a
@@ -1202,7 +1362,18 @@ fn pair_coverages(
     let b2 = srgb_linear_blend(c1, c2, f2);
 
     let ok = srgb_dist_sq(p1, b1) <= 45 * 45 * 3 && srgb_dist_sq(p2, b2) <= 45 * 45 * 3;
-    (f1 as f64, f2 as f64, ok)
+    if ok {
+        return (f1 as f64, f2 as f64, true);
+    }
+    if let (Some((y1, e1)), Some((y2, e2))) = (
+        crate::palette::edge_transition_blend(p1, c1, c2),
+        crate::palette::edge_transition_blend(p2, c1, c2),
+    ) {
+        if e1 <= 34.0 && e2 <= 34.0 {
+            return (y1 as f64, y2 as f64, true);
+        }
+    }
+    (f1 as f64, f2 as f64, false)
 }
 
 /// Majority (mode) filter for photographic / grainy inputs: smooths ragged, mottled borders
@@ -1252,7 +1423,9 @@ pub fn smooth_tone_boundaries(lm: &mut LabelMap, palette: &Palette, iterations: 
                     .max_by_key(|(_, &c)| c)
                     .map(|(i, &c)| (i as u16, c))
                     .unwrap();
-                if best != cur && bc >= 15 && merge_dist(palette, cur, best) < 0.13 {
+                let d_nb = merge_dist(palette, cur, best);
+                let need = if d_nb < 0.11 { 13 } else { 15 };
+                if best != cur && bc >= need && d_nb < 0.13 {
                     lm.labels[i] = best;
                     changed += 1;
                 }
@@ -2089,8 +2262,50 @@ pub fn refine_region_colours(img: &RasterImage, lm: &mut LabelMap, palette: &mut
         if small && heart.len() < 5 * (scale * scale) as usize {
             continue;
         }
-        let m = median_rgb(if small { heart } else { inner });
+        let samples = if small { &heart } else { &inner };
+        let m = median_rgb(samples.clone());
         let c = Rgba8::rgb(m[0] as u8, m[1] as u8, m[2] as u8);
+        // Textured/grained shading patches are not flat fills; do not spawn new palette colors for them.
+        if !samples.is_empty() {
+            let spread: f32 = samples
+                .iter()
+                .map(|p| (p[0] - m[0]).abs() + (p[1] - m[1]).abs() + (p[2] - m[2]).abs())
+                .sum::<f32>()
+                / (samples.len() as f32 * 3.0);
+            if spread > 10.0 {
+                continue;
+            }
+        }
+        // Small/thin border components whose color lies on a blend of adjacent inks are halos, not new fills.
+        if small || comp.len() < 800 {
+            let mut nb_cnt: Vec<(u16, usize)> = Vec::new();
+            for &i in &comp {
+                for j in around(i, w, h) {
+                    let nl = lm.labels[j];
+                    if nl != own && nl != TRANSPARENT_LABEL {
+                        match nb_cnt.iter_mut().find(|e| e.0 == nl) {
+                            Some(e) => e.1 += 1,
+                            None => nb_cnt.push((nl, 1)),
+                        }
+                    }
+                }
+            }
+            nb_cnt.sort_by_key(|e| std::cmp::Reverse(e.1));
+            let top_n = nb_cnt.len().min(3);
+            let mut is_halo = false;
+            for i in 0..top_n {
+                for j in (i + 1)..top_n {
+                    let ca = palette.colors[nb_cnt[i].0 as usize];
+                    let cb = palette.colors[nb_cnt[j].0 as usize];
+                    if crate::palette::edge_transition_blend(c, ca, cb).is_some_and(|(_, e)| e <= 22.0) {
+                        is_halo = true;
+                    }
+                }
+            }
+            if is_halo {
+                continue;
+            }
+        }
         // Compression lets the colours beside a black outline run into it.
         let old = rgb_f(palette.colors[own as usize]);
         let tint = |c: [f32; 3]| c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
@@ -2108,8 +2323,8 @@ pub fn refine_region_colours(img: &RasterImage, lm: &mut LabelMap, palette: &mut
             .map(|k| (k, crate::palette::perceptual_dist(lab, palette.oklab[k])))
             .min_by(|a, b| a.1.total_cmp(&b.1));
         let to = match near {
-            Some((k, d)) if d < 0.018 => k,
-            _ if palette.colors.len() < 160 => {
+            Some((k, d)) if d < 0.028 => k,
+            _ if palette.colors.len() < 48 => {
                 palette.colors.push(c);
                 palette.oklab.push(lab);
                 palette.colors.len() - 1
@@ -2209,6 +2424,27 @@ pub fn verify_slivers(img: &RasterImage, lm: &mut LabelMap, palette: &Palette) {
             px.sort_by(|a, b| gap(*a, ink).total_cmp(&gap(*b, ink)));
             px.truncate((px.len() / 3).max(1));
             let m = [0, 1, 2].map(|k| px.iter().map(|p| p[k]).sum::<f32>() / px.len() as f32);
+            let m_rgba = Rgba8::rgb(
+                m[0].round().clamp(0.0, 255.0) as u8,
+                m[1].round().clamp(0.0, 255.0) as u8,
+                m[2].round().clamp(0.0, 255.0) as u8,
+            );
+            let own_ch = (palette.oklab[own as usize].a.powi(2) + palette.oklab[own as usize].b.powi(2)).sqrt();
+            let explained_as_own_stroke = own_ch > 0.08
+                && border
+                    .iter()
+                    .filter(|&(_, &cnt)| cnt * 8 >= edge)
+                    .any(|(&n, _)| {
+                        crate::palette::edge_transition_blend(
+                            m_rgba,
+                            palette.colors[own as usize],
+                            palette.colors[n as usize],
+                        )
+                        .is_some_and(|(t, e)| t >= 0.32 && e <= 26.0)
+                    });
+            if explained_as_own_stroke {
+                continue;
+            }
             let off = gap(m, ink);
             // Of two similar light inks, such as grey and a tinted grey, the one that is there.
             let best = nearest(m);

@@ -145,12 +145,14 @@ fn push_dedup(out: &mut Vec<Point>, p: Point) {
 /// 0.5-isoline points while preserving crisp 90° box corners (axis-aligned runs >= 2 on both sides).
 fn cracks_to_isoline_points(
     steps: &[(usize, usize)],
+    seg_cis: &[usize],
     is_closed: bool,
     w1: usize,
-    img: &RasterImage,
     lm: &LabelMap,
-    palette: &Palette,
+    crack_iso: &[(Point, bool, bool)],
+    junction_pts: &[Point],
     is_pixel_mode: bool,
+    allow_filter_risers: bool,
 ) -> Vec<Point> {
     if steps.is_empty() {
         return Vec::new();
@@ -177,13 +179,11 @@ fn cracks_to_isoline_points(
     let mut crisps = Vec::with_capacity(m);
     let mut is_horiz = Vec::with_capacity(m);
 
-    for &(u, v) in steps {
-        let (ux, uy) = coords(u, w1);
-        let (vx, vy) = coords(v, w1);
-        let (pt, crisp) = crack_isoline_point(img, lm, palette, ux, uy, vx, vy, false);
+    for &ci in seg_cis {
+        let (pt, crisp, horiz) = crack_iso[ci];
         mids.push(pt);
         crisps.push(crisp);
-        is_horiz.push(uy == vy);
+        is_horiz.push(horiz);
     }
 
     // Precompute run lengths of identical crack orientation ending at `k` and starting at `k`.
@@ -210,12 +210,14 @@ fn cracks_to_isoline_points(
 
     let mut pts = Vec::with_capacity(m + 4);
     if !is_closed {
-        // Pin start junction vertex so shared edges stay locked
-        pts.push(grid_point(steps[0].0, w1));
+        // Pin start junction vertex to its canonical sub-pixel position so shared edges stay watertight without V-notches.
+        pts.push(junction_pts[steps[0].0]);
     }
 
+    let filter_risers = allow_filter_risers && m >= 6;
+    let reach = 2usize;
+
     for k in 0..m {
-        push_dedup(&mut pts, mids[k]);
         let next_k = if k + 1 < m {
             Some(k + 1)
         } else if is_closed && m > 1 {
@@ -223,6 +225,45 @@ fn cracks_to_isoline_points(
         } else {
             None
         };
+        let prev_k = if k > 0 {
+            Some(k - 1)
+        } else if is_closed && m > 1 {
+            Some(m - 1)
+        } else {
+            None
+        };
+        let at_box_corner = (next_k.is_some_and(|nk| {
+            is_horiz[k] != is_horiz[nk]
+                && crisps[k]
+                && crisps[nk]
+                && run_ending[k] >= 4
+                && run_starting[nk] >= 4
+        })) || (prev_k.is_some_and(|pk| {
+            is_horiz[pk] != is_horiz[k]
+                && crisps[pk]
+                && crisps[k]
+                && run_ending[pk] >= 4
+                && run_starting[k] >= 4
+        }));
+
+        let mut emit_mid = true;
+        if filter_risers && !at_box_corner {
+            let (i0, i1) = if is_closed {
+                ((k + m - reach) % m, (k + reach) % m)
+            } else {
+                (k.saturating_sub(reach), (k + reach).min(m - 1))
+            };
+            let (sx, sy) = coords(steps[i0].0, w1);
+            let (ex_p, ey_p) = coords(steps[i1].1, w1);
+            let ex = (ex_p as f64 - sx as f64).abs();
+            let ey = (ey_p as f64 - sy as f64).abs();
+            if (is_horiz[k] && ey > 1.8 * ex) || (!is_horiz[k] && ex > 1.8 * ey) {
+                emit_mid = false;
+            }
+        }
+        if emit_mid {
+            push_dedup(&mut pts, mids[k]);
+        }
         if let Some(nk) = next_k {
             if is_horiz[k] != is_horiz[nk]
                 && crisps[k]
@@ -237,8 +278,8 @@ fn cracks_to_isoline_points(
     }
 
     if !is_closed {
-        // Pin end junction vertex
-        push_dedup(&mut pts, grid_point(steps[m - 1].1, w1));
+        // Pin end junction vertex to its canonical sub-pixel position.
+        push_dedup(&mut pts, junction_pts[steps[m - 1].1]);
     } else if pts.len() >= 2 {
         let first = pts[0];
         let last = pts[pts.len() - 1];
@@ -334,6 +375,51 @@ pub fn build_vector_graph(
         }
     }
 
+    // Precompute crack sub-pixel midpoints and canonical sub-pixel junction positions so
+    // T-junctions lie on the true sub-pixel edge instead of snapping to integer grid corners.
+    let mut crack_iso: Vec<(Point, bool, bool)> = Vec::new();
+    let mut junction_pts: Vec<Point> = (0..w1 * (h + 1)).map(|v| grid_point(v, w1)).collect();
+    if !is_pixel_mode && lm.fine.is_none() {
+        crack_iso = cracks
+            .iter()
+            .map(|c| {
+                let (ux, uy) = coords(c.u, w1);
+                let (vx, vy) = coords(c.v, w1);
+                let (pt, crisp) = crack_isoline_point(img, lm, palette, ux, uy, vx, vy, false);
+                (pt, crisp, uy == vy)
+            })
+            .collect();
+        for v in 0..adj.len() {
+            if !is_junction[v] {
+                continue;
+            }
+            let (vx, vy) = coords(v, w1);
+            let (mut sx, mut nx) = (0.0f64, 0u32);
+            let (mut sy, mut ny) = (0.0f64, 0u32);
+            for &(_, ci) in &adj[v] {
+                let (pt, _, horiz) = crack_iso[ci];
+                if horiz {
+                    sy += pt.y - vy as f64;
+                    ny += 1;
+                } else {
+                    sx += pt.x - vx as f64;
+                    nx += 1;
+                }
+            }
+            let jx = if vx == 0 || vx == w || nx == 0 {
+                vx as f64
+            } else {
+                vx as f64 + (sx / nx as f64).clamp(-0.48, 0.48)
+            };
+            let jy = if vy == 0 || vy == h || ny == 0 {
+                vy as f64
+            } else {
+                vy as f64 + (sy / ny as f64).clamp(-0.48, 0.48)
+            };
+            junction_pts[v] = Point::new(jx, jy);
+        }
+    }
+
     // 2. Trace canonical shared edges (each crack segment belongs to exactly 1 GraphEdge).
     let mut crack_used = vec![false; cracks.len()];
     let mut crack_to_edge: Vec<SignedEdge> = vec![
@@ -363,6 +449,7 @@ pub fn build_vector_graph(
             };
 
             let mut steps: Vec<(usize, usize)> = Vec::new();
+            let mut seg_cis: Vec<usize> = Vec::new();
             let mut touches_border = first.on_border;
             let mut segs: Vec<(usize, bool)> = Vec::new();
 
@@ -376,6 +463,7 @@ pub fn build_vector_graph(
                 let fwd = c.u == cur_v;
                 touches_border |= c.on_border;
                 segs.push((cur_ci, fwd));
+                seg_cis.push(cur_ci);
                 steps.push((cur_v, nxt_v));
 
                 if is_junction[nxt_v] || nxt_v == start_v {
@@ -397,7 +485,7 @@ pub fn build_vector_graph(
             }
 
             let is_closed = nxt_v == start_v && adj[start_v].len() == 2;
-            let pts = cracks_to_isoline_points(&steps, is_closed, w1, img, lm, palette, is_pixel_mode);
+            let pts = cracks_to_isoline_points(&steps, &seg_cis, is_closed, w1, lm, &crack_iso, &junction_pts, is_pixel_mode, !palette.exact);
             for (ci, fwd) in segs {
                 crack_to_edge[ci] = SignedEdge {
                     edge_id,
@@ -424,6 +512,7 @@ pub fn build_vector_graph(
         let first = cracks[start_ci];
         let start_v = first.u;
         let mut steps: Vec<(usize, usize)> = Vec::new();
+        let mut seg_cis: Vec<usize> = Vec::new();
         let mut touches_border = first.on_border;
         let mut segs: Vec<(usize, bool)> = Vec::new();
 
@@ -437,6 +526,7 @@ pub fn build_vector_graph(
             let fwd = c.u == cur_v;
             touches_border |= c.on_border;
             segs.push((cur_ci, fwd));
+            seg_cis.push(cur_ci);
             steps.push((cur_v, nxt_v));
 
             if nxt_v == start_v {
@@ -457,7 +547,7 @@ pub fn build_vector_graph(
             }
         }
 
-        let pts = cracks_to_isoline_points(&steps, true, w1, img, lm, palette, is_pixel_mode);
+        let pts = cracks_to_isoline_points(&steps, &seg_cis, true, w1, lm, &crack_iso, &junction_pts, is_pixel_mode, !palette.exact);
         for (ci, fwd) in segs {
             crack_to_edge[ci] = SignedEdge {
                 edge_id,
