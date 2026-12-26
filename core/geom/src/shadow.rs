@@ -39,12 +39,12 @@ fn paper(img: &RasterImage) -> Option<C3> {
     (same * 20 > rim.len() * 19 && luma(mid) > 90.0).then_some(mid)
 }
 
-/// The colour of a see-through shadow in a picture whose border is empty.
+/// The colour of a see-through shadow in a picture whose border is mostly empty.
 fn tint(img: &RasterImage) -> Option<C3> {
     let (w, h) = (img.width as usize, img.height as usize);
     let alpha = |i: usize| img.rgba[i * 4 + 3];
     let rim = || (0..w).flat_map(|x| [x, (h - 1) * w + x]).chain((0..h).flat_map(|y| [y * w, y * w + w - 1]));
-    if rim().filter(|&i| alpha(i) <= 8).count() * 20 < rim().count() * 19 {
+    if rim().filter(|&i| alpha(i) <= 8).count() * 2 < rim().count() {
         return None;
     }
     // Where the picture fades slowly there is a shadow, or nothing worth calling one.
@@ -283,7 +283,10 @@ pub fn lift(img: &RasterImage) -> Option<(RasterImage, Vec<Shape>)> {
         return None;
     }
     // Compression spoils the hue of single spots in the shade.
-    let spot = |i: usize| (-0.03..DARKEST).contains(&dim[i]) && (clear || (0..3).all(|c| (px(i)[c] - bg[c] * (1.0 - dim[i])).abs() < 45.0));
+    let spot = |i: usize| {
+        let hue = if clear { dim[i] < 0.06 || near(px(i), veil, 80.0) } else { (0..3).all(|c| (px(i)[c] - bg[c] * (1.0 - dim[i])).abs() < 45.0) };
+        (-0.03..DARKEST).contains(&dim[i]) && hue
+    };
     let mut part: Vec<u16> = open.iter().map(|&o| u16::from(o)).collect();
     crate::refine::recolour_islands(&mut part, w, 80.0 * (size * size) as f64, |cells, own, _| (own == 0 && cells.iter().all(|&i| spot(i))).then_some(1));
     let open: Vec<bool> = part.iter().map(|&p| p == 1).collect();
@@ -316,13 +319,14 @@ pub fn lift(img: &RasterImage) -> Option<(RasterImage, Vec<Shape>)> {
     let inside = steps_from(&open, w, h, 6);
     let mut cover: Vec<f32> = solid.iter().map(|&s| f32::from(u8::from(s))).collect();
     let mut edge: Vec<(usize, C3, f32)> = Vec::new();
+    let mut casters = 0usize;
     for i in (0..w * h).filter(|&i| gap[i] < 2 && inside[i] <= 2) {
         let (x, y) = (i % w, i / w);
         let around = (y.saturating_sub(3)..=(y + 3).min(h - 1)).flat_map(|yy| (x.saturating_sub(3)..=(x + 3).min(w - 1)).map(move |xx| yy * w + xx));
-        let nearest = |deep: u8| around.clone().filter(|&j| inside[j] >= deep).min_by_key(|&j| (j % w).abs_diff(x).pow(2) + (j / w).abs_diff(y).pow(2)).map(px);
+        let nearest = |deep: u8| around.clone().filter(|&j| inside[j] >= deep).min_by_key(|&j| (j % w).abs_diff(x).pow(2) + (j / w).abs_diff(y).pow(2));
         // Purer one pixel further in, if that is still the same colour.
         let own = match (nearest(2), nearest(3)) {
-            (Some(a), Some(b)) if near(a, b, 40.0) => Some(b),
+            (Some(a), Some(b)) if near(px(a), px(b), 40.0) => Some(b),
             (a, _) => a,
         };
         let Some(own) = own else {
@@ -331,6 +335,8 @@ pub fn lift(img: &RasterImage) -> Option<(RasterImage, Vec<Shape>)> {
             }
             continue;
         };
+        casters += usize::from(dim[own] > 0.8);
+        let own = px(own);
         if clear {
             cover[i] = ((dim[i] - raw[i]) / (1.0 - raw[i])).clamp(0.0, 1.0);
             edge.push((i, own, 0.0));
@@ -347,8 +353,8 @@ pub fn lift(img: &RasterImage) -> Option<(RasterImage, Vec<Shape>)> {
     }
     // Something casts it: where the shadow ends another colour begins. A glow or a grey blot that
     // fades into the paper has no such edge.
-    let sharp = edge.iter().filter(|e| if clear { cover[e.0] > 0.6 || dim[e.0] > 0.6 } else { e.2 > 14.0 }).count();
-    if !clear && sharp * 2 < edge.len() {
+    let sharp = if clear { casters } else { edge.iter().filter(|e| e.2 > 14.0).count() };
+    if sharp * 2 < edge.len() {
         return None;
     }
     // Where rim and paper are much alike, noise shifts the edge from pixel to pixel.
@@ -508,6 +514,23 @@ mod tests {
     }
 
     #[test]
+    fn a_glow_and_small_see_through_marks_stay() {
+        // A cyan glow with nothing in it.
+        let glow = (0..N * N).flat_map(|i| {
+            let d = ((i % N) as f32 - 60.0).hypot((i / N) as f32 - 60.0);
+            [25, 220, 250, (120.0 * (1.0 - ((d - 12.0) / 35.0).clamp(0.0, 1.0))).round() as u8]
+        });
+        assert!(lift(&RasterImage { width: N as u32, height: N as u32, rgba: glow.collect() }).is_none());
+        // A thin pink dot in the shadow.
+        let mut img = cut_out(0.35);
+        for i in (0..N * N).filter(|i| ((i % N) as f32 - 60.0).hypot((i / N) as f32 - 103.0) < 3.1) {
+            img.rgba[i * 4..i * 4 + 4].copy_from_slice(&[245, 30, 90, 80]);
+        }
+        let (clean, _) = lift(&img).expect("a soft shadow");
+        assert_eq!(clean.rgba[(103 * N + 60) * 4..][..4], [245, 30, 90, 80]);
+    }
+
+    #[test]
     fn a_rim_of_the_papers_colour_is_drawn() {
         let (_, shapes) = lift(&sticker(WHITE, WHITE, 0.3, 0.0)).expect("a soft shadow");
         assert_eq!(shapes.last().unwrap().id.as_deref(), Some("rim"));
@@ -555,7 +578,8 @@ mod tests {
         assert!(doc.background.unwrap().to_hex_rgb() == "#ff0000" && veil(&doc) == plain);
         // A tinted shadow is as faint as before.
         let tinted = veil(&draw(vec![red("shadow_0")]));
-        assert!(tinted.iter().zip(&plain).all(|(t, p)| t.a == p.a && t.to_hex_rgb() == "#ff0000"));
+        let want: Vec<_> = plain.iter().map(|p| ir::Rgba8::new(255, 0, 0, p.a)).collect();
+        assert!(plain.len() > 3 && tinted == want, "{tinted:?}");
     }
 
     #[test]

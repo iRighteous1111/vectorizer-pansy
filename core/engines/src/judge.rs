@@ -17,6 +17,8 @@ const BETTER: f64 = 0.5;
 pub struct Verdict {
     /// Share of the picture's pixels that come out plainly wrong.
     pub wrong: f64,
+    /// Mean difference per channel. It tells a smooth gradient from flat steps.
+    pub off: f64,
     pub nodes: usize,
 }
 
@@ -26,9 +28,10 @@ impl Verdict {
         self.wrong <= DOUBT
     }
 
-    /// Clearly the better reading of the two.
+    /// Clearly the better reading of the two: fewer plain errors for its nodes, and no gradient
+    /// given up for them.
     pub fn beats(&self, flat: &Verdict) -> bool {
-        self.wrong * (self.nodes as f64) < BETTER * flat.wrong * flat.nodes as f64
+        self.off <= flat.off && self.wrong * (self.nodes as f64) < BETTER * flat.wrong * flat.nodes as f64
     }
 }
 
@@ -48,21 +51,28 @@ pub fn judge(image: &RasterImage, prepared: &Prepared, config: &EngineConfig) ->
     resvg::render(&tree, fit, &mut map.as_mut());
     let drawn = map.data();
 
-    let off = |x: usize, y: usize| {
+    let off = |x: usize, y: usize| -> [i32; 3] {
         let p = &image.rgba[(y * w + x) * 4..][..4];
         let a = p[3] as i32;
-        (0..3).any(|c| {
+        std::array::from_fn(|c| {
             let at = |x: usize, y: usize| drawn[(y * 2 * w + x) * 4 + c] as i32;
             // A quarter of the neighbours is mixed in, as in the softest edge a sharp picture has.
             let cell = |x: usize, y: usize| at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1);
             let (l, r, t, b) = (x.saturating_sub(1), (x + 1).min(w - 1), y.saturating_sub(1), (y + 1).min(h - 1));
             let got = (12 * cell(x, y) + cell(l, y) + cell(r, y) + cell(x, t) + cell(x, b)) / 64;
             let want = (p[c] as i32 * a + 255 * (255 - a)) / 255;
-            (got - want).abs() > WRONG
+            (got - want).abs()
         })
     };
-    let count = (0..h).map(|y| (0..w).filter(|&x| off(x, y)).count()).sum::<usize>();
-    Some(Verdict { wrong: count as f64 / (w * h).max(1) as f64, nodes: doc.structural_stats().node_count })
+    let (mut count, mut sum) = (0usize, 0i64);
+    for y in 0..h {
+        for d in (0..w).map(|x| off(x, y)) {
+            count += usize::from(d.iter().any(|&d| d > WRONG));
+            sum += d.iter().sum::<i32>() as i64;
+        }
+    }
+    let all = (w * h).max(1) as f64;
+    Some(Verdict { wrong: count as f64 / all, off: sum as f64 / (3.0 * all), nodes: doc.structural_stats().node_count })
 }
 
 #[cfg(test)]
@@ -71,11 +81,13 @@ mod tests {
 
     #[test]
     fn closer_wins_unless_it_only_copies_the_noise() {
-        let flat = Verdict { wrong: 0.02, nodes: 100 };
-        assert!(!flat.trusted() && Verdict { wrong: 0.003, nodes: 5 }.trusted());
-        assert!(Verdict { wrong: 0.008, nodes: 105 }.beats(&flat));
-        assert!(!Verdict { wrong: 0.015, nodes: 100 }.beats(&flat));
-        assert!(!Verdict { wrong: 0.005, nodes: 900 }.beats(&flat));
+        let flat = Verdict { wrong: 0.02, off: 1.0, nodes: 100 };
+        assert!(!flat.trusted() && Verdict { wrong: 0.003, off: 1.0, nodes: 5 }.trusted());
+        assert!(Verdict { wrong: 0.008, off: 1.0, nodes: 105 }.beats(&flat));
+        assert!(!Verdict { wrong: 0.015, off: 1.0, nodes: 100 }.beats(&flat));
+        // Steps instead of a gradient are hardly ever plainly wrong, but off everywhere.
+        assert!(!Verdict { wrong: 0.008, off: 1.3, nodes: 105 }.beats(&flat));
+        assert!(!Verdict { wrong: 0.005, off: 1.0, nodes: 900 }.beats(&flat));
     }
 
     #[test]
@@ -88,7 +100,7 @@ mod tests {
         let config = EngineConfig::default();
         let drawn = geom::VectorGraphEngine.prepare(&picture(false), &config, None).unwrap();
         assert!(judge(&picture(false), &drawn, &config).unwrap().trusted());
-        let off = judge(&picture(true), &drawn, &config).unwrap().wrong;
-        assert!((off - 256.0 / 4096.0).abs() < 0.01, "{off}");
+        let hole = judge(&picture(true), &drawn, &config).unwrap();
+        assert!((hole.wrong - 256.0 / 4096.0).abs() < 0.01 && hole.off > 10.0, "{hole:?}");
     }
 }

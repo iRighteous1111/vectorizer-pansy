@@ -1001,7 +1001,9 @@ fn by_level(pts: &[Point], closed: bool, o: &FitOptions, f: impl Fn(&FitOptions)
     // In a large picture a pixel means less to the eye, except in its small print.
     let range = |v: fn(&Point) -> f64| pts.iter().map(v).fold((f64::MAX, f64::MIN), |r, v| (r.0.min(v), r.1.max(v)));
     let ((x0, x1), (y0, y1)) = (range(|p| p.x), range(|p| p.y));
-    let ease = o.ease.min((x1 - x0).max(y1 - y0) / (SMALL * o.px)).max(1.0);
+    // Corners the user has chosen are looked for as closely as ever.
+    let most = if o.overrides.is_empty() { o.ease } else { 1.0 };
+    let ease = most.min((x1 - x0).max(y1 - y0) / (SMALL * o.px)).max(1.0);
     let mut v = Vec::new();
     contour_noise(pts, closed, 0.7 * o.px, &mut v);
     let mut own = 0.0;

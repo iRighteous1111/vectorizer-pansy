@@ -23,15 +23,22 @@ const PROLOG: &str = "\
 fn opaque(doc: &VectorDocument) -> VectorDocument {
     let mut doc = doc.clone();
     let paper = doc.background.unwrap_or(Rgba8::rgb(255, 255, 255));
-    let mut below = [paper.r as f64, paper.g as f64, paper.b as f64];
+    let ground = [paper.r as f64, paper.g as f64, paper.b as f64];
+    let mut below = ground;
     for s in doc.shapes.iter_mut() {
+        let shadow = s.is_shadow();
         let Some(FillStyle::Solid(c)) = &mut s.fill else { continue };
-        if c.a < 255 {
-            let a = c.a as f64 / 255.0;
-            below = [(c.r, 0), (c.g, 1), (c.b, 2)].map(|(v, k)| v as f64 * a + below[k] * (1.0 - a));
-            let [r, g, b] = below.map(|v| v.round() as u8);
-            *c = Rgba8::rgb(r, g, b);
+        if c.a == 255 {
+            continue;
         }
+        let a = c.a as f64 / 255.0;
+        let on = if shadow { below } else { ground };
+        let mixed = [(c.r, 0), (c.g, 1), (c.b, 2)].map(|(v, k)| v as f64 * a + on[k] * (1.0 - a));
+        if shadow {
+            below = mixed;
+        }
+        let [r, g, b] = mixed.map(|v| v.round() as u8);
+        *c = Rgba8::rgb(r, g, b);
     }
     doc
 }
