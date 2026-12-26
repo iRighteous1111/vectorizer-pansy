@@ -702,7 +702,8 @@ pub(crate) fn generate_cubic(pts: &[Point], u: &[f64], t_hat1: Point, t_hat2: Po
     }
 
     let det = c00 * c11 - c01 * c01;
-    let chord = dist(p0, p3);
+    let chord_vec = sub(p3, p0);
+    let chord = chord_vec.x.hypot(chord_vec.y);
     let fallback = chord / 3.0;
     let (mut alpha1, mut alpha2) = if det.abs() > 1e-9 {
         let a1 = (c11 * x0 - c01 * x1) / det;
@@ -713,9 +714,21 @@ pub(crate) fn generate_cubic(pts: &[Point], u: &[f64], t_hat1: Point, t_hat2: Po
     };
 
     let min_alpha = 1e-4 * chord;
-    if alpha1 < min_alpha || alpha2 < min_alpha || alpha1 > chord * 1.5 || alpha2 > chord * 1.5 {
+    let max_alpha = chord * 0.82;
+    if alpha1 < min_alpha || alpha2 < min_alpha {
         alpha1 = fallback;
         alpha2 = fallback;
+    } else {
+        alpha1 = alpha1.min(max_alpha);
+        alpha2 = alpha2.min(max_alpha);
+    }
+    if chord > 1e-6 {
+        if dot(t_hat1, chord_vec) < 0.0 {
+            alpha1 = alpha1.min(0.18 * chord);
+        }
+        if dot(t_hat2, chord_vec) > 0.0 {
+            alpha2 = alpha2.min(0.18 * chord);
+        }
     }
 
     let c1 = add(p0, scale(t_hat1, alpha1));

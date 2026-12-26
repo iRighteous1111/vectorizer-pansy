@@ -56,15 +56,15 @@ pub fn estimate_grain_sigma(img: &RasterImage) -> f32 {
         return 0.0;
     }
     let mut cum = 0u64;
-    let mut median = 0usize;
+    let mut p70 = 0usize;
     for (i, &c) in hist.iter().enumerate().skip(1) {
         cum += c;
-        if cum * 2 >= textured {
-            median = i;
+        if cum * 10 >= textured * 7 {
+            p70 = i;
             break;
         }
     }
-    median as f32 / (0.6745 * 6.0)
+    p70 as f32 / (1.0364 * 6.0)
 }
 
 /// Bilateral smoothing (5x5, spatial sigma 1.5) with range sigma `sigma_r` in sRGB units.
@@ -137,8 +137,13 @@ pub fn denoise_for_vectorization(img: &RasterImage) -> Option<RasterImage> {
     let sigma_r = (sigma * 6.0).clamp(10.0, 30.0);
     // Detailed drawings with print/film grain (posters, scans): the grain is texture, not
     // content, and turns every surface into mottled specks. Flatten it harder.
-    if crate::style::get() == crate::style::Style::Anime && crate::style::monotone() && sigma >= 2.0 {
+    let style = crate::style::get();
+    if style == crate::style::Style::Anime && crate::style::monotone() && sigma >= 2.0 {
         return Some(bilateral(img, (sigma * 9.0).clamp(24.0, 45.0), 4));
+    }
+    if sigma >= 1.6 && style != crate::style::Style::Cartoon && style != crate::style::Style::Generic {
+        let passes = if sigma >= 2.6 { 4 } else { 3 };
+        return Some(bilateral(img, (sigma * 7.0).clamp(12.0, 32.0), passes));
     }
     Some(bilateral(img, sigma_r, 2))
 }

@@ -19,13 +19,15 @@ const LARGEST: u32 = 2 * LOOK;
 pub fn restore(img: &RasterImage, cfg: &EngineConfig) -> Option<(RasterImage, usize)> {
     let long = img.width.max(img.height);
     let mode = PreprocessMode::from_config(cfg);
-    let wanted = matches!(cfg.profile.as_str(), "auto" | "logo" | "poster" | "photo") && mode != PreprocessMode::Off;
+    let wanted = mode != PreprocessMode::Off
+        && (matches!(cfg.profile.as_str(), "auto" | "logo" | "poster")
+            || (cfg.profile == "photo" && mode == PreprocessMode::On));
     // Nothing to see, nothing to repair.
     let empty = img.rgba.iter().skip(3).step_by(4).all(|&a| a == 0);
     if !wanted || empty || long > LARGEST || img.width.min(img.height) < 8 || img.exact_palette_size(64).is_some() {
         return None;
     }
-    if mode != PreprocessMode::On && is_untouched(img) {
+    if mode != PreprocessMode::On && (is_untouched(img) || should_skip_reader(img)) {
         return None;
     }
     let halved = long > LOOK;
@@ -159,6 +161,103 @@ fn is_untouched(img: &RasterImage) -> bool {
     near > 50 && rippled * 12 < near
 }
 
+/// Skip the flat-SVG `Reader` network when running it would degrade the picture:
+/// 1. High-res (`> LOOK`) images that already have crisp 1px edges would lose thin strokes to
+///    `half(img)` box-downsampling.
+/// 2. Medium/large images with pervasive continuous-tone brush/chalk/photo interior texture are
+///    out-of-distribution for `Reader`, which turns soft texture into hard-edged flat blobs.
+fn should_skip_reader(img: &RasterImage) -> bool {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let long = img.width.max(img.height);
+    if w < 16 || h < 16 {
+        return false;
+    }
+    let ch_max = |a: usize, b: usize| -> u8 {
+        let pa = &img.rgba[a * 4..a * 4 + 4];
+        let pb = &img.rgba[b * 4..b * 4 + 4];
+        if pa[3] < 240 || pb[3] < 240 {
+            return 0;
+        }
+        pa[0].abs_diff(pb[0])
+            .max(pa[1].abs_diff(pb[1]))
+            .max(pa[2].abs_diff(pb[2]))
+    };
+
+    if long > LOOK {
+        let mut strong = 0usize;
+        let mut crisp = 0usize;
+        for y in 1..h.saturating_sub(2) {
+            for x in 1..w.saturating_sub(2) {
+                let i = y * w + x;
+                let dh = ch_max(i, i + 1);
+                if dh > 36 {
+                    let span = ch_max(i - 1, i + 2).max(dh);
+                    strong += 1;
+                    if dh as u32 * 100 >= span as u32 * 48 {
+                        crisp += 1;
+                    }
+                }
+                let dv = ch_max(i, i + w);
+                if dv > 36 {
+                    let span = ch_max(i - w, i + 2 * w).max(dv);
+                    strong += 1;
+                    if dv as u32 * 100 >= span as u32 * 48 {
+                        crisp += 1;
+                    }
+                }
+            }
+        }
+        if strong >= 40 && crisp * 100 > strong * 45 {
+            return true;
+        }
+    }
+
+    if long >= 400 {
+        let n = w * h;
+        let mut steps = vec![0u8; n];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let mut m = 0u8;
+                if x > 0 { m = m.max(ch_max(i, i - 1)); }
+                if x + 1 < w { m = m.max(ch_max(i, i + 1)); }
+                if y > 0 { m = m.max(ch_max(i, i - w)); }
+                if y + 1 < h { m = m.max(ch_max(i, i + w)); }
+                steps[i] = m;
+            }
+        }
+        let mut far: Vec<u8> = steps.iter().map(|&s| if s > 42 { 0 } else { 6 }).collect();
+        for i in 0..n {
+            if i % w > 0 { far[i] = far[i].min(far[i - 1] + 1); }
+            if i >= w { far[i] = far[i].min(far[i - w] + 1); }
+        }
+        for i in (0..n).rev() {
+            if i % w + 1 < w { far[i] = far[i].min(far[i + 1] + 1); }
+            if i + w < n { far[i] = far[i].min(far[i + w] + 1); }
+        }
+        let mut opaque = 0usize;
+        let mut active = 0usize;
+        let mut textured = 0usize;
+        for i in 0..n {
+            if img.rgba[i * 4 + 3] < 240 {
+                continue;
+            }
+            opaque += 1;
+            if far[i] >= 3 && steps[i] > 2 {
+                active += 1;
+                if (12..=42).contains(&steps[i]) {
+                    textured += 1;
+                }
+            }
+        }
+        if opaque > 0 && textured * 100 > opaque * 6 && textured * 100 > active * 22 {
+            return true;
+        }
+    }
+
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,5 +364,58 @@ mod tests {
             }
         }
         assert!(worst < 60, "{worst}");
+    }
+
+    #[test]
+    fn skips_sharp_high_res_and_textured_illustrations_in_auto_mode() {
+        let cfg = EngineConfig::default();
+
+        // 1. Sharp 1200x1200 illustration with subtle compression ripple in flat areas.
+        let (w, h) = (1200usize, 1200usize);
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let d = ((x as f32 - 600.0).powi(2) + (y as f32 - 600.0).powi(2)).sqrt();
+                let mut rgb = if (250.0..=253.0).contains(&d) || (x as i32 - y as i32).abs() <= 2 {
+                    [210i32, 24, 24]
+                } else if d < 250.0 {
+                    [28, 64, 110]
+                } else {
+                    [248, 248, 248]
+                };
+                let wave = (((x * 3 + y * 5) % 5) as i32) - 2;
+                for c in &mut rgb {
+                    *c = (*c + wave).clamp(0, 255);
+                }
+                rgba.extend_from_slice(&[rgb[0] as u8, rgb[1] as u8, rgb[2] as u8, 255]);
+            }
+        }
+        let sharp_hi = RasterImage { width: w as u32, height: h as u32, rgba };
+        assert!(restore(&sharp_hi, &cfg).is_none(), "sharp >1100px art must not be box-halved into Reader");
+
+        // 2. 480x480 continuous-tone brush-textured artwork.
+        let (tw, th) = (480usize, 480usize);
+        let mut trgba = Vec::with_capacity(tw * th * 4);
+        let mut rng = 42u32;
+        for y in 0..th {
+            for x in 0..tw {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let grain = ((rng >> 24) as i32 % 48) - 24;
+                let base = if x > 80 && x < 400 && y > 80 && y < 400 {
+                    [44, 87, 138]
+                } else {
+                    [248, 248, 248]
+                };
+                let g = if x > 80 && x < 400 && y > 80 && y < 400 { grain } else { grain / 6 };
+                trgba.extend_from_slice(&[
+                    (base[0] + g).clamp(0, 255) as u8,
+                    (base[1] + g).clamp(0, 255) as u8,
+                    (base[2] + g).clamp(0, 255) as u8,
+                    255,
+                ]);
+            }
+        }
+        let textured = RasterImage { width: tw as u32, height: th as u32, rgba: trgba };
+        assert!(restore(&textured, &cfg).is_none(), "brush-textured artwork must skip Reader");
     }
 }

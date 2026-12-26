@@ -303,7 +303,8 @@ fn split_primitives(s: &[Point], o: &FitOptions, step: f64) -> Vec<Elem> {
                     let cm = sub(sub(s[(a + b) / 2], org), c);
                     let turn = angle_between(ca, cm) + angle_between(cm, cb);
                     let sgn = cross(ca, cm) + cross(cm, cb);
-                    if r > 0.7 * o.unit && r < 4000.0 * o.unit && turn < 3.6 {
+                    let small_ok = r >= 1.8 * o.unit || (b - a >= 6 && turn < 2.1);
+                    if r >= 1.0 * o.unit && r < 4000.0 * o.unit && turn < 2.6 && small_ok {
                         let v = ss * w + pen_arc;
                         if v < best.0 {
                             best = (v, Prim::Arc { c: add(c, org), r, s: sgn.signum() });
@@ -676,6 +677,14 @@ pub(crate) fn best_cubic(pts: &[Point], t0: Point, t1: Point) -> (Point, Point, 
             ss += e * e;
             mx = mx.max(e);
         }
+        // Guard against Newton reparameterization bunching `u[i]` near endpoints while the
+        // cubic balloons out into empty space between samples.
+        for t in [0.25, 0.5, 0.75] {
+            let q = eval_cubic(bez.0, bez.1, bez.2, bez.3, t);
+            let d = dist_to_polyline(q, pts).0;
+            ss += d * d;
+            mx = mx.max(d);
+        }
         if ss < best.2 {
             best = (bez.1, bez.2, ss, mx);
         }
@@ -707,8 +716,21 @@ fn fit_curve_run(s: &[Point], nodes: &[(usize, Point, Point)], trim: (usize, usi
             let (c1, c2, ss, mx) = if pts.len() >= 5 {
                 best_cubic(&pts, t0, t1)
             } else {
+                let d = unit_vec(sub(p1, p0));
+                let t0_u = if dot(t0, d) < 0.57 { unit_vec(add(t0, d)) } else { t0 };
+                let t1_u = if dot(t1, d) < 0.57 { unit_vec(add(t1, d)) } else { t1 };
                 let h = dist(p0, p1) / 3.0;
-                (add(p0, mul(t0, h)), sub(p1, mul(t1, h)), 0.0, 0.0)
+                let (c1, c2) = (add(p0, mul(t0_u, h)), sub(p1, mul(t1_u, h)));
+                let span = &s[i0..=i1];
+                let mut ss = 0.0;
+                let mut mx = 0.0f64;
+                for t in [0.25, 0.5, 0.75] {
+                    let q = eval_cubic(p0, c1, c2, p1, t);
+                    let e = dist_to_polyline(q, span).0;
+                    ss += e * e;
+                    mx = mx.max(e);
+                }
+                (c1, c2, ss, mx)
             };
             let mut c = ss * w + 9.0;
             if mx > lim {
@@ -1123,13 +1145,69 @@ pub fn fit_open_dirs(pts: &[Point], o: &FitOptions, dirs: Option<(Point, Point)>
 }
 
 fn fit_open_at(pts: &[Point], o: &FitOptions, dirs: Option<(Point, Point)>) -> Option<(ContourFit, Vec<Point>)> {
-    if pts.len() < 5 {
+    if pts.len() < 2 {
         return None;
+    }
+    if dirs.is_none() && o.overrides.iter().all(|&(q, _)| dist_to_polyline(q, pts).0 >= 3.0 * o.px) {
+        let p0 = pts[0];
+        let p1 = pts[pts.len() - 1];
+        let chord = sub(p1, p0);
+        let len = chord.x.hypot(chord.y);
+        if pts.len() == 2 || len < 1e-6 {
+            return Some((
+                ContourFit {
+                    edge: FittedEdge { start: p0, segments: vec![FittedSegment::Line { to: p1 }] },
+                    corners: Vec::new(),
+                },
+                pts.to_vec(),
+            ));
+        }
+        let dir = mul(chord, 1.0 / len);
+        let mut max_d = 0.0f64;
+        let mut signed = 0.0f64;
+        for &p in &pts[1..pts.len() - 1] {
+            let v = sub(p, p0);
+            let t = (dot(v, dir) / len).clamp(0.0, 1.0);
+            let d = dist(p, add(p0, mul(chord, t)));
+            max_d = max_d.max(d);
+            signed += cross(v, dir);
+        }
+        let mean_bias = (signed / (pts.len() - 2).max(1) as f64).abs();
+        if max_d <= o.tol.max(0.28 * o.px) && mean_bias <= 0.14 * o.px {
+            return Some((
+                ContourFit {
+                    edge: FittedEdge { start: p0, segments: vec![FittedSegment::Line { to: p1 }] },
+                    corners: Vec::new(),
+                },
+                pts.to_vec(),
+            ));
+        }
+    }
+    if pts.len() < 5 {
+        return Some((
+            ContourFit {
+                edge: FittedEdge {
+                    start: pts[0],
+                    segments: pts[1..].iter().map(|&to| FittedSegment::Line { to }).collect(),
+                },
+                corners: Vec::new(),
+            },
+            pts.to_vec(),
+        ));
     }
     let step = step_for(pts, false, o.unit);
     let s = resample(pts, false, step);
     if s.len() < 6 {
-        return None;
+        return Some((
+            ContourFit {
+                edge: FittedEdge {
+                    start: pts[0],
+                    segments: pts[1..].iter().map(|&to| FittedSegment::Line { to }).collect(),
+                },
+                corners: Vec::new(),
+            },
+            pts.to_vec(),
+        ));
     }
     let seq = build_sequence_dirs(&s, false, o, step, dirs);
     let n = seq.el.len();
@@ -1144,6 +1222,29 @@ fn fit_open_at(pts: &[Point], o: &FitOptions, dirs: Option<(Point, Point)>) -> O
         }
         if angle_between(tb, db) < 0.3 {
             tb = db;
+        }
+    } else {
+        // Guard against noisy tiny end-arcs launching backwards-tangent bulbs at junctions.
+        let reach = 2.0 * o.unit;
+        let mut acc = 0.0;
+        let mut ks = 1;
+        while ks + 1 < s.len() && acc < reach {
+            acc += dist(s[ks - 1], s[ks]);
+            ks += 1;
+        }
+        let c_start = unit_vec(sub(s[ks], a));
+        if dot(ta, c_start) < 0.707 {
+            ta = c_start;
+        }
+        let mut acc = 0.0;
+        let mut ke = s.len() - 2;
+        while ke > 0 && acc < reach {
+            acc += dist(s[ke], s[ke + 1]);
+            ke -= 1;
+        }
+        let c_end = unit_vec(sub(b, s[ke]));
+        if dot(tb, c_end) < 0.707 {
+            tb = c_end;
         }
     }
     // A shared end point is fixed; a mirror-axis end may slide along the axis.

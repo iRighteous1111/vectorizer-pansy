@@ -677,7 +677,8 @@ impl VectorGraphEngine {
                 // Detailed drawings: grain and hatching split each surface into mottled tone
                 // islands; a stronger majority pass gives clean posterised forms.
                 style::Style::Anime => 5,
-                _ if denoised.is_some() => 3,
+                style::Style::Photo => 4,
+                _ if denoised.is_some() => 4,
                 _ => 2,
             };
             segment::smooth_tone_boundaries(&mut label_map, &palette, iters);
@@ -1934,5 +1935,124 @@ mod tests {
             Some(Rgba8::rgb(v as u8, (v * 0.8) as u8, 90))
         });
         assert!(gradient::flatten(&shaded).is_none());
+    }
+
+    /// High-chroma diagonal edges with 4:2:0-style chroma smear (Cb/Cr blurred 2x wider than Y)
+    /// must not invent fake brown/maroon halo bands, attract unrelated slate-grey droplets, or
+    /// emit backwards-tangent ballooning cubics.
+    #[test]
+    fn chroma_smeared_red_blue_edge_produces_clean_seams_and_no_hallucinated_halos() {
+        let (w, h) = (180usize, 180usize);
+        let red = [220.0f32, 20.0, 20.0];
+        let blue = [29.0f32, 64.0, 109.0];
+        let grey = [71.0f32, 92.0, 120.0];
+
+        let mut base = vec![[0.0f32; 3]; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let d_diag = (x as f32 - y as f32) / 2.0f32.sqrt();
+                let c = if d_diag.abs() <= 10.0 {
+                    red
+                } else if x >= 120 && y <= 60 {
+                    grey
+                } else {
+                    blue
+                };
+                base[y * w + x] = c;
+            }
+        }
+
+        // Convert to YCbCr, blur Y narrowly (r=1) and Cb/Cr widely (r=3) to emulate JPEG 4:2:0.
+        let to_ycc = |c: [f32; 3]| {
+            let y = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+            [y, c[2] - y, c[0] - y]
+        };
+        let ycc: Vec<[f32; 3]> = base.iter().copied().map(to_ycc).collect();
+        let box_blur = |ch: usize, r: isize| -> Vec<f32> {
+            let mut out = vec![0.0f32; w * h];
+            for y in 0..h as isize {
+                for x in 0..w as isize {
+                    let (mut sum, mut cnt) = (0.0f32, 0.0f32);
+                    for dy in -r..=r {
+                        let yy = (y + dy).clamp(0, h as isize - 1) as usize;
+                        for dx in -r..=r {
+                            let xx = (x + dx).clamp(0, w as isize - 1) as usize;
+                            sum += ycc[yy * w + xx][ch];
+                            cnt += 1.0;
+                        }
+                    }
+                    out[y as usize * w + x as usize] = sum / cnt;
+                }
+            }
+            out
+        };
+        let yb = box_blur(0, 1);
+        let cbb = box_blur(1, 3);
+        let crb = box_blur(2, 3);
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for i in 0..w * h {
+            let (yy, cb, cr) = (yb[i], cbb[i], crb[i]);
+            let r = (yy + cr).round().clamp(0.0, 255.0) as u8;
+            let g = (yy - 0.50937 * cr - 0.19421 * cb).round().clamp(0.0, 255.0) as u8;
+            let b = (yy + cb).round().clamp(0.0, 255.0) as u8;
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+
+        let img = RasterImage::new_rgba(w as u32, h as u32, rgba).unwrap();
+        let cfg = EngineConfig::default();
+        let doc = VectorGraphEngine.prepare(&img, &cfg, None).unwrap().draw(&cfg);
+
+        // No fake brown/maroon/orange halo shapes (red-dominant dark midtones outside true red/blue/grey).
+        for s in &doc.shapes {
+            if s.is_seam_underlay() {
+                continue;
+            }
+            if let Some(FillStyle::Solid(c)) = s.fill {
+                let d_red = (c.r as i32 - 220).abs() + (c.g as i32 - 20).abs() + (c.b as i32 - 20).abs();
+                let d_blue = (c.r as i32 - 29).abs() + (c.g as i32 - 64).abs() + (c.b as i32 - 109).abs();
+                let d_grey = (c.r as i32 - 71).abs() + (c.g as i32 - 92).abs() + (c.b as i32 - 120).abs();
+                assert!(
+                    d_red < 85 || d_blue < 55 || d_grey < 55,
+                    "unexpected chroma-smear halo fill {c:?}"
+                );
+            }
+        }
+        assert!(
+            doc.shapes.iter().filter(|s| !s.is_seam_underlay()).count() <= 8,
+            "expected clean minimal shapes on 3-color chroma-smeared image, got {}",
+            doc.shapes.iter().filter(|s| !s.is_seam_underlay()).count()
+        );
+
+        // Zero backwards-tangent cubics.
+        for s in &doc.shapes {
+            if s.is_seam_underlay() {
+                continue;
+            }
+            if let Primitive::Path { segments } = &s.primitive {
+                let mut cur = Point::new(0.0, 0.0);
+                let mut start = cur;
+                for seg in segments {
+                    match *seg {
+                        PathSegment::MoveTo { to } => {
+                            cur = to;
+                            start = to;
+                        }
+                        PathSegment::LineTo { to } => cur = to,
+                        PathSegment::CubicTo { ctrl1, ctrl2, to } => {
+                            let (dx, dy) = (to.x - cur.x, to.y - cur.y);
+                            let d1 = (ctrl1.x - cur.x) * dx + (ctrl1.y - cur.y) * dy;
+                            let d2 = (to.x - ctrl2.x) * dx + (to.y - ctrl2.y) * dy;
+                            assert!(
+                                d1 >= -1e-4 && d2 >= -1e-4,
+                                "backwards-tangent cubic: p0={cur:?} c1={ctrl1:?} c2={ctrl2:?} p3={to:?}"
+                            );
+                            cur = to;
+                        }
+                        PathSegment::Close => cur = start,
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 }
